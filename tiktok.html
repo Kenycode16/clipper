@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Clipper sign-in</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1>Finishing sign-in…</h1>
+  <p>Sending you back to Clipper on your computer. If nothing happens, make sure the Clipper dashboard is running, then <a id="go" href="#">click here</a>.</p>
+</main>
+<script>
+  // TikTok only accepts https sign-in addresses, so it sends you here; this page hands the sign-in code
+  // straight to the Clipper dashboard running on your own computer. Nothing is stored or sent anywhere else.
+  var target = 'http://localhost:8765/oauth/tiktok' + location.search;
+  document.getElementById('go').href = target;
+  if (/[?&]code=|[?&]error=/.test(location.search)) location.replace(target);
+</script>
+</body>
+</html>
