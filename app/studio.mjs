@@ -226,10 +226,11 @@ $("manual").addEventListener("click", () => {
 });
 
 function updateTrim() {
-  video.pause();
-  clearDownload();
   const start = $("start").valueAsNumber;
   const end = $("end").valueAsNumber;
+  if (validTrim && start === selected.start && end === selected.end) return;
+  video.pause();
+  clearDownload();
   const minimum = Math.min(0.25, video.duration);
   validTrim = start >= 0 && end <= video.duration && end - start >= minimum - 1e-6;
   $("trim-status").textContent = validTrim ? "" : "Choose start and end times within the recording, at least a quarter second apart (or use the entire recording if shorter).";
