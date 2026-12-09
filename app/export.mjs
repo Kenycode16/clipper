@@ -20,7 +20,7 @@ export function primaryAudioIndex(streams) {
 export function encodeArgs({ start, end, crop }, hasCaption, audioIndex) {
   const hasAudio = audioIndex !== null;
   const position = String(crop / 100);
-  const framing = `crop=min(iw\\,ih*9/16):min(ih\\,iw*16/9):if(gt(iw*16\\,ih*9)\\,(iw-ow)*${position}\\,(iw-ow)/2):if(lt(iw*16\\,ih*9)\\,(ih-oh)*${position}\\,(ih-oh)/2)`;
+  const framing = `crop=min(iw\\,ih*9/(16*sar)):min(ih\\,iw*sar*16/9):if(gt(dar\\,9/16)\\,(iw-ow)*${position}\\,(iw-ow)/2):if(lt(dar\\,9/16)\\,(ih-oh)*${position}\\,(ih-oh)/2)`;
   const portrait = `fps=30,trim=start=${start},setpts=PTS-STARTPTS,${framing},scale=${width}:${height},setsar=1`;
   return [
     "-copyts", "-start_at_zero", "-ss", String(start), "-noaccurate_seek", "-i", "/input/source",

@@ -20,7 +20,9 @@ test("exports a trimmed vertical H.264/AAC MP4 with faststart", () => {
   const args = encodeArgs(clip, false, 1);
   assert.deepEqual(args.slice(0, 7), ["-copyts", "-start_at_zero", "-ss", "2.5", "-noaccurate_seek", "-i", "/input/source"]);
   assert.equal(option(args, "-t"), "5.5");
-  assert.match(option(args, "-vf"), /if\(gt\(iw\*16\\,ih\*9\)\\,\(iw-ow\)\*0\.75/);
+  assert.match(option(args, "-vf"), /crop=min\(iw\\,ih\*9\/\(16\*sar\)\):min\(ih\\,iw\*sar\*16\/9\)/);
+  assert.match(option(args, "-vf"), /if\(gt\(dar\\,9\/16\)\\,\(iw-ow\)\*0\.75/);
+  assert.match(option(args, "-vf"), /if\(lt\(dar\\,9\/16\)\\,\(ih-oh\)\*0\.75/);
   assert.match(option(args, "-vf"), /^fps=30,trim=start=2\.5,setpts=PTS-STARTPTS,/);
   assert.match(option(args, "-vf"), /scale=1080:1920,setsar=1$/);
   assert.equal(option(args, "-af"), "atrim=start=2.5,asetpts=PTS-2.5/TB");
