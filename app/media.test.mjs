@@ -51,10 +51,10 @@ test("recording excludes a stalled startup and stops at the trim end", async t =
       close() { return Promise.resolve(); }
     },
     MediaRecorder: class {
-      static isTypeSupported() { return true; }
-      mimeType = "video/mp4";
+      static isTypeSupported(type) { return !type.includes("mp4a"); }
+      constructor(_stream, { mimeType }) { this.mimeType = mimeType; }
       state = "inactive";
-      start() { this.state = "recording"; calls.push("start"); }
+      start() { this.state = "recording"; calls.push(`start at ${video.currentTime}`); }
       stop() {
         this.state = "inactive";
         calls.push("stop");
@@ -73,12 +73,18 @@ test("recording excludes a stalled startup and stops at the trim end", async t =
   nextFrame();
   assert.deepEqual(calls, []);
   video.currentTime = 35.01;
+  video.seeking = true;
   nextFrame();
+  assert.equal(video.currentTime, 35);
+  assert.deepEqual(calls, []);
+  video.seeking = false;
+  video.dispatchEvent(new Event("seeked"));
+  await new Promise(setImmediate);
   video.currentTime = 38.99;
   nextFrame();
-  assert.deepEqual(calls, ["start"]);
+  assert.deepEqual(calls, ["start at 35"]);
   video.currentTime = 39;
   nextFrame();
-  assert.deepEqual(calls, ["start", "stop"]);
-  assert.equal((await exported).type, "video/mp4");
+  assert.deepEqual(calls, ["start at 35", "stop"]);
+  assert.equal((await exported).type, "video/webm;codecs=vp9,opus");
 });
