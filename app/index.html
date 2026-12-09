@@ -4,93 +4,112 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Find highlights in your stream recordings and export vertical clips without uploading your footage.">
-  <title>Clipper Studio — Stream highlights</title>
+  <meta name="theme-color" content="#090b0a">
+  <title>Clipper Studio — Make the cut.</title>
   <link rel="stylesheet" href="studio.css">
+  <script defer src="vendor/gsap.min.js"></script>
   <script type="module" src="studio.mjs"></script>
+  <script type="module" src="motion.mjs"></script>
 </head>
 <body>
   <header class="topbar">
     <div class="shell topbar-inner">
-      <a class="brand" href="../"><span class="brand-icon" aria-hidden="true">✂</span> Clipper <span class="brand-divider"></span><span class="brand-sub">Studio</span></a>
-      <span class="privacy"><span></span> On-device processing</span>
+      <a class="brand" href="../" aria-label="Clipper home"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="m19 3-3 10h11L12 29l3-12H5Z" fill="currentColor"/></svg></span>CLIPPER<span class="brand-sub">/ STUDIO</span></a>
+      <div class="workspace-label"><span></span> YOUR CREATIVE PLAYGROUND</div>
+      <span class="privacy"><span></span> LOCAL. PRIVATE. YOURS.</span>
     </div>
   </header>
 
   <main class="shell">
     <section class="intro">
-      <p class="eyebrow"><span></span> THE STREAM CLIPPING STUDIO</p>
-      <h1>Turn streams into <em>shorts.</em></h1>
-      <p>Find the loudest moments, frame them for vertical, and download a clip ready to share.</p>
+      <div class="intro-copy">
+        <p class="eyebrow"><span></span> BIG PLAYS DESERVE A REPLAY</p>
+        <h1><span class="headline-line">ALL STREAM.</span><span class="headline-line accent-line">NO FILLER<span class="headline-dot">.</span></span></h1>
+        <p class="intro-description">Find your moment. Make the cut. Own the feed.</p>
+      </div>
+      <div class="signal-art" aria-hidden="true">
+        <div class="signal-orbit orbit-one"></div><div class="signal-orbit orbit-two"></div>
+        <div class="signal-cross cross-one">+</div><div class="signal-cross cross-two">+</div>
+        <div class="signal-caption">FROM LONG VODS<br>TO CAN'T-SKIP CLIPS.</div>
+        <div class="waveform"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        <div class="signal-bottom"><span>LESS SCROLLING. MORE CREATING.</span><span>↗</span></div>
+      </div>
+      <div class="intro-index" aria-hidden="true"><span>CLIPPER / 001</span><span>BUILT FOR THE HIGHLIGHT REEL</span></div>
     </section>
 
     <div class="workspace">
       <div class="column">
-        <section class="panel">
-          <div class="section-head"><span class="step">01</span><div><h2>Source video</h2><p>Start with a stream recording from your device.</p></div></div>
+        <section class="panel source-panel">
+          <div class="section-head"><span class="step">01</span><div><h2>LOAD IT UP</h2><p>Your recording. Your next great clip.</p></div><span class="panel-mark" aria-hidden="true">↗</span></div>
           <label class="upload" id="drop" for="file">
             <input id="file" type="file" accept="video/*,.mkv">
-            <svg class="upload-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 16V4m-4 4 4-4 4 4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <strong id="filename">Choose a video</strong>
-            <small id="file-info">or drop one here · MP4, WebM, or other browser-supported video</small>
+            <span class="upload-orbit" aria-hidden="true"><svg class="upload-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 16V4m-4 4 4-4 4 4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            <strong id="filename">Drop your recording</strong>
+            <span class="upload-action">or click to browse <span aria-hidden="true">↗</span></span>
+            <small id="file-info">MP4, WebM &amp; browser-supported video</small>
+            <span class="upload-corner" aria-hidden="true"></span>
           </label>
           <div class="scan-row">
-            <label>Clip length
-              <select id="length">
-                <option value="15">15 seconds</option><option value="30" selected>30 seconds</option><option value="60">60 seconds</option>
-              </select>
-            </label>
+            <label for="length">TARGET LENGTH<select id="length"><option value="15">15 seconds</option><option value="30" selected>30 seconds</option><option value="60">60 seconds</option></select></label>
             <button type="button" id="scan" class="button primary" disabled><span aria-hidden="true">✦</span> Find highlights</button>
           </div>
           <p id="source-status" class="feedback" role="status"></p>
+          <div class="source-note"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M8 1.5 13 4v4c0 3-5 6-5 6S3 11 3 8V4Z"/><path d="m5.5 7.5 1.8 1.8 3.3-3.6"/></svg> Your footage never leaves this browser.</div>
         </section>
 
-        <section class="panel">
-          <div class="section-head"><span class="step">02</span><div><h2>Highlights</h2><p>Select a clip to refine it, or make your own.</p></div><button id="manual" type="button" class="button small" disabled>+ Manual clip</button></div>
+        <section class="panel highlights-panel">
+          <div class="section-head"><span class="step">02</span><div><h2>THE SHORTLIST</h2><p>Less searching. More standout moments.</p></div></div>
+          <div class="highlights-toolbar"><span>AUDIO-BASED HIGHLIGHTS</span><button id="manual" type="button" class="button small" disabled>+ Manual clip</button></div>
           <div id="clips" class="clips"></div>
           <div id="empty-clips" class="empty-clips">
-            <span aria-hidden="true">▥</span>
-            <strong>No clips yet</strong>
-            <p>Audio spikes help find moments worth a closer look.</p>
+            <div class="mini-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <strong>Big moments, incoming.</strong>
+            <p>Load a video to find audio peaks,<br>or create your own cut.</p>
           </div>
         </section>
       </div>
 
       <section class="panel preview-panel">
-        <div class="section-head"><span class="step">03</span><div><h2>Preview &amp; edit</h2><p>Fine-tune the cut before exporting.</p></div><span class="ratio">9:16</span></div>
-        <div class="stage">
-          <div class="portrait">
-            <canvas id="preview" width="360" height="640" aria-label="Vertical clip preview" hidden></canvas>
-            <div id="empty-preview" class="empty-preview">
-              <span aria-hidden="true">▷</span>
-              <strong>Vertical preview</strong>
-              <small>Your clip appears here</small>
+        <div class="section-head"><span class="step">03</span><div><h2>MAKE THE CUT</h2><p>A little polish. A lot of replay value.</p></div><span class="ratio"><span></span> 9:16 VERTICAL</span></div>
+        <div class="edit-workspace">
+          <div class="preview-column">
+            <div class="stage">
+              <div class="stage-label"><span>LIVE PREVIEW</span><span aria-hidden="true">⌗</span></div>
+              <div class="portrait">
+                <canvas id="preview" width="360" height="640" aria-label="Vertical clip preview" hidden></canvas>
+                <div id="empty-preview" class="empty-preview">
+                  <div class="frame-corner corner-tl" aria-hidden="true"></div><div class="frame-corner corner-tr" aria-hidden="true"></div><div class="frame-corner corner-bl" aria-hidden="true"></div><div class="frame-corner corner-br" aria-hidden="true"></div>
+                  <div class="preview-reticle" aria-hidden="true"><span>↗</span></div>
+                  <strong>YOUR CLIP.<br><em>CENTER STAGE.</em></strong>
+                  <small>LOAD A RECORDING TO BEGIN</small>
+                  <div class="preview-ticks" aria-hidden="true">│ │ │ │ │ │ │ │ │ │ │ │ │</div>
+                </div>
+              </div>
+              <div id="playback" class="playback" hidden><button type="button" id="play" class="button small">▶ Play</button><input type="range" id="scrub" step="0.01" aria-label="Preview position"><output id="position">0:00</output></div>
+              <div class="stage-bottom"><span>PORTRAIT CANVAS</span><span>720 × 1280</span></div>
             </div>
+            <div class="preview-note"><span aria-hidden="true">↳</span> Made for shorts. Ready for the feed.</div>
           </div>
-          <div id="playback" class="playback" hidden>
-            <button type="button" id="play" class="button small">▶ Play</button>
-            <input type="range" id="scrub" step="0.01" aria-label="Preview position">
-            <output id="position">0:00</output>
+          <div class="editor-column">
+            <div class="editor-heading"><span>THE FINISHING TOUCHES</span><span aria-hidden="true">↙</span></div>
+            <video id="video" playsinline preload="metadata" hidden></video>
+            <fieldset id="editor" class="editor" disabled>
+              <legend class="sr-only">Clip editing controls</legend>
+              <div class="trim"><label>IN POINT <span>sec</span><input type="number" min="0" step="any" id="start" placeholder="0.00"></label><label>OUT POINT <span>sec</span><input type="number" min="0" step="any" id="end" placeholder="0.00"></label></div>
+              <label>CLIP TITLE<input type="text" id="title" maxlength="80" placeholder="Name your next big moment"></label>
+              <label>ON-SCREEN CAPTION<textarea id="caption" rows="3" maxlength="140" placeholder="Say it louder. Burn a caption into your clip."></textarea></label>
+              <div class="framing-control"><label for="crop">HORIZONTAL FRAMING <output id="crop-value">50%</output></label><input type="range" id="crop" min="0" max="100" value="50"><div class="range-labels"><span>LEFT</span><span>CENTER</span><span>RIGHT</span></div></div>
+              <p id="trim-status" class="feedback" role="status"></p>
+              <button id="export" type="button" class="button primary export"><span>Export clip</span><span aria-hidden="true">↗</span></button>
+            </fieldset>
+            <p id="export-status" class="feedback" role="status"></p>
+            <a id="download" class="button download" hidden>Download clip</a>
+            <p class="export-note">VERTICAL FORMAT. MAXIMUM IMPACT.</p>
           </div>
         </div>
-        <video id="video" playsinline preload="metadata" hidden></video>
-        <fieldset id="editor" class="editor" disabled>
-          <div class="trim">
-            <label>Start (seconds)<input type="number" min="0" step="any" id="start"></label>
-            <label>End (seconds)<input type="number" min="0" step="any" id="end"></label>
-          </div>
-          <label>Clip title<input type="text" id="title" maxlength="80" placeholder="Give your clip a name"></label>
-          <label>On-screen caption<textarea id="caption" rows="2" maxlength="140" placeholder="Text to burn into the clip"></textarea></label>
-          <label for="crop">Horizontal framing <output id="crop-value">50%</output></label>
-          <input type="range" id="crop" min="0" max="100" value="50">
-          <div class="range-labels"><span>Left</span><span>Right</span></div>
-          <p id="trim-status" class="feedback" role="status"></p>
-          <button id="export" type="button" class="button primary export"><span aria-hidden="true">↓</span> Export clip</button>
-        </fieldset>
-        <p id="export-status" class="feedback" role="status"></p>
-        <a id="download" class="button download" hidden>Download clip</a>
       </section>
     </div>
-    <footer><span>Clipper Studio · Your footage never leaves this browser.</span><div><a href="../terms.html">Terms</a><a href="../privacy.html">Privacy</a></div></footer>
+    <footer><span><span class="footer-logo" aria-hidden="true">ϟ</span> LESS EDITING. MORE LEGENDARY.</span><div><span>CLIPPER STUDIO</span><a href="../terms.html">Terms</a><a href="../privacy.html">Privacy</a></div></footer>
   </main>
 </body>
 </html>
