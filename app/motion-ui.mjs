@@ -20,6 +20,10 @@ reducedMotion.addEventListener("change", () => {
   if (!reducedMotion.matches) return;
   activeAnimations.forEach(animation => animation.complete());
   activeAnimations.clear();
+  // Finishing a hover/press spring ends at its active pose. Reset those poses
+  // immediately so switching the preference mid-gesture cannot leave one stuck.
+  animate(".button, .rail-link, .logo", { y: 0, scale: 1 }, { duration: 0 });
+  animate(".upload-orbit", { y: 0, rotate: 0 }, { duration: 0 });
 });
 
 move("[data-entrance]", { opacity: [0, 1], y: [15, 0] }, { delay: stagger(.065), stiffness: 200, damping: 26 });
@@ -118,9 +122,13 @@ function scrubAt(event) {
 }
 track.addEventListener("pointerdown", event => {
   if (event.button !== 0 || $("scrub").disabled || $("playback").hidden) return;
+  // Do not let the clip title start a native text selection/drag and cancel
+  // pointer capture partway through a scrub gesture.
+  event.preventDefault();
   track.setPointerCapture(event.pointerId);
   scrubAt(event);
 });
+track.addEventListener("dragstart", event => event.preventDefault());
 track.addEventListener("pointermove", event => {
   if (track.hasPointerCapture(event.pointerId)) scrubAt(event);
 });

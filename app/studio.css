@@ -156,7 +156,7 @@ canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
 #timeline-title { max-width: calc(100% - 30px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timeline-playhead { position: absolute; width: 1px; top: 0; bottom: 0; background: #b6d2ff; left: 0; opacity: 0; pointer-events: none; }
 .timeline-playhead::before { content: ""; position: absolute; top: 0; left: -3px; width: 7px; height: 6px; background: var(--accent); clip-path: polygon(0 0, 100% 0, 100% 50%, 50% 100%, 0 50%); }
-.timeline-track.ready { cursor: ew-resize; touch-action: pan-y; }
+.timeline-track.ready { cursor: ew-resize; touch-action: none; user-select: none; -webkit-user-select: none; }
 .timeline-track.ready .timeline-playhead { opacity: 1; }
 .timeline-track.invalid { cursor: not-allowed; opacity: .45; }
 .timeline-track.ready .timeline-region { color: #a1b1ca; border-color: #b6d2ff55; background-color: #86a0c712; }
