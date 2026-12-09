@@ -1,4 +1,3 @@
-Output from command in shell 628f80:
 import { findHighlights } from "./highlights.mjs";
 import { drawFrame, framingAxis, resolveVideoDuration } from "./media.mjs";
 import { canExport, exportClip } from "./export.mjs";
@@ -409,6 +408,3 @@ $("export").addEventListener("click", async () => {
   }
 });
 $("export-support").hidden = supportsExport;
-
-
-Exit code: 0
