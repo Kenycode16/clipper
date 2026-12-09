@@ -71,7 +71,7 @@
           <div id="playback" class="playback" hidden>
             <button type="button" id="play" class="button small">▶ Play</button>
             <input type="range" id="scrub" step="0.01" aria-label="Preview position">
-            <output id="position">0:00</output>
+            <span id="position" aria-hidden="true">0:00</span>
           </div>
         </div>
         <video id="video" playsinline preload="metadata" hidden></video>
@@ -82,15 +82,15 @@
           </div>
           <label>Clip title (also the file name)<input type="text" id="title" maxlength="80" placeholder="Give your clip a name"></label>
           <label>On-screen caption (optional)<textarea id="caption" rows="2" maxlength="140" placeholder="Type text to show on the video"></textarea></label>
-          <label for="crop">Shift the frame left or right <output id="crop-value">50%</output></label>
+          <label for="crop">Shift the frame left or right <span id="crop-value" aria-hidden="true">50%</span></label>
           <input type="range" id="crop" min="0" max="100" value="50">
           <div class="range-labels"><span>Left</span><span>Right</span></div>
           <p id="trim-status" class="feedback" role="status"></p>
           <p id="export-hint" class="feedback">Preparing the download takes about as long as the clip. Keep this tab visible.</p>
-          <button id="export" type="button" class="button primary export">Prepare download</button>
         </fieldset>
+        <button id="export" type="button" class="button primary export" disabled hidden>Prepare download</button>
         <p id="export-support" class="feedback" hidden>This browser can’t prepare downloads. Try Clipper in a current desktop browser.</p>
-        <p id="export-status" class="feedback" role="status"></p>
+        <p class="feedback"><span id="export-status" role="status"></span><span id="export-progress" aria-hidden="true"></span></p>
         <a id="download" class="button primary download" hidden>Download clip</a>
       </section>
     </div>
