@@ -10,6 +10,11 @@ const frameRate = 30;
 const videoBitrate = 8_000_000;
 const audioBitrate = 160_000;
 
+function canvasFramesKeepLimitedRange() {
+  const ua = navigator.userAgent;
+  return /Edg\//.test(ua) || (/Version\/.*Safari\//.test(ua) && !/Chrome\//.test(ua));
+}
+
 export async function encodeWithWebCodecs(file, clip, caption, onProgress) {
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   let bitmap;
@@ -27,8 +32,10 @@ export async function encodeWithWebCodecs(file, clip, caption, onProgress) {
     registerAacEncoder();
     bitmap = caption ? await createImageBitmap(caption) : null;
     const canvas = new OffscreenCanvas(width, height);
-    const context = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
-    const pixels = new Uint8Array(width * height * 3 / 2);
+    // Chromium can encode RGB canvas frames as full-range H.264 (yuvj420p).
+    const directCanvasFrame = canvasFramesKeepLimitedRange();
+    const context = canvas.getContext("2d", { alpha: false, willReadFrequently: !directCanvasFrame });
+    const pixels = directCanvasFrame ? null : new Uint8Array(width * height * 3 / 2);
     const colorSpace = { matrix: "bt709", primaries: "bt709", transfer: "bt709", fullRange: false };
     const target = new BufferTarget();
     const conversion = await Conversion.init({
@@ -48,10 +55,14 @@ export async function encodeWithWebCodecs(file, clip, caption, onProgress) {
         process(sample) {
           sample.draw(context, ...coverFrame(canvas, sample.displayWidth, sample.displayHeight, clip.crop));
           if (bitmap) context.drawImage(bitmap, 0, 0);
+          const timing = { timestamp: sample.microsecondTimestamp, duration: sample.microsecondDuration };
+          if (directCanvasFrame) {
+            return new VideoSample(new VideoFrame(canvas, { ...timing, alpha: "discard" }));
+          }
           toI420(context.getImageData(0, 0, width, height).data, width, height, pixels);
           return new VideoSample(new VideoFrame(pixels, {
             format: "I420", codedWidth: width, codedHeight: height, colorSpace,
-            timestamp: sample.microsecondTimestamp, duration: sample.microsecondDuration,
+            ...timing,
           }));
         },
       },
