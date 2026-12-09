@@ -3,94 +3,70 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Find highlights in your stream recordings and export vertical clips without uploading your footage.">
-  <title>Clipper Studio — Stream highlights</title>
+  <meta name="description" content="Find your best stream moments. A private, on-device workspace for making vertical clips.">
+  <meta name="theme-color" content="#0c0f13">
+  <title>Clipper Studio — Make the cut</title>
   <link rel="stylesheet" href="studio.css">
   <script type="module" src="studio.mjs"></script>
+  <script type="module" src="motion-ui.mjs"></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="shell topbar-inner">
-      <a class="brand" href="../"><span class="brand-icon" aria-hidden="true">✂</span> Clipper <span class="brand-divider"></span><span class="brand-sub">Studio</span></a>
-      <span class="privacy"><span></span> On-device processing</span>
-    </div>
-  </header>
-
-  <main class="shell">
-    <section class="intro">
-      <p class="eyebrow"><span></span> THE STREAM CLIPPING STUDIO</p>
-      <h1>Turn streams into <em>shorts.</em></h1>
-      <p>Find the loudest moments, frame them for vertical, and download a clip ready to share.</p>
-    </section>
-
-    <div class="workspace">
-      <div class="column">
-        <section class="panel">
-          <div class="section-head"><span class="step">01</span><div><h2>Source video</h2><p>Start with a stream recording from your device.</p></div></div>
-          <label class="upload" id="drop" for="file">
-            <input id="file" type="file" accept="video/*,.mkv">
-            <svg class="upload-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 16V4m-4 4 4-4 4 4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <strong id="filename">Choose a video</strong>
-            <small id="file-info">or drop one here · MP4, WebM, or other browser-supported video</small>
-          </label>
-          <div class="scan-row">
-            <label>Clip length
-              <select id="length">
-                <option value="15">15 seconds</option><option value="30" selected>30 seconds</option><option value="60">60 seconds</option>
-              </select>
-            </label>
-            <button type="button" id="scan" class="button primary" disabled><span aria-hidden="true">✦</span> Find highlights</button>
-          </div>
-          <p id="source-status" class="feedback" role="status"></p>
-        </section>
-
-        <section class="panel">
-          <div class="section-head"><span class="step">02</span><div><h2>Highlights</h2><p>Select a clip to refine it, or make your own.</p></div><button id="manual" type="button" class="button small" disabled>+ Manual clip</button></div>
-          <div id="clips" class="clips"></div>
-          <div id="empty-clips" class="empty-clips">
-            <span aria-hidden="true">▥</span>
-            <strong>No clips yet</strong>
-            <p>Audio spikes help find moments worth a closer look.</p>
-          </div>
+  <svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+    <symbol id="i-cut" viewBox="0 0 24 24"><path d="m8 8 12 12M8 16 20 4"/><circle cx="5.5" cy="6.5" r="3.5"/><circle cx="5.5" cy="17.5" r="3.5"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+    <symbol id="i-film" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 3v18M17 3v18M3 8h4M3 16h4M17 8h4M17 16h4"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3ZM20 2v4m-2-2h4"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 4-4 7-8 9-4-2-8-5-8-9V6l8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .6-1.5 1-1.5 2M12 16h.01"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-5-5 5 5-5 5"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-frame" viewBox="0 0 24 24"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  </defs></svg>
+  <a class="skip-link" href="#workspace">Skip to editor</a>
+  <aside class="rail" aria-label="Workspace navigation">
+    <a class="logo" href="../" aria-label="Clipper home"><svg><use href="#i-cut"/></svg></a>
+    <nav class="rail-links"><a class="rail-link active" href="#workspace" aria-label="Studio" aria-current="page"><svg><use href="#i-grid"/></svg><span>Studio</span></a><a class="rail-link" href="#source-panel" aria-label="Source video"><svg><use href="#i-upload"/></svg><span>Source</span></a><a class="rail-link" href="#highlights-panel" aria-label="Highlights"><svg><use href="#i-film"/></svg><span>Clips</span></a></nav>
+    <button class="rail-link help-trigger" type="button" aria-label="How to use Clipper"><svg><use href="#i-help"/></svg><span>Guide</span></button><a class="rail-avatar" href="../privacy.html" aria-label="Your privacy"><svg><use href="#i-shield"/></svg></a>
+  </aside>
+  <div class="app-shell">
+    <header class="topbar"><a class="brand" href="./">clipper<span>studio</span><span class="beta">BETA</span></a><div class="breadcrumb"><span>Workspace</span><span class="slash">/</span><span id="session-name">Untitled session</span></div><div class="topbar-actions"><span class="privacy"><span class="status-dot"></span> On-device processing</span><button class="button quiet help-trigger" type="button">Quick guide <svg><use href="#i-arrow"/></svg></button></div></header>
+    <main id="workspace" class="shell">
+      <section class="intro" data-entrance><div><p class="eyebrow"><span></span> YOUR CREATIVE WORKSPACE</p><h1>Make the cut<span>.</span></h1><p>Long streams. Standout moments. A little less in between.</p></div><div class="intro-note"><svg><use href="#i-shield"/></svg><div><strong>Your footage. Your space.</strong><span>No uploads. No waiting on the cloud.</span></div></div></section>
+      <div class="workspace">
+        <div class="source-column">
+          <section id="source-panel" class="panel source-panel" data-entrance tabindex="-1">
+            <div class="section-head"><span class="step">01</span><h2>Source video</h2><span class="head-note">START HERE</span></div>
+            <label class="upload" id="drop" for="file"><input id="file" type="file" accept="video/*,.mkv"><span class="upload-orbit" aria-hidden="true"><svg><use href="#i-upload"/></svg><span class="orbit-dot"></span></span><strong id="filename">Drop your recording</strong><span class="upload-browse">or <u>browse files</u> <svg><use href="#i-arrow"/></svg></span><small id="file-info">MP4, WebM &amp; browser-supported video</small><span class="upload-corner top-left"></span><span class="upload-corner bottom-right"></span></label>
+            <div class="scan-row"><label for="length">Target duration</label><select id="length"><option value="15">15 seconds</option><option value="30" selected>30 seconds</option><option value="60">60 seconds</option></select></div>
+            <button type="button" id="scan" class="button primary" disabled><svg><use href="#i-spark"/></svg> Find highlights <svg class="button-arrow"><use href="#i-arrow"/></svg></button><p id="source-status" class="feedback" role="status"></p><p class="source-note"><svg><use href="#i-shield"/></svg> Files stay on this device</p>
+          </section>
+          <section id="highlights-panel" class="panel highlights-panel" data-entrance tabindex="-1"><div class="section-head"><span class="step">02</span><h2>Highlights <span id="clip-count" class="count">0</span></h2><button id="manual" type="button" class="button icon-button" disabled aria-label="Add manual clip" title="Add manual clip"><svg><use href="#i-plus"/></svg></button></div><div id="clips" class="clips" aria-label="Your clips"></div><div id="empty-clips" class="empty-clips"><div class="empty-stack" aria-hidden="true"><span></span><span></span><span><svg><use href="#i-film"/></svg></span></div><strong>Good moments start here</strong><p>Find the peaks in your recording,<br>or add a manual clip with +.</p></div></section>
+          <p class="workflow-note"><span>IMPORT</span><i></i><span>REFINE</span><i></i><span>EXPORT</span></p>
+        </div>
+        <section class="panel preview-panel" data-entrance>
+          <div class="section-head preview-heading"><span class="step">03</span><h2>The cutting room</h2><span class="monitor-indicator"><span></span> PREVIEW</span><span class="ratio">9:16</span></div>
+          <div class="edit-layout"><div class="monitor">
+            <div class="stage"><span class="stage-label">VERTICAL CANVAS</span><div class="portrait"><canvas id="preview" width="360" height="640" aria-label="Vertical clip preview" hidden></canvas><div id="empty-preview" class="empty-preview"><span class="canvas-tag"><span></span> READY WHEN YOU ARE</span><div class="ribbon-art" aria-hidden="true"><svg viewBox="0 0 250 280" fill="none"><defs><linearGradient id="ribbon" x1="30" y1="0" x2="220" y2="260" gradientUnits="userSpaceOnUse"><stop stop-color="#e1ffb5"/><stop offset=".45" stop-color="#baf56d"/><stop offset="1" stop-color="#356538"/></linearGradient></defs><g stroke="url(#ribbon)" stroke-width="1.1"><path d="M15 205C-20 90 215 190 230 65M19 211C-15 84 215 196 226 59M23 217C-10 78 215 202 222 53M27 223C-5 72 215 208 218 47M31 229C0 66 215 214 214 41M35 235C5 60 215 220 210 35M39 241C10 54 215 226 206 29M43 247C15 48 215 232 202 23M47 253C20 42 215 238 198 17M51 259C25 36 215 244 194 11M55 265C30 30 215 250 190 5M59 271C35 24 215 256 186-1M63 277C40 18 215 262 182-7M67 283C45 12 215 268 178-13M71 289C50 6 215 274 174-19M75 295C55 0 215 280 170-25M79 301C60-6 215 286 166-31M83 307C65-12 215 292 162-37M87 313C70-18 215 298 158-43M91 319C75-24 215 304 154-49"/></g></svg></div><div class="canvas-copy"><strong>Your moment.<br>In focus.</strong><small>Select a clip to bring it to life.</small></div><div class="canvas-foot"><svg><use href="#i-frame"/></svg><span>720 × 1280</span></div></div></div><span class="stage-footer"><span></span> Nothing leaves your browser</span></div>
+            <video id="video" playsinline preload="metadata" hidden></video>
+            <div class="timeline"><div class="timeline-heading"><span><svg><use href="#i-film"/></svg> CLIP TIMELINE</span><output id="clip-duration">—</output></div><div id="timeline-track" class="timeline-track" aria-hidden="true"><div class="timeline-ruler"></div><div class="timeline-region"><span class="trim-handle"></span><span id="timeline-title">Your next great clip</span><span class="trim-handle"></span></div><div id="timeline-playhead" class="timeline-playhead"></div></div><div id="playback" class="playback" hidden><button type="button" id="play" class="button small">▶ Play</button><input type="range" id="scrub" step="0.01" aria-label="Preview position"><output id="position">0:00</output></div><p id="timeline-empty" class="timeline-empty">Import a video to start shaping your story.</p></div>
+          </div><div class="inspector">
+            <div class="inspector-heading"><svg><use href="#i-sliders"/></svg><h3>Clip details</h3><span class="inspector-dot"></span></div>
+            <fieldset id="editor" class="editor" disabled>
+              <div class="control-section"><span class="control-label">THE CUT</span><div class="trim"><label>Start <span>SEC</span><input type="number" min="0" step="any" id="start" placeholder="0.00"></label><label>End <span>SEC</span><input type="number" min="0" step="any" id="end" placeholder="0.00"></label></div><p id="trim-status" class="feedback" role="status"></p></div>
+              <div class="control-section"><label for="title">Clip title</label><input type="text" id="title" maxlength="80" placeholder="Give your moment a name"><label for="caption" class="caption-label">On-screen caption <span>OPTIONAL</span></label><textarea id="caption" rows="3" maxlength="140" placeholder="Say it in your own words…"></textarea><p class="field-hint">Burned into your exported clip.</p></div>
+              <div class="control-section"><label for="crop">Horizontal framing <output id="crop-value">50%</output></label><div class="framing-control"><svg><use href="#i-frame"/></svg><input type="range" id="crop" min="0" max="100" value="50"></div><div class="range-labels"><span>Left</span><span>Center</span><span>Right</span></div></div>
+              <div class="export-section"><div class="export-format"><svg><use href="#i-film"/></svg><span>Vertical video <small>720 × 1280 · 9:16</small></span><span class="format-tag">HD</span></div><button id="export" type="button" class="button primary export"><svg><use href="#i-download"/></svg> Export clip <svg class="button-arrow"><use href="#i-arrow"/></svg></button><p class="export-hint">Made for the feed. Ready when you are.</p></div>
+            </fieldset><p id="export-status" class="feedback" role="status"></p><a id="download" class="button download" hidden>Download clip</a>
+          </div></div>
         </section>
       </div>
-
-      <section class="panel preview-panel">
-        <div class="section-head"><span class="step">03</span><div><h2>Preview &amp; edit</h2><p>Fine-tune the cut before exporting.</p></div><span class="ratio">9:16</span></div>
-        <div class="stage">
-          <div class="portrait">
-            <canvas id="preview" width="360" height="640" aria-label="Vertical clip preview" hidden></canvas>
-            <div id="empty-preview" class="empty-preview">
-              <span aria-hidden="true">▷</span>
-              <strong>Vertical preview</strong>
-              <small>Your clip appears here</small>
-            </div>
-          </div>
-          <div id="playback" class="playback" hidden>
-            <button type="button" id="play" class="button small">▶ Play</button>
-            <input type="range" id="scrub" step="0.01" aria-label="Preview position">
-            <output id="position">0:00</output>
-          </div>
-        </div>
-        <video id="video" playsinline preload="metadata" hidden></video>
-        <fieldset id="editor" class="editor" disabled>
-          <div class="trim">
-            <label>Start (seconds)<input type="number" min="0" step="any" id="start"></label>
-            <label>End (seconds)<input type="number" min="0" step="any" id="end"></label>
-          </div>
-          <label>Clip title<input type="text" id="title" maxlength="80" placeholder="Give your clip a name"></label>
-          <label>On-screen caption<textarea id="caption" rows="2" maxlength="140" placeholder="Text to burn into the clip"></textarea></label>
-          <label for="crop">Horizontal framing <output id="crop-value">50%</output></label>
-          <input type="range" id="crop" min="0" max="100" value="50">
-          <div class="range-labels"><span>Left</span><span>Right</span></div>
-          <p id="trim-status" class="feedback" role="status"></p>
-          <button id="export" type="button" class="button primary export"><span aria-hidden="true">↓</span> Export clip</button>
-        </fieldset>
-        <p id="export-status" class="feedback" role="status"></p>
-        <a id="download" class="button download" hidden>Download clip</a>
-      </section>
-    </div>
-    <footer><span>Clipper Studio · Your footage never leaves this browser.</span><div><a href="../terms.html">Terms</a><a href="../privacy.html">Privacy</a></div></footer>
-  </main>
+      <footer><span><span class="status-dot"></span> A little less editing. A lot more creating.</span><div><span>CLIPPER STUDIO</span><a href="../terms.html">Terms</a><a href="../privacy.html">Privacy</a></div></footer>
+    </main>
+  </div>
+  <dialog id="guide" aria-labelledby="guide-title"><div class="guide-top"><span class="eyebrow">FROM STREAM TO STANDOUT</span><button id="close-guide" type="button" class="button icon-button" aria-label="Close guide"><svg><use href="#i-close"/></svg></button></div><h2 id="guide-title">Three steps. One great moment.</h2><ol><li><span>01</span><div><strong>Bring your footage</strong><p>Choose a recording from your device. It stays in your browser, and edits aren't saved after a reload.</p></div></li><li><span>02</span><div><strong>Find your moment</strong><p>Find highlights by audio loudness, or add a manual clip. Adjust the cut, caption, and vertical framing.</p></div></li><li><span>03</span><div><strong>Make it yours. Take it with you.</strong><p>Export a 720 × 1280 MP4 or WebM. Keep this tab visible while it plays through, then download and share it yourself.</p></div></li></ol><button id="guide-done" type="button" class="button primary">Let's make the cut <svg><use href="#i-arrow"/></svg></button></dialog>
 </body>
 </html>
