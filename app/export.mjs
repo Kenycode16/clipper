@@ -8,7 +8,8 @@ export function canExport(canvas) {
 }
 
 export function encodeArgs({ start, end, crop }, hasCaption, hasAudio) {
-  const framing = `crop=min(iw\\,ih*9/16):min(ih\\,iw*16/9):(iw-ow)*${crop / 100}:(ih-oh)/2`;
+  const position = String(crop / 100);
+  const framing = `crop=min(iw\\,ih*9/16):min(ih\\,iw*16/9):if(gt(iw*16\\,ih*9)\\,(iw-ow)*${position}\\,(iw-ow)/2):if(lt(iw*16\\,ih*9)\\,(ih-oh)*${position}\\,(ih-oh)/2)`;
   const portrait = `${framing},scale=${width}:${height},setsar=1,fps=30`;
   return [
     "-ss", String(start), "-i", "/input/source",
@@ -25,19 +26,19 @@ export function encodeArgs({ start, end, crop }, hasCaption, hasAudio) {
   ];
 }
 
-async function captionImage(caption) {
+async function captionImage(caption, captionStyle) {
   if (!caption.trim()) return null;
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
-  drawCaption(canvas, caption);
+  drawCaption(canvas, caption, captionStyle);
   const png = await new Promise(resolve => canvas.toBlob(resolve));
   if (!png) throw new Error("Could not render the caption.");
   return png;
 }
 
 export async function exportClip(file, clip, onProgress, onFallback) {
-  const caption = await captionImage(clip.caption);
+  const caption = await captionImage(clip.caption, clip.captionStyle);
   const worker = new Worker(new URL("./export-worker.mjs", import.meta.url), { type: "module" });
   try {
     const bytes = await new Promise((resolve, reject) => {

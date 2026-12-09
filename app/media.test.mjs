@@ -1,6 +1,50 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { resolveVideoDuration } from "./media.mjs";
+import { drawFrame, framingAxis, resolveVideoDuration } from "./media.mjs";
+
+function render(sourceWidth, sourceHeight, clip) {
+  const calls = [];
+  const ctx = {
+    drawImage: (_, ...args) => calls.push(["image", ...args]),
+    measureText: text => ({ width: [...text].length * 40 }),
+    fillRect: (...args) => calls.push(["box", ...args]),
+    strokeText: (...args) => calls.push(["stroke", ...args]),
+    fillText: (...args) => calls.push(["text", ...args]),
+  };
+  const canvas = { width: 720, height: 1280, getContext: () => ctx };
+  const video = { videoWidth: sourceWidth, videoHeight: sourceHeight, readyState: 2 };
+  drawFrame(canvas, video, { crop: 50, caption: "", ...clip });
+  return calls;
+}
+
+test("framing moves along the cropped axis and leaves exact aspect sources alone", () => {
+  assert.equal(framingAxis(1440, 1280, 720, 1280), "horizontal");
+  assert.equal(framingAxis(720, 1600, 720, 1280), "vertical");
+  assert.equal(framingAxis(360, 640, 720, 1280), null);
+  assert.deepEqual(render(1440, 1280, { crop: 100 }), [["image", -720, 0, 1440, 1280]]);
+  assert.deepEqual(render(720, 1600, { crop: 75 }), [["image", 0, -240, 720, 1600]]);
+  assert.deepEqual(render(360, 640, { crop: 0 }), [["image", 0, 0, 720, 1280]]);
+});
+
+test("caption wraps words and keeps boxed or outlined text inside the crop", () => {
+  const caption = "Watch this now\n123456789012345678 and go";
+  const boxed = render(720, 1280, { caption, captionStyle: "box" });
+  const outlined = render(720, 1280, { caption, captionStyle: "outline" });
+  const text = boxed.filter(([type]) => type === "text");
+  assert.deepEqual(text.map(([, line]) => line), ["Watch this now", "12345678901234", "5678 and go"]);
+  assert.equal(outlined.filter(([type]) => type === "stroke").length, text.length);
+  assert.ok(!boxed.some(([type]) => type === "stroke"));
+  const [, x, y, boxWidth, boxHeight] = boxed.find(([type]) => type === "box");
+  assert.ok(x > 720 * 0.08 && x + boxWidth < 720 * 0.92);
+  assert.ok(y > 1280 * 0.1 && y + boxHeight < 1280 * 0.8);
+});
+
+test("excessive line breaks reflow rather than placing captions above the video", () => {
+  const calls = render(720, 1280, { caption: Array(60).fill("A").join("\n") });
+  const text = calls.filter(([type]) => type === "text");
+  assert.equal(text.map(([, line]) => line).join(" "), Array(60).fill("A").join(" "));
+  assert.ok(text.every(([, , , y]) => y >= 1280 * 0.1));
+});
 
 test("duration recovery seeks past the end, then restores the original position", async () => {
   const video = Object.assign(new EventTarget(), { duration: Infinity, currentTime: 0, seeking: true });

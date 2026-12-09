@@ -1,22 +1,59 @@
-export function drawFrame(canvas, video, crop, caption) {
-  const ctx = canvas.getContext("2d");
-  if (video.readyState < 2) return;
-  ctx.drawImage(video, ...coverFrame(canvas, video.videoWidth, video.videoHeight, crop));
-  drawCaption(canvas, caption);
+export function framingAxis(sourceWidth, sourceHeight, width, height) {
+  const difference = sourceWidth * height - sourceHeight * width;
+  return difference > 0 ? "horizontal" : difference < 0 ? "vertical" : null;
+}
+
+const graphemes = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+  : null;
+
+function wrapCaption(caption, fits) {
+  return caption.trim().split("\n").flatMap(paragraph => {
+    const lines = [];
+    let line = "";
+    for (const word of paragraph.trim().split(/\s+/u)) {
+      if (line) {
+        if (fits(`${line} ${word}`)) {
+          line += ` ${word}`;
+          continue;
+        }
+        lines.push(line);
+        line = "";
+      }
+      if (fits(word)) {
+        line = word;
+      } else {
+        for (const { segment } of graphemes?.segment(word) ?? Array.from(word, segment => ({ segment }))) {
+          if (line && !fits(line + segment)) {
+            lines.push(line);
+            line = "";
+          }
+          line += segment;
+        }
+      }
+    }
+    return [...lines, line];
+  });
 }
 
 export function coverFrame({ width, height }, sourceWidth, sourceHeight, crop) {
   const scale = Math.max(width / sourceWidth, height / sourceHeight);
   const w = sourceWidth * scale;
   const h = sourceHeight * scale;
-  return [(width - w) * crop / 100, (height - h) / 2, w, h];
+  const axis = framingAxis(sourceWidth, sourceHeight, width, height);
+  return [
+    axis === "horizontal" ? (width - w) * crop / 100 : (width - w) / 2,
+    axis === "vertical" ? (height - h) * crop / 100 : (height - h) / 2,
+    w,
+    h,
+  ];
 }
 
-export function drawCaption(canvas, caption) {
-  if (!caption.trim()) return;
-
+export function drawCaption(canvas, caption, captionStyle = "outline") {
   const { width, height } = canvas;
   const ctx = canvas.getContext("2d");
+  if (!caption.trim()) return;
+
   const font = Math.round(width * 0.057);
   ctx.font = `800 ${font}px system-ui, sans-serif`;
   ctx.textAlign = "center";
@@ -24,29 +61,32 @@ export function drawCaption(canvas, caption) {
   ctx.lineJoin = "round";
   ctx.lineWidth = font * 0.17;
   ctx.strokeStyle = "#11121a";
-  ctx.fillStyle = "#fff";
-  const lines = [];
-  let line = "";
-  for (const char of caption.trim()) {
-    if (char === "\n" || ctx.measureText(line + char).width > width * 0.84) {
-      if (char !== "\n" && line.includes(" ") && char !== " ") {
-        const space = line.lastIndexOf(" ");
-        lines.push(line.slice(0, space));
-        line = line.slice(space + 1) + char;
-      } else {
-        lines.push(line.trim());
-        line = char.trimStart();
-      }
-    } else {
-      line += char;
-    }
+  const spacing = font * 1.25;
+  const lastBaseline = height * 0.77;
+  const fits = text => ctx.measureText(text).width <= width * 0.8;
+  let lines = wrapCaption(caption, fits);
+  if (lastBaseline - (lines.length - 1) * spacing - font * 0.75 < height * 0.1) {
+    lines = wrapCaption(caption.replace(/\n/g, " "), fits);
   }
-  lines.push(line.trim());
+  const firstBaseline = lastBaseline - (lines.length - 1) * spacing;
+  if (captionStyle === "box") {
+    const boxWidth = Math.max(...lines.map(text => ctx.measureText(text).width)) + font;
+    ctx.fillStyle = "#11121a";
+    ctx.fillRect((width - boxWidth) / 2, firstBaseline - font * 0.75, boxWidth, lastBaseline - firstBaseline + font * 1.5);
+  }
+  ctx.fillStyle = "#fff";
   lines.forEach((text, i) => {
-    const y = height * 0.82 - (lines.length - 1 - i) * font * 1.25;
-    ctx.strokeText(text, width / 2, y);
+    const y = firstBaseline + i * spacing;
+    if (captionStyle !== "box") ctx.strokeText(text, width / 2, y);
     ctx.fillText(text, width / 2, y);
   });
+}
+
+export function drawFrame(canvas, video, { crop, caption, captionStyle }) {
+  const ctx = canvas.getContext("2d");
+  if (video.readyState < 2) return;
+  ctx.drawImage(video, ...coverFrame(canvas, video.videoWidth, video.videoHeight, crop));
+  drawCaption(canvas, caption, captionStyle);
 }
 
 function waitForVideo(video, event) {
