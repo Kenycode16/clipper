@@ -1,13 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { audioLevels, canScanRecording, findHighlights } from "./highlights.mjs";
-
-test("automatic scanning allows recordings up to both limits", () => {
-  const maxBytes = 256 * 1024 ** 2;
-  assert.equal(canScanRecording(maxBytes, 1800), true);
-  assert.equal(canScanRecording(maxBytes + 1, 1), false);
-  assert.equal(canScanRecording(1, 1800.01), false);
-});
+import { audioLevels, createLevelMeter, findHighlights } from "./highlights.mjs";
 
 test("measures energy across channels without canceling opposite waveforms", () => {
   const buffer = {
@@ -29,4 +22,27 @@ test("prioritizes louder clips, rejecting overlap and keeping clips inside the r
 test("short recordings get one full-length clip and silence gets no clip", () => {
   assert.deepEqual(findHighlights([{ time: 1, rms: 0.5 }], 5, 15), [{ start: 0, end: 5 }]);
   assert.deepEqual(findHighlights([{ time: 1, rms: 0 }], 60, 15), []);
+});
+
+test("incremental windows preserve stereo energy, late timestamps and gaps", () => {
+  const meter = createLevelMeter();
+  meter.add(-0.25, 4, 2, 2, [9, 9, 1, -1]);
+  meter.add(0.25, 4, 2, 2, [1, -1, 0, 0]);
+  meter.add(3599.5, 4, 2, 1, [0.5, -0.5]);
+  assert.deepEqual(meter.levels(), [
+    { time: 0.25, rms: 1 }, { time: 0.625, rms: 0 }, { time: 3599.625, rms: 0.5 }
+  ]);
+});
+
+test("ranks sustained reactions above steady loud gameplay and short transients", () => {
+  const levels = Array.from({ length: 480 }, (_, index) => {
+    const time = index / 2 + 0.25;
+    const background = time < 80 ? 0.45 : 0.05;
+    const reaction = time >= 175 && time < 177;
+    const transient = time === 140.25;
+    return { time, rms: reaction ? 0.4 : transient ? 0.7 : background };
+  });
+  const [best] = findHighlights(levels, 240, 15);
+  assert.ok(best.start <= 175 && best.end >= 177);
+  assert.deepEqual(findHighlights(levels.slice(0, 100), 50, 15), []);
 });

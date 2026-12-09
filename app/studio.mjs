@@ -1,5 +1,6 @@
-import { audioLevels, canScanRecording, findHighlights } from "./highlights.mjs";
+import { findHighlights } from "./highlights.mjs";
 import { drawFrame, exportClip, resolveVideoDuration } from "./media.mjs";
+import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
 
 const $ = id => document.getElementById(id);
@@ -15,6 +16,7 @@ let operation;
 let validTrim = false;
 let animation;
 let levels;
+let scanController;
 
 function formatTime(seconds) {
   const minutes = Math.floor(seconds / 60);
@@ -23,12 +25,12 @@ function formatTime(seconds) {
 
 function updateControls() {
   const ready = file && Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0 && !video.error;
-  const canScan = ready && canScanRecording(file.size, video.duration);
   const busy = Boolean(operation);
   $("file").disabled = busy;
-  $("scan").disabled = !canScan || operation === "export";
+  $("scan").disabled = !ready || operation === "export";
   if (operation === "scan") $("scan").setAttribute("aria-disabled", "true");
   else $("scan").removeAttribute("aria-disabled");
+  $("cancel-scan").hidden = !scanController;
   $("manual").disabled = !ready || busy;
   $("empty-clips-hint").hidden = Boolean($("scan-status").textContent);
   $("empty-clips-hint").textContent = ready
@@ -198,9 +200,6 @@ video.addEventListener("loadedmetadata", async () => {
   $("source-status").textContent = supported
     ? `Recording ready · ${formatTime(duration)}`
     : "This recording can’t be played here. Try an MP4 or WebM video.";
-  $("scan-status").textContent = supported && !canScanRecording(file.size, duration)
-    ? "This recording is too large or long for automatic highlights (up to 256 MiB and 30 minutes). You can still make your own clip."
-    : "";
   updateControls();
 });
 video.addEventListener("loadeddata", paint);
@@ -221,14 +220,18 @@ video.addEventListener("error", () => {
 
 $("scan").addEventListener("click", async () => {
   if (operation || $("scan").disabled) return;
+  scanController = new AbortController();
   operation = "scan";
   video.pause();
   $("scan-status").textContent = "Listening for loud moments…";
   updateControls();
   try {
     if (!levels) {
-      const audio = new OfflineAudioContext(1, 1, 16000);
-      levels = audioLevels(await audio.decodeAudioData(await file.arrayBuffer()));
+      levels = await scanAudio(file, video.duration, percent => {
+        $("scan-status").textContent = percent === null
+          ? "Trying another way to read the sound…"
+          : `Listening for loud moments… ${percent}%`;
+      }, scanController.signal);
     }
     const highlights = findHighlights(levels, video.duration, Number($("length").value));
     if (!highlights.length) {
@@ -240,12 +243,21 @@ $("scan").addEventListener("click", async () => {
     $("scan-status").textContent = `Found ${highlights.length} highlight${highlights.length === 1 ? "" : "s"}. Pick one to preview and edit.`;
     selectClip(found[0]);
   } catch {
-    $("scan-status").textContent = "Couldn’t read the sound in this recording. Choose Make my own to make a clip anyway.";
+    if (scanController.signal.aborted) {
+      $("scan-status").textContent = "Scan canceled. Choose Find highlights to try again, or Make my own.";
+    } else {
+      $("scan-status").textContent = canScanInMemory(file.size, video.duration)
+        ? "Couldn’t read the sound in this recording. Choose Make my own to make a clip anyway."
+        : "Couldn’t scan this recording, and it’s too large or long for the backup scanner. Choose Make my own to make a clip anyway.";
+    }
   } finally {
+    scanController = null;
     operation = undefined;
     updateControls();
   }
 });
+
+$("cancel-scan").addEventListener("click", () => scanController?.abort());
 
 $("manual").addEventListener("click", () => {
   const length = Math.min(video.duration, Number($("length").value));
