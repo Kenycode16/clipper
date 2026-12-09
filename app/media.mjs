@@ -96,22 +96,34 @@ export async function exportClip(video, canvas, clip, onProgress) {
       };
       recorder.onerror = () => reject(new Error("Recording failed."));
       finish = () => {
-        if (recorder.state !== "inactive") recorder.stop();
+        cancelAnimationFrame(animation);
+        if (recorder.state === "recording") recorder.stop();
+        else reject(new Error("The source video ended before recording started."));
       };
+      const frame = () => {
+        if (video.currentTime >= clip.end || video.ended) {
+          finish();
+          return;
+        }
+        if (video.currentTime > clip.start) {
+          drawFrame(canvas, video, clip.crop, clip.caption);
+          // The play promise can resolve before the source clock starts advancing.
+          if (recorder.state === "inactive") {
+            try {
+              recorder.start(250);
+            } catch (error) {
+              reject(error);
+              return;
+            }
+          }
+          onProgress((video.currentTime - clip.start) / (clip.end - clip.start));
+        }
+        animation = requestAnimationFrame(frame);
+      };
+      animation = requestAnimationFrame(frame);
     });
-    recorder.start(250);
     video.addEventListener("ended", stopAtEnd);
     video.addEventListener("error", stopAtEnd);
-    const frame = () => {
-      if (video.currentTime >= clip.end || video.ended) {
-        finish();
-        return;
-      }
-      drawFrame(canvas, video, clip.crop, clip.caption);
-      onProgress(Math.max(0, (video.currentTime - clip.start) / (clip.end - clip.start)));
-      animation = requestAnimationFrame(frame);
-    };
-    animation = requestAnimationFrame(frame);
     const blob = await recorded;
     if (video.error) throw new Error("The source video could not finish playing.");
     return blob;
