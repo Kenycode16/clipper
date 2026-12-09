@@ -1,5 +1,5 @@
 import { audioLevels, findHighlights } from "./highlights.mjs";
-import { drawFrame, exportClip, framingAxis } from "./media.mjs";
+import { drawFrame, exportClip, framingAxis, resolveVideoDuration } from "./media.mjs";
 
 const $ = id => document.getElementById(id);
 const video = $("video");
@@ -153,17 +153,20 @@ $("drop").addEventListener("drop", event => {
   loadFile(event.dataTransfer.files[0]);
 });
 
-video.addEventListener("loadedmetadata", () => {
+video.addEventListener("loadedmetadata", async () => {
+  const openingUrl = sourceUrl;
+  const duration = await resolveVideoDuration(video).catch(() => NaN);
+  if (sourceUrl !== openingUrl || video.error) return;
   const axis = framingAxis(video.videoWidth, video.videoHeight, canvas.width, canvas.height);
   $("framing").hidden = !axis;
   $("crop-axis").textContent = axis === "vertical" ? "Vertical framing" : "Horizontal framing";
   $("crop-min").textContent = axis === "vertical" ? "Top" : "Left";
   $("crop-max").textContent = axis === "vertical" ? "Bottom" : "Right";
-  $("start").max = video.duration;
-  $("end").max = video.duration;
-  const supported = Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0;
+  const supported = Number.isFinite(duration) && duration > 0 && video.videoWidth > 0;
+  $("start").max = supported ? duration : "";
+  $("end").max = supported ? duration : "";
   $("source-status").textContent = supported
-    ? `${formatTime(video.duration)} · ${video.videoWidth} × ${video.videoHeight} · Ready to clip`
+    ? `${formatTime(duration)} · ${video.videoWidth} × ${video.videoHeight} · Ready to clip`
     : "Choose a playable video with a known duration.";
   updateControls();
 });
