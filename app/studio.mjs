@@ -1,6 +1,7 @@
 import { findHighlights } from "./highlights.mjs";
 import { drawFrame, exportClip, resolveVideoDuration } from "./media.mjs";
 import { scanAudio } from "./scan.mjs";
+import { trimErrors } from "./trim.mjs";
 
 const $ = id => document.getElementById(id);
 const video = $("video");
@@ -10,7 +11,7 @@ let selected;
 let file;
 let sourceUrl;
 let downloadUrl;
-let busy = false;
+let operation;
 let validTrim = false;
 let animation;
 let levels;
@@ -23,15 +24,20 @@ function formatTime(seconds) {
 
 function updateControls() {
   const ready = file && Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0 && !video.error;
+  const busy = Boolean(operation);
   $("file").disabled = busy;
-  $("scan").disabled = !ready || busy;
+  $("scan").disabled = !ready || operation === "export";
+  if (operation === "scan") $("scan").setAttribute("aria-disabled", "true");
+  else $("scan").removeAttribute("aria-disabled");
   $("cancel-scan").hidden = !scanController;
   $("manual").disabled = !ready || busy;
   $("length").disabled = busy;
   $("editor").disabled = !selected || busy;
   $("play").disabled = !validTrim || busy;
   $("scrub").disabled = !validTrim || busy;
-  $("export").disabled = !validTrim || !globalThis.MediaRecorder || !canvas.captureStream;
+  $("export").disabled = !validTrim || !globalThis.MediaRecorder || !canvas.captureStream || operation === "scan";
+  if (operation === "export") $("export").setAttribute("aria-disabled", "true");
+  else $("export").removeAttribute("aria-disabled");
   $("clips").querySelectorAll("button").forEach(button => { button.disabled = busy; });
 }
 
@@ -39,6 +45,7 @@ function paint() {
   if (!selected || !validTrim) return;
   drawFrame(canvas, video, selected.crop, selected.caption);
   $("scrub").value = video.currentTime;
+  describeScrubPosition();
   $("position").textContent = formatTime(video.currentTime);
 }
 
@@ -77,10 +84,17 @@ function renderClips() {
   updateControls();
 }
 
+function describeScrubPosition() {
+  const scrub = $("scrub");
+  const valueText = `${scrub.valueAsNumber} ${scrub.valueAsNumber === 1 ? "second" : "seconds"}`;
+  if (scrub.getAttribute("aria-valuetext") !== valueText) scrub.setAttribute("aria-valuetext", valueText);
+}
+
 function syncTrim() {
   $("scrub").min = selected.start;
   $("scrub").max = selected.end;
   $("scrub").value = selected.start;
+  describeScrubPosition();
 }
 
 function selectClip(clip) {
@@ -92,9 +106,8 @@ function selectClip(clip) {
   $("end").value = clip.end;
   $("title").value = clip.title;
   $("caption").value = clip.caption;
-  $("crop").value = clip.crop;
-  $("crop-value").textContent = `${clip.crop}%`;
-  $("trim-status").textContent = "";
+  syncCrop();
+  showTrimError(false, false);
   $("empty-preview").hidden = true;
   $("playback").hidden = false;
   canvas.hidden = false;
@@ -110,10 +123,11 @@ function clearDownload() {
   $("download").hidden = true;
   $("download").removeAttribute("href");
   $("export-status").textContent = "";
+  $("export-progress").textContent = "";
 }
 
 function loadFile(next) {
-  if (busy || !next) return;
+  if (operation || !next) return;
   video.pause();
   video.removeAttribute("src");
   if (sourceUrl) URL.revokeObjectURL(sourceUrl);
@@ -127,7 +141,7 @@ function loadFile(next) {
   canvas.hidden = true;
   $("empty-preview").hidden = false;
   $("playback").hidden = true;
-  $("trim-status").textContent = "";
+  showTrimError(false, false);
   $("filename").textContent = file.name;
   $("file-info").textContent = `${(file.size / 1024 ** 2).toFixed(1)} MiB · Click to replace`;
   $("source-status").textContent = "Opening video…";
@@ -142,7 +156,7 @@ $("file").addEventListener("change", event => {
 });
 $("drop").addEventListener("dragover", event => {
   event.preventDefault();
-  if (!busy) $("drop").classList.add("drag");
+  if (!operation) $("drop").classList.add("drag");
 });
 $("drop").addEventListener("dragleave", () => $("drop").classList.remove("drag"));
 $("drop").addEventListener("drop", event => {
@@ -179,9 +193,9 @@ video.addEventListener("error", () => {
 });
 
 $("scan").addEventListener("click", async () => {
-  if (busy) return;
+  if (operation) return;
   scanController = new AbortController();
-  busy = true;
+  operation = "scan";
   video.pause();
   updateControls();
   $("source-status").textContent = "Reading audio track…";
@@ -208,7 +222,7 @@ $("scan").addEventListener("click", async () => {
       : "This browser couldn't scan the audio. Use Manual clip to create a cut.";
   } finally {
     scanController = null;
-    busy = false;
+    operation = undefined;
     updateControls();
   }
 });
@@ -223,14 +237,31 @@ $("manual").addEventListener("click", () => {
   selectClip(clip);
 });
 
+function showTrimError(startInvalid, endInvalid) {
+  for (const [id, invalid] of [["start", startInvalid], ["end", endInvalid]]) {
+    const input = $(id);
+    if (invalid) {
+      input.setAttribute("aria-invalid", "true");
+      input.setAttribute("aria-describedby", "trim-status");
+    } else {
+      input.removeAttribute("aria-invalid");
+      input.removeAttribute("aria-describedby");
+    }
+  }
+  const message = startInvalid || endInvalid
+    ? "Choose start and end times within the recording, at least a quarter second apart (or use the entire recording if shorter)."
+    : "";
+  if ($("trim-status").textContent !== message) $("trim-status").textContent = message;
+}
+
 function updateTrim() {
   video.pause();
   clearDownload();
   const start = $("start").valueAsNumber;
   const end = $("end").valueAsNumber;
-  const minimum = Math.min(0.25, video.duration);
-  validTrim = start >= 0 && end <= video.duration && end - start >= minimum - 1e-6;
-  $("trim-status").textContent = validTrim ? "" : "Choose start and end times within the recording, at least a quarter second apart (or use the entire recording if shorter).";
+  const { startInvalid, endInvalid } = trimErrors(start, end, video.duration);
+  validTrim = !startInvalid && !endInvalid;
+  showTrimError(startInvalid, endInvalid);
   if (validTrim) {
     Object.assign(selected, { start, end, edited: true });
     syncTrim();
@@ -253,14 +284,21 @@ $("caption").addEventListener("input", () => {
   selected.edited = true;
   paint();
 });
+function syncCrop() {
+  $("crop").value = selected.crop;
+  $("crop").setAttribute("aria-valuetext", `${selected.crop} percent`);
+  $("crop-value").textContent = `${selected.crop}%`;
+}
+
 $("crop").addEventListener("input", () => {
   clearDownload();
   selected.crop = Number($("crop").value);
   selected.edited = true;
-  $("crop-value").textContent = `${selected.crop}%`;
+  syncCrop();
   paint();
 });
 $("scrub").addEventListener("input", () => {
+  describeScrubPosition();
   video.pause();
   video.currentTime = Number($("scrub").value);
 });
@@ -278,8 +316,8 @@ $("play").addEventListener("click", async () => {
 });
 
 $("export").addEventListener("click", async () => {
-  if (busy || !validTrim) return;
-  busy = true;
+  if (operation || !validTrim) return;
+  operation = "export";
   video.pause();
   clearDownload();
   updateControls();
@@ -297,7 +335,10 @@ $("export").addEventListener("click", async () => {
       const percent = Math.floor(progress * 100);
       if (percent === previousPercent) return;
       previousPercent = percent;
-      $("export-status").textContent = `Exporting… ${percent}% · Keep this tab visible.`;
+      if ($("export-status").textContent !== "Exporting… Keep this tab visible.") {
+        $("export-status").textContent = "Exporting… Keep this tab visible.";
+      }
+      $("export-progress").textContent = ` · ${percent}%`;
     });
     const extension = blob.type.startsWith("video/mp4") ? "mp4" : "webm";
     const name = selected.title.trim().replace(/[<>:"/\\|?*]/g, "_") || "clip";
@@ -312,7 +353,8 @@ $("export").addEventListener("click", async () => {
   } finally {
     workVideo.removeAttribute("src");
     workVideo.load();
-    busy = false;
+    $("export-progress").textContent = "";
+    operation = undefined;
     updateControls();
   }
 });
