@@ -105,7 +105,7 @@ canvas { display: block; width: 100%; height: 100%; }
 .frame-corner { position: absolute; width: 18px; height: 18px; border-color: #a4cb52; border-style: solid; z-index: 1; }.corner-tl { top: 10px; left: 10px; border-width: 1px 0 0 1px; }.corner-tr { top: 10px; right: 10px; border-width: 1px 1px 0 0; }.corner-bl { bottom: 10px; left: 10px; border-width: 0 0 1px 1px; }.corner-br { bottom: 10px; right: 10px; border-width: 0 1px 1px 0; }
 .preview-ticks { position: absolute; bottom: 30px; color: #667e40; font-size: 7px; letter-spacing: 1px; }
 .preview-note { color: #8c9c7f; font-size: 8px; text-align: center; margin-top: 13px; }.preview-note span { color: var(--accent); margin-right: 5px; }
-.playback { display: grid; grid-template-columns: auto minmax(0, 1fr) 30px; align-items: center; gap: 7px; width: 100%; margin-top: 13px; }#position { color: var(--muted); font-size: 10px; text-align: right; overflow: hidden; }
+.playback { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 7px; width: 100%; margin-top: 13px; }#position { color: var(--muted); font-size: 10px; text-align: right; min-width: 8ch; font-variant-numeric: tabular-nums; }
 .editor-heading { display: flex; align-items: center; justify-content: space-between; font-size: 8px; color: #91a282; letter-spacing: .07em; padding: 0 0 16px; border-bottom: 1px solid #2a3325; }.editor-heading > span:last-child { font-size: 20px; color: #99b277; line-height: 10px; }
 .editor { display: grid; gap: 20px; padding: 0; border: 0; margin: 19px 0 0; min-width: 0; }.trim { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }.trim label > span { float: right; color: #8b9c7c; font-size: 8px; letter-spacing: 0; text-transform: lowercase; }
 #crop-value { float: right; color: var(--accent); font-size: 9px; }.framing-control label { margin-bottom: 14px; }
@@ -133,3 +133,10 @@ input[aria-invalid="true"] { border-color: #ffada1; }
   footer a { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; }
   footer { flex-wrap: wrap; }
 }
+
+/* Fine trim nudges and aspect-aware crop controls from the clip-quality fixes. */
+.trim input { appearance: textfield; }
+.trim input::-webkit-inner-spin-button { appearance: none; }
+#trim-hint { margin-top: -10px; color: var(--muted); font-size: 10px; }
+.framing { display: grid; gap: 10px; }
+.framing label { margin-bottom: 4px; }

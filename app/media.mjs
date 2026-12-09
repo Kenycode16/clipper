@@ -1,11 +1,49 @@
-export function drawFrame(canvas, video, crop, caption) {
+export function framingAxis(sourceWidth, sourceHeight, width, height) {
+  const difference = sourceWidth * height - sourceHeight * width;
+  return difference > 0 ? "horizontal" : difference < 0 ? "vertical" : null;
+}
+
+const graphemes = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+  : null;
+
+function wrapCaption(caption, fits) {
+  return caption.trim().split("\n").flatMap(paragraph => {
+    const lines = [];
+    let line = "";
+    for (const word of paragraph.trim().split(/\s+/u)) {
+      if (line) {
+        if (fits(`${line} ${word}`)) {
+          line += ` ${word}`;
+          continue;
+        }
+        lines.push(line);
+        line = "";
+      }
+      if (fits(word)) {
+        line = word;
+      } else {
+        for (const { segment } of graphemes?.segment(word) ?? Array.from(word, segment => ({ segment }))) {
+          if (line && !fits(line + segment)) {
+            lines.push(line);
+            line = "";
+          }
+          line += segment;
+        }
+      }
+    }
+    return [...lines, line];
+  });
+}
+
+export function drawFrame(canvas, video, { crop, caption, captionStyle }) {
   const { width, height } = canvas;
   const ctx = canvas.getContext("2d");
   if (video.readyState < 2) return;
   const scale = Math.max(width / video.videoWidth, height / video.videoHeight);
   const w = video.videoWidth * scale;
   const h = video.videoHeight * scale;
-  ctx.drawImage(video, (width - w) * crop / 100, (height - h) / 2, w, h);
+  ctx.drawImage(video, (width - w) * crop / 100, (height - h) * crop / 100, w, h);
   if (!caption.trim()) return;
 
   const font = Math.round(width * 0.057);
@@ -15,27 +53,23 @@ export function drawFrame(canvas, video, crop, caption) {
   ctx.lineJoin = "round";
   ctx.lineWidth = font * 0.17;
   ctx.strokeStyle = "#11121a";
-  ctx.fillStyle = "#fff";
-  const lines = [];
-  let line = "";
-  for (const char of caption.trim()) {
-    if (char === "\n" || ctx.measureText(line + char).width > width * 0.84) {
-      if (char !== "\n" && line.includes(" ") && char !== " ") {
-        const space = line.lastIndexOf(" ");
-        lines.push(line.slice(0, space));
-        line = line.slice(space + 1) + char;
-      } else {
-        lines.push(line.trim());
-        line = char.trimStart();
-      }
-    } else {
-      line += char;
-    }
+  const spacing = font * 1.25;
+  const lastBaseline = height * 0.77;
+  const fits = text => ctx.measureText(text).width <= width * 0.8;
+  let lines = wrapCaption(caption, fits);
+  if (lastBaseline - (lines.length - 1) * spacing - font * 0.75 < height * 0.1) {
+    lines = wrapCaption(caption.replace(/\n/g, " "), fits);
   }
-  lines.push(line.trim());
+  const firstBaseline = lastBaseline - (lines.length - 1) * spacing;
+  if (captionStyle === "box") {
+    const boxWidth = Math.max(...lines.map(text => ctx.measureText(text).width)) + font;
+    ctx.fillStyle = "#11121a";
+    ctx.fillRect((width - boxWidth) / 2, firstBaseline - font * 0.75, boxWidth, lastBaseline - firstBaseline + font * 1.5);
+  }
+  ctx.fillStyle = "#fff";
   lines.forEach((text, i) => {
-    const y = height * 0.82 - (lines.length - 1 - i) * font * 1.25;
-    ctx.strokeText(text, width / 2, y);
+    const y = firstBaseline + i * spacing;
+    if (captionStyle !== "box") ctx.strokeText(text, width / 2, y);
     ctx.fillText(text, width / 2, y);
   });
 }
@@ -80,7 +114,8 @@ export async function exportClip(video, canvas, clip, onProgress) {
     // Safari requires both calls before the export click's activation is lost.
     await Promise.all([audio.resume(), video.play()]);
     if (video.seeking) await waitForVideo(video, "seeked");
-    drawFrame(canvas, video, clip.crop, clip.caption);
+    const startPosition = video.currentTime;
+    drawFrame(canvas, video, clip);
     stream = canvas.captureStream(30);
     stream.addTrack(destination.stream.getAudioTracks()[0]);
     // Chromium's Opus-in-MP4 export skips opening audio; prefer AAC or WebM.
@@ -92,6 +127,7 @@ export async function exportClip(video, canvas, clip, onProgress) {
       .find(type => MediaRecorder.isTypeSupported(type));
     recorder = new MediaRecorder(stream, { ...(mimeType && { mimeType }), videoBitsPerSecond: 5_000_000 });
     const chunks = [];
+    let started = false;
     const recorded = new Promise((resolve, reject) => {
       recorder.ondataavailable = ({ data }) => { if (data.size) chunks.push(data); };
       recorder.onstop = () => {
@@ -102,31 +138,37 @@ export async function exportClip(video, canvas, clip, onProgress) {
       recorder.onerror = () => reject(new Error("Recording failed."));
       finish = () => {
         cancelAnimationFrame(animation);
-        if (recorder.state === "recording") recorder.stop();
-        else reject(new Error("The source video ended before recording started."));
+        if (!started) reject(new Error("The source video did not advance before the end of the clip."));
+        else if (recorder.state === "recording") recorder.stop();
       };
       const start = async () => {
         // Rewind after the playback clock has warmed up, before capturing the cut.
         video.currentTime = clip.start;
         if (video.seeking) await waitForVideo(video, "seeked");
-        drawFrame(canvas, video, clip.crop, clip.caption);
+        drawFrame(canvas, video, clip);
         recorder.start(250);
+        started = true;
         animation = requestAnimationFrame(frame);
       };
       const frame = () => {
-        if (video.currentTime >= clip.end || video.ended) {
+        const position = video.currentTime;
+        if (position >= clip.end || video.ended) {
           finish();
           return;
         }
-        if (video.currentTime > clip.start) {
-          if (recorder.state === "inactive") {
+        try {
+          if (!started && position > startPosition) {
             start().catch(reject);
             return;
           }
-          drawFrame(canvas, video, clip.crop, clip.caption);
-          onProgress((video.currentTime - clip.start) / (clip.end - clip.start));
+          if (started) {
+            drawFrame(canvas, video, clip);
+            onProgress(Math.max(0, (position - clip.start) / (clip.end - clip.start)));
+          }
+          animation = requestAnimationFrame(frame);
+        } catch (error) {
+          reject(error);
         }
-        animation = requestAnimationFrame(frame);
       };
       animation = requestAnimationFrame(frame);
     });

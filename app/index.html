@@ -80,7 +80,7 @@
             <div class="stage">
               <div class="stage-label"><span>LIVE PREVIEW</span><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="4.5"/><path d="M8 0v5m0 6v5M0 8h5m6 0h5"/></svg></div>
               <div class="portrait">
-                <canvas id="preview" width="360" height="640" aria-label="Vertical clip preview" hidden></canvas>
+                <canvas id="preview" width="720" height="1280" aria-label="Vertical clip preview" hidden></canvas>
                 <div id="empty-preview" class="empty-preview">
                   <div class="frame-corner corner-tl" aria-hidden="true"></div><div class="frame-corner corner-tr" aria-hidden="true"></div><div class="frame-corner corner-bl" aria-hidden="true"></div><div class="frame-corner corner-br" aria-hidden="true"></div>
                   <div class="preview-reticle" aria-hidden="true"><span>↗</span></div>
@@ -89,7 +89,7 @@
                   <div class="preview-ticks" aria-hidden="true">│ │ │ │ │ │ │ │ │ │ │ │ │</div>
                 </div>
               </div>
-              <div id="playback" class="playback" hidden><button type="button" id="play" class="button small">▶ Play</button><input type="range" id="scrub" step="0.01" aria-label="Preview position"><span id="position" aria-hidden="true">0:00</span></div>
+              <div id="playback" class="playback" hidden><button type="button" id="play" class="button small">▶ Play</button><input type="range" id="scrub" step="0.01" aria-label="Preview position"><span id="position" aria-hidden="true">0:00.00</span></div>
               <div class="stage-bottom"><span>PORTRAIT CANVAS</span><span>720 × 1280</span></div>
             </div>
             <div class="preview-note"><span aria-hidden="true">↳</span> Made for shorts. Ready for the feed.</div>
@@ -99,10 +99,12 @@
             <video id="video" playsinline preload="metadata" hidden></video>
             <fieldset id="editor" class="editor" disabled hidden>
               <legend class="sr-only">Clip editing controls</legend>
-              <div class="trim"><label>IN POINT <span>sec</span><input type="number" min="0" step="any" id="start" placeholder="0.00"></label><label>OUT POINT <span>sec</span><input type="number" min="0" step="any" id="end" placeholder="0.00"></label></div>
+              <div class="trim"><label>IN POINT <span>sec</span><input type="number" min="0" step="any" id="start" placeholder="0.00" aria-describedby="trim-hint"></label><label>OUT POINT <span>sec</span><input type="number" min="0" step="any" id="end" placeholder="0.00" aria-describedby="trim-hint"></label></div>
+              <small id="trim-hint">Use ↑ and ↓ to nudge by 0.1 seconds.</small>
               <label>CLIP TITLE (ALSO THE FILE NAME)<input type="text" id="title" maxlength="80" placeholder="Name your next big moment"></label>
               <label>ON-SCREEN CAPTION (OPTIONAL)<textarea id="caption" rows="3" maxlength="140" placeholder="Type text to show on the video"></textarea></label>
-              <div class="framing-control"><label for="crop">SHIFT THE FRAME LEFT OR RIGHT <span id="crop-value" aria-hidden="true">50%</span></label><input type="range" id="crop" min="0" max="100" value="50"><div class="range-labels"><span>LEFT</span><span>CENTER</span><span>RIGHT</span></div></div>
+              <label>CAPTION STYLE<select id="caption-style"><option value="outline">Outlined text</option><option value="box">Solid background</option></select></label>
+              <div id="framing" class="framing-control framing" hidden><label for="crop"><span id="crop-axis">Shift the frame left or right</span> <span id="crop-value" aria-hidden="true">50%</span></label><input type="range" id="crop" min="0" max="100" value="50"><div class="range-labels"><span id="crop-min">Left</span><span>CENTER</span><span id="crop-max">Right</span></div></div>
               <p id="trim-status" class="feedback" role="status"></p>
               <p id="export-hint" class="feedback">Preparing the download takes about as long as the clip. Keep this tab visible.</p>
             </fieldset>
