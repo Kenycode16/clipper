@@ -18,10 +18,12 @@ test("converts RGBA to limited-range I420 with averaged 2 × 2 chroma", () => {
 
 test("exports a trimmed vertical H.264/AAC MP4 with faststart", () => {
   const args = encodeArgs(clip, false, true);
-  assert.deepEqual(args.slice(0, 4), ["-ss", "2.5", "-i", "/input/source"]);
+  assert.deepEqual(args.slice(0, 7), ["-copyts", "-start_at_zero", "-ss", "2.5", "-noaccurate_seek", "-i", "/input/source"]);
   assert.equal(option(args, "-t"), "5.5");
   assert.match(option(args, "-vf"), /if\(gt\(iw\*16\\,ih\*9\)\\,\(iw-ow\)\*0\.75/);
-  assert.match(option(args, "-vf"), /scale=1080:1920,setsar=1,fps=30$/);
+  assert.match(option(args, "-vf"), /^fps=30,trim=start=2\.5,setpts=PTS-STARTPTS,/);
+  assert.match(option(args, "-vf"), /scale=1080:1920,setsar=1$/);
+  assert.equal(option(args, "-af"), "atrim=start=2.5,asetpts=PTS-2.5/TB");
   assert.deepEqual(mappings(args), ["0:v:0", "0:a:0"]);
   for (const [key, expected] of Object.entries({
     "-c:v": "libx264", "-pix_fmt": "yuv420p", "-c:a": "aac", "-profile:a": "aac_low",
