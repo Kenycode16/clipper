@@ -1,12 +1,13 @@
 import { findHighlights } from "./highlights.mjs";
-import { drawFrame, exportClip, framingAxis, resolveVideoDuration } from "./media.mjs";
+import { drawFrame, framingAxis, resolveVideoDuration } from "./media.mjs";
+import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
 
 const $ = id => document.getElementById(id);
 const video = $("video");
 const canvas = $("preview");
-const supportsExport = Boolean(globalThis.MediaRecorder && canvas.captureStream);
+const supportsExport = canExport(canvas);
 const clips = [];
 let selected;
 let file;
@@ -377,28 +378,23 @@ $("export").addEventListener("click", async () => {
   video.pause();
   clearDownload();
   updateControls();
-  const workVideo = document.createElement("video");
-  workVideo.playsInline = true;
-  workVideo.preload = "auto";
-  workVideo.src = sourceUrl;
-  const workCanvas = document.createElement("canvas");
-  workCanvas.width = canvas.width;
-  workCanvas.height = canvas.height;
   $("export-status").textContent = "Preparing your clip… Keep this tab visible.";
   let previousPercent = -1;
   try {
-    const blob = await exportClip(workVideo, workCanvas, selected, progress => {
+    const blob = await exportClip(file, selected, progress => {
       const percent = Math.floor(progress * 100);
       if (percent === previousPercent) return;
       previousPercent = percent;
       $("export-progress").textContent = ` · ${percent}%`;
+    }, () => {
+      previousPercent = -1;
+      $("export-status").textContent = "Loading the compatibility encoder for this recording…";
     });
-    const extension = blob.type.startsWith("video/mp4") ? "mp4" : "webm";
     const name = selected.title.trim().replace(/[<>:"/\\|?*]/g, "_") || "clip";
     downloadUrl = URL.createObjectURL(blob);
     $("download").href = downloadUrl;
-    $("download").download = `${name}.${extension}`;
-    $("download").textContent = `Download ${extension.toUpperCase()} clip`;
+    $("download").download = `${name}.mp4`;
+    $("download").textContent = "Download MP4 clip";
     const moveFocus = [document.body, $("export")].includes(document.activeElement);
     updateDownloadControls();
     $("export-status").textContent = "Your clip is ready. Download it to save a copy.";
@@ -406,8 +402,6 @@ $("export").addEventListener("click", async () => {
   } catch {
     $("export-status").textContent = "Couldn’t prepare the download. Try a shorter clip or open Clipper in a current desktop browser.";
   } finally {
-    workVideo.removeAttribute("src");
-    workVideo.load();
     $("export-progress").textContent = "";
     operation = undefined;
     updateControls();
