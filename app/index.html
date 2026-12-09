@@ -59,7 +59,7 @@
         <div class="section-head"><span class="step">03</span><div><h2>Preview &amp; edit</h2><p>Fine-tune the cut before exporting.</p></div><span class="ratio">9:16</span></div>
         <div class="stage">
           <div class="portrait">
-            <canvas id="preview" width="360" height="640" aria-label="Vertical clip preview" hidden></canvas>
+            <canvas id="preview" width="720" height="1280" aria-label="Vertical clip preview" hidden></canvas>
             <div id="empty-preview" class="empty-preview">
               <span aria-hidden="true">▷</span>
               <strong>Vertical preview</strong>
@@ -69,20 +69,24 @@
           <div id="playback" class="playback" hidden>
             <button type="button" id="play" class="button small">▶ Play</button>
             <input type="range" id="scrub" step="0.01" aria-label="Preview position">
-            <output id="position">0:00</output>
+            <output id="position">0:00.00</output>
           </div>
         </div>
         <video id="video" playsinline preload="metadata" hidden></video>
         <fieldset id="editor" class="editor" disabled>
           <div class="trim">
-            <label>Start (seconds)<input type="number" min="0" step="any" id="start"></label>
-            <label>End (seconds)<input type="number" min="0" step="any" id="end"></label>
+            <label>Start (seconds)<input type="number" min="0" step="any" id="start" aria-describedby="trim-hint"></label>
+            <label>End (seconds)<input type="number" min="0" step="any" id="end" aria-describedby="trim-hint"></label>
           </div>
+          <small id="trim-hint">Use ↑ and ↓ to nudge by 0.1 seconds.</small>
           <label>Clip title<input type="text" id="title" maxlength="80" placeholder="Give your clip a name"></label>
           <label>On-screen caption<textarea id="caption" rows="2" maxlength="140" placeholder="Text to burn into the clip"></textarea></label>
-          <label for="crop">Horizontal framing <output id="crop-value">50%</output></label>
-          <input type="range" id="crop" min="0" max="100" value="50">
-          <div class="range-labels"><span>Left</span><span>Right</span></div>
+          <label>Caption style<select id="caption-style"><option value="outline">Outlined text</option><option value="box">Solid background</option></select></label>
+          <div id="framing" class="framing" hidden>
+            <label for="crop"><span id="crop-axis">Horizontal framing</span> <output id="crop-value">50%</output></label>
+            <input type="range" id="crop" min="0" max="100" value="50">
+            <div class="range-labels"><span id="crop-min">Left</span><span id="crop-max">Right</span></div>
+          </div>
           <p id="trim-status" class="feedback" role="status"></p>
           <button id="export" type="button" class="button primary export"><span aria-hidden="true">↓</span> Export clip</button>
         </fieldset>
