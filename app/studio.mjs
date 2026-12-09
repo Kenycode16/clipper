@@ -1,5 +1,5 @@
 import { audioLevels, canScanRecording, findHighlights } from "./highlights.mjs";
-import { drawFrame, exportClip } from "./media.mjs";
+import { drawFrame, exportClip, resolveVideoDuration } from "./media.mjs";
 
 const $ = id => document.getElementById(id);
 const video = $("video");
@@ -172,14 +172,17 @@ $("drop").addEventListener("drop", event => {
   loadFile(event.dataTransfer.files[0]);
 });
 
-video.addEventListener("loadedmetadata", () => {
-  $("start").max = video.duration;
-  $("end").max = video.duration;
-  const supported = Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0;
+video.addEventListener("loadedmetadata", async () => {
+  const openingUrl = sourceUrl;
+  const duration = await resolveVideoDuration(video).catch(() => NaN);
+  if (sourceUrl !== openingUrl || video.error) return;
+  const supported = Number.isFinite(duration) && duration > 0 && video.videoWidth > 0;
+  $("start").max = supported ? duration : "";
+  $("end").max = supported ? duration : "";
   $("source-status").textContent = supported
-    ? `Recording ready · ${formatTime(video.duration)}`
+    ? `Recording ready · ${formatTime(duration)}`
     : "This recording can’t be played here. Try an MP4 or WebM video.";
-  $("scan-status").textContent = supported && !canScanRecording(file.size, video.duration)
+  $("scan-status").textContent = supported && !canScanRecording(file.size, duration)
     ? "This recording is too large or long for automatic highlights (up to 256 MiB and 30 minutes). You can still make your own clip."
     : "";
   updateControls();
