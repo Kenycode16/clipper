@@ -1,5 +1,5 @@
 import { findHighlights } from "./highlights.mjs";
-import { drawFrame, exportClip, resolveVideoDuration } from "./media.mjs";
+import { drawFrame, exportClip, framingAxis, resolveVideoDuration } from "./media.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
 
@@ -21,6 +21,11 @@ let scanController;
 function formatTime(seconds) {
   const minutes = Math.floor(seconds / 60);
   return `${minutes}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+}
+
+function formatTrimTime(seconds) {
+  const hundredths = Math.round(seconds * 100);
+  return `${formatTime(Math.floor(hundredths / 100))}.${String(hundredths % 100).padStart(2, "0")}`;
 }
 
 function updateControls() {
@@ -48,11 +53,11 @@ function updateControls() {
 }
 
 function paint() {
-  if (!selected || !validTrim) return;
-  drawFrame(canvas, video, selected.crop, selected.caption);
+  if (!selected || !validTrim || video.seeking) return;
+  drawFrame(canvas, video, selected);
   $("scrub").value = video.currentTime;
   describeScrubPosition();
-  $("position").textContent = formatTime(video.currentTime);
+  $("position").textContent = formatTrimTime(video.currentTime);
 }
 
 function animate() {
@@ -77,7 +82,7 @@ function renderClips() {
     const title = document.createElement("strong");
     title.textContent = clip.title.trim() || "Untitled clip";
     const dates = document.createElement("small");
-    dates.textContent = `${formatTime(clip.start)}–${formatTime(clip.end)}`;
+    dates.textContent = `${formatTrimTime(clip.start)}–${formatTrimTime(clip.end)}`;
     button.append(number, title, dates);
     button.addEventListener("click", () => {
       selectClip(clip);
@@ -99,7 +104,6 @@ function describeScrubPosition() {
 function syncTrim() {
   $("scrub").min = selected.start;
   $("scrub").max = selected.end;
-  $("scrub").value = selected.start;
   describeScrubPosition();
 }
 
@@ -112,6 +116,7 @@ function selectClip(clip) {
   $("end").value = clip.end;
   $("title").value = clip.title;
   $("caption").value = clip.caption;
+  $("caption-style").value = clip.captionStyle;
   syncCrop();
   showTrimError(false, false);
   $("empty-preview").hidden = true;
@@ -194,6 +199,11 @@ video.addEventListener("loadedmetadata", async () => {
   const openingUrl = sourceUrl;
   const duration = await resolveVideoDuration(video).catch(() => NaN);
   if (sourceUrl !== openingUrl || video.error) return;
+  const axis = framingAxis(video.videoWidth, video.videoHeight, canvas.width, canvas.height);
+  $("framing").hidden = !axis;
+  $("crop-axis").textContent = axis === "vertical" ? "Shift the frame up or down" : "Shift the frame left or right";
+  $("crop-min").textContent = axis === "vertical" ? "Top" : "Left";
+  $("crop-max").textContent = axis === "vertical" ? "Bottom" : "Right";
   const supported = Number.isFinite(duration) && duration > 0 && video.videoWidth > 0;
   $("start").max = supported ? duration : "";
   $("end").max = supported ? duration : "";
@@ -238,7 +248,7 @@ $("scan").addEventListener("click", async () => {
       $("scan-status").textContent = "No loud moments found. Choose Make my own to set the clip’s start and end.";
       return;
     }
-    const found = highlights.map((clip, i) => ({ ...clip, title: `Highlight ${i + 1}`, crop: 50, caption: "", kind: "suggested" }));
+    const found = highlights.map((clip, i) => ({ ...clip, title: `Highlight ${i + 1}`, crop: 50, caption: "", captionStyle: "outline", kind: "suggested" }));
     clips.splice(0, clips.length, ...found, ...clips.filter(clip => clip.kind === "manual" || clip.edited));
     $("scan-status").textContent = `Found ${highlights.length} highlight${highlights.length === 1 ? "" : "s"}. Pick one to preview and edit.`;
     selectClip(found[0]);
@@ -262,7 +272,7 @@ $("cancel-scan").addEventListener("click", () => scanController?.abort());
 $("manual").addEventListener("click", () => {
   const length = Math.min(video.duration, Number($("length").value));
   const start = Math.min(video.currentTime, video.duration - length);
-  const clip = { start, end: start + length, title: `Manual clip ${clips.filter(item => item.kind === "manual").length + 1}`, caption: "", crop: 50, kind: "manual" };
+  const clip = { start, end: start + length, title: `Manual clip ${clips.filter(item => item.kind === "manual").length + 1}`, caption: "", captionStyle: "outline", crop: 50, kind: "manual" };
   clips.push(clip);
   selectClip(clip);
 });
@@ -272,10 +282,10 @@ function showTrimError(startInvalid, endInvalid) {
     const input = $(id);
     if (invalid) {
       input.setAttribute("aria-invalid", "true");
-      input.setAttribute("aria-describedby", "trim-status");
+      input.setAttribute("aria-describedby", "trim-status trim-hint");
     } else {
       input.removeAttribute("aria-invalid");
-      input.removeAttribute("aria-describedby");
+      input.setAttribute("aria-describedby", "trim-hint");
     }
   }
   const message = startInvalid || endInvalid
@@ -285,35 +295,51 @@ function showTrimError(startInvalid, endInvalid) {
 }
 
 function updateTrim() {
-  video.pause();
-  clearDownload(true);
   const start = $("start").valueAsNumber;
   const end = $("end").valueAsNumber;
+  if (validTrim && start === selected.start && end === selected.end) return;
+  video.pause();
+  clearDownload(true);
   const { startInvalid, endInvalid } = trimErrors(start, end, video.duration);
   validTrim = !startInvalid && !endInvalid;
   showTrimError(startInvalid, endInvalid);
   if (validTrim) {
     Object.assign(selected, { start, end, edited: true });
     syncTrim();
-    video.currentTime = selected.start;
+    const position = Math.max(start, Math.min(end, video.currentTime));
+    if (position !== video.currentTime) video.currentTime = position;
+    paint();
     renderClips();
   }
   updateControls();
 }
 
-for (const id of ["start", "end"]) $(id).addEventListener("input", updateTrim);
+for (const id of ["start", "end"]) {
+  const input = $(id);
+  input.addEventListener("input", updateTrim);
+  input.addEventListener("keydown", event => {
+    if (!["ArrowUp", "ArrowDown"].includes(event.key) || !Number.isFinite(input.valueAsNumber)) return;
+    event.preventDefault();
+    const delta = event.key === "ArrowUp" ? 0.1 : -0.1;
+    input.value = Math.max(0, Math.min(video.duration, Number((input.valueAsNumber + delta).toFixed(12))));
+    updateTrim();
+  });
+}
 $("title").addEventListener("input", () => {
-  clearDownload(true);
   selected.title = $("title").value;
   selected.edited = true;
+  clearDownload(true);
   renderClips();
 });
-$("caption").addEventListener("input", () => {
-  clearDownload(true);
-  selected.caption = $("caption").value;
-  selected.edited = true;
-  paint();
-});
+for (const [id, property] of [["caption", "caption"], ["caption-style", "captionStyle"]]) {
+  $(id).addEventListener("input", event => {
+    selected[property] = event.target.value;
+    selected.edited = true;
+    clearDownload(true);
+    paint();
+  });
+}
+
 function syncCrop() {
   $("crop").value = selected.crop;
   $("crop").setAttribute("aria-valuetext", `${selected.crop} percent`);
@@ -321,9 +347,9 @@ function syncCrop() {
 }
 
 $("crop").addEventListener("input", () => {
-  clearDownload(true);
   selected.crop = Number($("crop").value);
   selected.edited = true;
+  clearDownload(true);
   syncCrop();
   paint();
 });
@@ -356,8 +382,8 @@ $("export").addEventListener("click", async () => {
   workVideo.preload = "auto";
   workVideo.src = sourceUrl;
   const workCanvas = document.createElement("canvas");
-  workCanvas.width = 720;
-  workCanvas.height = 1280;
+  workCanvas.width = canvas.width;
+  workCanvas.height = canvas.height;
   $("export-status").textContent = "Preparing your clip… Keep this tab visible.";
   let previousPercent = -1;
   try {
