@@ -83,7 +83,12 @@ export async function exportClip(video, canvas, clip, onProgress) {
     drawFrame(canvas, video, clip.crop, clip.caption);
     stream = canvas.captureStream(30);
     stream.addTrack(destination.stream.getAudioTracks()[0]);
-    const mimeType = ["video/mp4", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"]
+    // Chromium's Opus-in-MP4 export skips opening audio; prefer AAC or WebM.
+    const mimeType = [
+      "video/mp4;codecs=avc1,mp4a.40.2",
+      "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm",
+      "video/mp4"
+    ]
       .find(type => MediaRecorder.isTypeSupported(type));
     recorder = new MediaRecorder(stream, { ...(mimeType && { mimeType }), videoBitsPerSecond: 5_000_000 });
     const chunks = [];
@@ -100,22 +105,25 @@ export async function exportClip(video, canvas, clip, onProgress) {
         if (recorder.state === "recording") recorder.stop();
         else reject(new Error("The source video ended before recording started."));
       };
+      const start = async () => {
+        // Rewind after the playback clock has warmed up, before capturing the cut.
+        video.currentTime = clip.start;
+        if (video.seeking) await waitForVideo(video, "seeked");
+        drawFrame(canvas, video, clip.crop, clip.caption);
+        recorder.start(250);
+        animation = requestAnimationFrame(frame);
+      };
       const frame = () => {
         if (video.currentTime >= clip.end || video.ended) {
           finish();
           return;
         }
         if (video.currentTime > clip.start) {
-          drawFrame(canvas, video, clip.crop, clip.caption);
-          // The play promise can resolve before the source clock starts advancing.
           if (recorder.state === "inactive") {
-            try {
-              recorder.start(250);
-            } catch (error) {
-              reject(error);
-              return;
-            }
+            start().catch(reject);
+            return;
           }
+          drawFrame(canvas, video, clip.crop, clip.caption);
           onProgress((video.currentTime - clip.start) / (clip.end - clip.start));
         }
         animation = requestAnimationFrame(frame);

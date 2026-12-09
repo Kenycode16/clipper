@@ -55,6 +55,7 @@
             <button type="button" id="scan" class="button primary" disabled><span aria-hidden="true">✦</span> Find highlights</button>
           </div>
           <p id="source-status" class="feedback" role="status"></p>
+          <button type="button" id="cancel-scan" class="button small" hidden>Cancel scan</button>
           <div class="source-note"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M8 1.5 13 4v4c0 3-5 6-5 6S3 11 3 8V4Z"/><path d="m5.5 7.5 1.8 1.8 3.3-3.6"/></svg> Your footage never leaves this browser.</div>
         </section>
 
@@ -86,7 +87,7 @@
                   <div class="preview-ticks" aria-hidden="true">│ │ │ │ │ │ │ │ │ │ │ │ │</div>
                 </div>
               </div>
-              <div id="playback" class="playback" hidden><button type="button" id="play" class="button small">▶ Play</button><input type="range" id="scrub" step="0.01" aria-label="Preview position"><output id="position">0:00</output></div>
+              <div id="playback" class="playback" hidden><button type="button" id="play" class="button small">▶ Play</button><input type="range" id="scrub" step="0.01" aria-label="Preview position"><span id="position" aria-hidden="true">0:00</span></div>
               <div class="stage-bottom"><span>PORTRAIT CANVAS</span><span>720 × 1280</span></div>
             </div>
             <div class="preview-note"><span aria-hidden="true">↳</span> Made for shorts. Ready for the feed.</div>
@@ -99,11 +100,11 @@
               <div class="trim"><label>IN POINT <span>sec</span><input type="number" min="0" step="any" id="start" placeholder="0.00"></label><label>OUT POINT <span>sec</span><input type="number" min="0" step="any" id="end" placeholder="0.00"></label></div>
               <label>CLIP TITLE<input type="text" id="title" maxlength="80" placeholder="Name your next big moment"></label>
               <label>ON-SCREEN CAPTION<textarea id="caption" rows="3" maxlength="140" placeholder="Say it louder. Burn a caption into your clip."></textarea></label>
-              <div class="framing-control"><label for="crop">HORIZONTAL FRAMING <output id="crop-value">50%</output></label><input type="range" id="crop" min="0" max="100" value="50"><div class="range-labels"><span>LEFT</span><span>CENTER</span><span>RIGHT</span></div></div>
+              <div class="framing-control"><label for="crop">HORIZONTAL FRAMING <span id="crop-value" aria-hidden="true">50%</span></label><input type="range" id="crop" min="0" max="100" value="50"><div class="range-labels"><span>LEFT</span><span>CENTER</span><span>RIGHT</span></div></div>
               <p id="trim-status" class="feedback" role="status"></p>
-              <button id="export" type="button" class="button primary export"><span>Export clip</span><span aria-hidden="true">↗</span></button>
             </fieldset>
-            <p id="export-status" class="feedback" role="status"></p>
+            <button id="export" type="button" class="button primary export" disabled><span>Export clip</span><span aria-hidden="true">↗</span></button>
+            <p class="feedback"><span id="export-status" role="status"></span><span id="export-progress" aria-hidden="true"></span></p>
             <a id="download" class="button download" hidden>Download clip</a>
             <p class="export-note">VERTICAL FORMAT. MAXIMUM IMPACT.</p>
           </div>
