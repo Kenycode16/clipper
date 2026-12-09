@@ -44,9 +44,24 @@ function waitForVideo(video, event) {
   return new Promise((resolve, reject) => {
     const abort = new AbortController();
     const options = { signal: abort.signal, once: true };
+    const fail = () => { abort.abort(); reject(new Error("Could not read the source video.")); };
     video.addEventListener(event, () => { abort.abort(); resolve(); }, options);
-    video.addEventListener("error", () => { abort.abort(); reject(new Error("Could not read the source video.")); }, options);
+    video.addEventListener("error", fail, options);
+    video.addEventListener("emptied", fail, options);
   });
+}
+
+export async function resolveVideoDuration(video) {
+  if (video.duration !== Infinity) return video.duration;
+  const { currentSrc, currentTime } = video;
+  // WebM recorded without a duration can reveal it once the browser seeks to the end.
+  video.currentTime = 1e10;
+  try {
+    if (video.seeking) await waitForVideo(video, "seeked");
+    return video.duration;
+  } finally {
+    if (video.currentSrc === currentSrc && !video.error) video.currentTime = currentTime;
+  }
 }
 
 export async function exportClip(video, canvas, clip, onProgress) {
@@ -57,19 +72,23 @@ export async function exportClip(video, canvas, clip, onProgress) {
   let finish;
   const stopAtEnd = () => finish?.();
   try {
-    await audio.resume();
-    if (video.error) throw new Error("Could not read the source video.");
-    if (video.readyState < 2) await waitForVideo(video, "loadeddata");
     const source = audio.createMediaElementSource(video);
     const destination = audio.createMediaStreamDestination();
     source.connect(destination);
 
     video.currentTime = clip.start;
+    // Safari requires both calls before the export click's activation is lost.
+    await Promise.all([audio.resume(), video.play()]);
     if (video.seeking) await waitForVideo(video, "seeked");
     drawFrame(canvas, video, clip.crop, clip.caption);
     stream = canvas.captureStream(30);
     stream.addTrack(destination.stream.getAudioTracks()[0]);
-    const mimeType = ["video/mp4", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"]
+    // Chromium's Opus-in-MP4 export skips opening audio; prefer AAC or WebM.
+    const mimeType = [
+      "video/mp4;codecs=avc1,mp4a.40.2",
+      "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm",
+      "video/mp4"
+    ]
       .find(type => MediaRecorder.isTypeSupported(type));
     recorder = new MediaRecorder(stream, { ...(mimeType && { mimeType }), videoBitsPerSecond: 5_000_000 });
     const chunks = [];
@@ -82,24 +101,38 @@ export async function exportClip(video, canvas, clip, onProgress) {
       };
       recorder.onerror = () => reject(new Error("Recording failed."));
       finish = () => {
-        if (recorder.state !== "inactive") recorder.stop();
+        cancelAnimationFrame(animation);
+        if (recorder.state === "recording") recorder.stop();
+        else reject(new Error("The source video ended before recording started."));
       };
+      const start = async () => {
+        // Rewind after the playback clock has warmed up, before capturing the cut.
+        video.currentTime = clip.start;
+        if (video.seeking) await waitForVideo(video, "seeked");
+        drawFrame(canvas, video, clip.crop, clip.caption);
+        recorder.start(250);
+        animation = requestAnimationFrame(frame);
+      };
+      const frame = () => {
+        if (video.currentTime >= clip.end || video.ended) {
+          finish();
+          return;
+        }
+        if (video.currentTime > clip.start) {
+          if (recorder.state === "inactive") {
+            start().catch(reject);
+            return;
+          }
+          drawFrame(canvas, video, clip.crop, clip.caption);
+          onProgress((video.currentTime - clip.start) / (clip.end - clip.start));
+        }
+        animation = requestAnimationFrame(frame);
+      };
+      animation = requestAnimationFrame(frame);
     });
-    recorder.start(250);
-    const playback = video.play();
     video.addEventListener("ended", stopAtEnd);
     video.addEventListener("error", stopAtEnd);
-    const frame = () => {
-      if (video.currentTime >= clip.end || video.ended) {
-        finish();
-        return;
-      }
-      drawFrame(canvas, video, clip.crop, clip.caption);
-      onProgress(Math.max(0, (video.currentTime - clip.start) / (clip.end - clip.start)));
-      animation = requestAnimationFrame(frame);
-    };
-    animation = requestAnimationFrame(frame);
-    const [, blob] = await Promise.all([playback, recorded]);
+    const blob = await recorded;
     if (video.error) throw new Error("The source video could not finish playing.");
     return blob;
   } finally {
