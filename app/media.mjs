@@ -118,7 +118,12 @@ export async function exportClip(video, canvas, clip, onProgress) {
     drawFrame(canvas, video, clip);
     stream = canvas.captureStream(30);
     stream.addTrack(destination.stream.getAudioTracks()[0]);
-    const mimeType = ["video/mp4", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"]
+    // Chromium's Opus-in-MP4 export skips opening audio; prefer AAC or WebM.
+    const mimeType = [
+      "video/mp4;codecs=avc1,mp4a.40.2",
+      "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm",
+      "video/mp4"
+    ]
       .find(type => MediaRecorder.isTypeSupported(type));
     recorder = new MediaRecorder(stream, { ...(mimeType && { mimeType }), videoBitsPerSecond: 5_000_000 });
     const chunks = [];
@@ -136,6 +141,15 @@ export async function exportClip(video, canvas, clip, onProgress) {
         if (!started) reject(new Error("The source video did not advance before the end of the clip."));
         else if (recorder.state === "recording") recorder.stop();
       };
+      const start = async () => {
+        // Rewind after the playback clock has warmed up, before capturing the cut.
+        video.currentTime = clip.start;
+        if (video.seeking) await waitForVideo(video, "seeked");
+        drawFrame(canvas, video, clip);
+        recorder.start(250);
+        started = true;
+        animation = requestAnimationFrame(frame);
+      };
       const frame = () => {
         const position = video.currentTime;
         if (position >= clip.end || video.ended) {
@@ -144,8 +158,8 @@ export async function exportClip(video, canvas, clip, onProgress) {
         }
         try {
           if (!started && position > startPosition) {
-            recorder.start(250);
-            started = true;
+            start().catch(reject);
+            return;
           }
           if (started) {
             drawFrame(canvas, video, clip);

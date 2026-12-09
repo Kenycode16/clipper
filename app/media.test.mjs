@@ -114,7 +114,7 @@ test("export waits for the media clock to move before recording and stops at the
   video.dispatchEvent(new Event("seeked"));
   const result = await exported;
   assert.equal(result.type, "video/mp4");
-  assert.deepEqual(captures, [["draw", 2.37], ["start", 2.38], ["draw", 2.38], ["draw", 5.1], ["stop", 5.12]]);
+  assert.deepEqual(captures, [["draw", 2.37], ["draw", 2.36], ["start", 2.36], ["draw", 5.1], ["stop", 5.12]]);
 });
 
 test("export requests audio and video playback before yielding the click gesture", async t => {
@@ -166,10 +166,10 @@ test("recording excludes a stalled startup and stops at the trim end", async t =
       close() { return Promise.resolve(); }
     },
     MediaRecorder: class {
-      static isTypeSupported() { return true; }
-      mimeType = "video/mp4";
+      static isTypeSupported(type) { return !type.includes("mp4a"); }
+      constructor(_stream, { mimeType }) { this.mimeType = mimeType; }
       state = "inactive";
-      start() { this.state = "recording"; calls.push("start"); }
+      start() { this.state = "recording"; calls.push(`start at ${video.currentTime}`); }
       stop() {
         this.state = "inactive";
         calls.push("stop");
@@ -188,12 +188,18 @@ test("recording excludes a stalled startup and stops at the trim end", async t =
   nextFrame();
   assert.deepEqual(calls, []);
   video.currentTime = 35.01;
+  video.seeking = true;
   nextFrame();
+  assert.equal(video.currentTime, 35);
+  assert.deepEqual(calls, []);
+  video.seeking = false;
+  video.dispatchEvent(new Event("seeked"));
+  await new Promise(setImmediate);
   video.currentTime = 38.99;
   nextFrame();
-  assert.deepEqual(calls, ["start"]);
+  assert.deepEqual(calls, ["start at 35"]);
   video.currentTime = 39;
   nextFrame();
-  assert.deepEqual(calls, ["start", "stop"]);
-  assert.equal((await exported).type, "video/mp4");
+  assert.deepEqual(calls, ["start at 35", "stop"]);
+  assert.equal((await exported).type, "video/webm;codecs=vp9,opus");
 });
