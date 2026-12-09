@@ -1,5 +1,9 @@
 import { audioLevels } from "./highlights.mjs";
 
+export function canScanInMemory(bytes, seconds) {
+  return bytes <= 256 * 1024 ** 2 && seconds <= 30 * 60;
+}
+
 function scanInWorker(file, duration, onProgress, signal) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL("./scan-worker.mjs", import.meta.url), { type: "module" });
@@ -42,7 +46,7 @@ export async function scanAudio(file, duration, onProgress, signal) {
     return await scanInWorker(file, duration, onProgress, signal);
   } catch (error) {
     signal.throwIfAborted();
-    if (file.size > 256 * 1024 ** 2 || duration > 30 * 60) throw error;
+    if (!canScanInMemory(file.size, duration)) throw error;
     onProgress(null);
     const contents = await waitForAbortable(() => file.arrayBuffer(), signal);
     const audio = new OfflineAudioContext(1, 1, 16000);

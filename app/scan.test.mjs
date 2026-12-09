@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { scanAudio } from "./scan.mjs";
+import { canScanInMemory, scanAudio } from "./scan.mjs";
+
+test("the in-memory fallback allows recordings up to both limits", () => {
+  const maxBytes = 256 * 1024 ** 2;
+  assert.equal(canScanInMemory(maxBytes, 1800), true);
+  assert.equal(canScanInMemory(maxBytes + 1, 1), false);
+  assert.equal(canScanInMemory(1, 1800.01), false);
+});
 
 function useFallback(t, decodeAudioData) {
   const { Worker, OfflineAudioContext } = globalThis;
