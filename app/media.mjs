@@ -3,7 +3,9 @@ export function framingAxis(sourceWidth, sourceHeight, width, height) {
   return difference > 0 ? "horizontal" : difference < 0 ? "vertical" : null;
 }
 
-const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const graphemes = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+  : null;
 
 function wrapCaption(caption, fits) {
   return caption.trim().split("\n").flatMap(paragraph => {
@@ -21,7 +23,7 @@ function wrapCaption(caption, fits) {
       if (fits(word)) {
         line = word;
       } else {
-        for (const { segment } of graphemes.segment(word)) {
+        for (const { segment } of graphemes?.segment(word) ?? Array.from(word, segment => ({ segment }))) {
           if (line && !fits(line + segment)) {
             lines.push(line);
             line = "";

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { drawFrame, exportClip, framingAxis, resolveVideoDuration } from "./media.mjs";
 
-function render(sourceWidth, sourceHeight, clip) {
+function render(sourceWidth, sourceHeight, clip, renderFrame = drawFrame) {
   const calls = [];
   const ctx = {
     drawImage: (_, ...args) => calls.push(["image", ...args]),
@@ -13,7 +13,7 @@ function render(sourceWidth, sourceHeight, clip) {
   };
   const canvas = { width: 720, height: 1280, getContext: () => ctx };
   const video = { videoWidth: sourceWidth, videoHeight: sourceHeight, readyState: 2 };
-  drawFrame(canvas, video, { crop: 50, caption: "", ...clip });
+  renderFrame(canvas, video, { crop: 50, caption: "", ...clip });
   return calls;
 }
 
@@ -45,6 +45,15 @@ test("excessive line breaks reflow rather than placing captions above the video"
   const text = calls.filter(([type]) => type === "text");
   assert.equal(text.map(([, line]) => line).join(" "), Array(60).fill("A").join(" "));
   assert.ok(text.every(([, , , y]) => y >= 1280 * 0.1));
+});
+
+test("caption rendering still works without Intl.Segmenter", async t => {
+  const segmenter = Intl.Segmenter;
+  t.after(() => { Intl.Segmenter = segmenter; });
+  Intl.Segmenter = undefined;
+  const { drawFrame: fallback } = await import("./media.mjs?no-segmenter");
+  const calls = render(720, 1280, { caption: "1234567890123😀678" }, fallback);
+  assert.deepEqual(calls.filter(([type]) => type === "text").map(([, line]) => line), ["1234567890123😀", "678"]);
 });
 
 test("export waits for the media clock to move before recording and stops at the trim end", async t => {
