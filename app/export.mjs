@@ -7,7 +7,18 @@ export function canExport(canvas) {
   return typeof Worker === "function" && typeof WebAssembly === "object" && typeof canvas.toBlob === "function";
 }
 
-export function encodeArgs({ start, end, crop }, hasCaption, hasAudio) {
+export function primaryAudioIndex(streams) {
+  return streams.reduce((primary, stream) => {
+    const preferred = stream.disposition?.default ?? 0;
+    const current = primary?.disposition?.default ?? 0;
+    return !primary || preferred > current ||
+      (preferred === current && Number(stream.bit_rate || 0) > Number(primary.bit_rate || 0))
+      ? stream : primary;
+  }, null)?.index ?? null;
+}
+
+export function encodeArgs({ start, end, crop }, hasCaption, audioIndex) {
+  const hasAudio = audioIndex !== null;
   const position = String(crop / 100);
   const framing = `crop=min(iw\\,ih*9/16):min(ih\\,iw*16/9):if(gt(iw*16\\,ih*9)\\,(iw-ow)*${position}\\,(iw-ow)/2):if(lt(iw*16\\,ih*9)\\,(ih-oh)*${position}\\,(ih-oh)/2)`;
   const portrait = `fps=30,trim=start=${start},setpts=PTS-STARTPTS,${framing},scale=${width}:${height},setsar=1`;
@@ -18,7 +29,7 @@ export function encodeArgs({ start, end, crop }, hasCaption, hasAudio) {
     ...(hasCaption
       ? ["-filter_complex_threads", "1", "-filter_complex", `[0:v:0]${portrait}[portrait];[portrait][1:v:0]overlay[v]`, "-map", "[v]"]
       : ["-vf", portrait, "-map", "0:v:0"]),
-    "-map", hasAudio ? "0:a:0" : hasCaption ? "2:a:0" : "1:a:0",
+    "-map", hasAudio ? `0:${audioIndex}` : hasCaption ? "2:a:0" : "1:a:0",
     ...(hasAudio ? ["-af", `atrim=start=${start},asetpts=PTS-${start}/TB`] : []),
     "-t", String(end - start),
     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",

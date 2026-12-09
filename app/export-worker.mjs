@@ -1,4 +1,4 @@
-import { encodeArgs } from "./export.mjs";
+import { encodeArgs, primaryAudioIndex } from "./export.mjs";
 
 self.onmessage = async ({ data: { file, clip, caption } }) => {
   try {
@@ -24,10 +24,10 @@ self.onmessage = async ({ data: { file, clip, caption } }) => {
       if (type === "stdout") metadata.push(message);
       if (type === "stderr" && message.trim()) diagnostic = message.trim();
     });
-    ffmpeg.ffprobe("-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index",
+    ffmpeg.ffprobe("-v", "error", "-select_streams", "a", "-show_entries", "stream=index,bit_rate:stream_disposition=default",
       "-of", "json", "/input/source");
     if (diagnostic) throw new Error(diagnostic);
-    const hasAudio = JSON.parse(metadata.join("\n")).streams.length > 0;
+    const audioIndex = primaryAudioIndex(JSON.parse(metadata.join("\n")).streams);
     ffmpeg.reset();
     if (caption) FS.writeFile("/caption.png", new Uint8Array(await caption.arrayBuffer()));
     const duration = clip.end - clip.start;
@@ -35,7 +35,7 @@ self.onmessage = async ({ data: { file, clip, caption } }) => {
       if (time >= 0) reportProgress(Math.min(1, time / 1e6 / duration));
     });
     diagnostic = "";
-    if (ffmpeg.exec("-loglevel", "error", ...encodeArgs(clip, Boolean(caption), hasAudio)) !== 0) {
+    if (ffmpeg.exec("-loglevel", "error", ...encodeArgs(clip, Boolean(caption), audioIndex)) !== 0) {
       throw new Error(diagnostic || "Could not encode the source recording.");
     }
     const bytes = FS.readFile("/clip.mp4");

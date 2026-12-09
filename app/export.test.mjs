@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { encodeArgs } from "./export.mjs";
+import { encodeArgs, primaryAudioIndex } from "./export.mjs";
 import { toI420 } from "./video-pixels.mjs";
 
 const clip = { start: 2.5, end: 8, crop: 75 };
@@ -17,14 +17,14 @@ test("converts RGBA to limited-range I420 with averaged 2 × 2 chroma", () => {
 });
 
 test("exports a trimmed vertical H.264/AAC MP4 with faststart", () => {
-  const args = encodeArgs(clip, false, true);
+  const args = encodeArgs(clip, false, 1);
   assert.deepEqual(args.slice(0, 7), ["-copyts", "-start_at_zero", "-ss", "2.5", "-noaccurate_seek", "-i", "/input/source"]);
   assert.equal(option(args, "-t"), "5.5");
   assert.match(option(args, "-vf"), /if\(gt\(iw\*16\\,ih\*9\)\\,\(iw-ow\)\*0\.75/);
   assert.match(option(args, "-vf"), /^fps=30,trim=start=2\.5,setpts=PTS-STARTPTS,/);
   assert.match(option(args, "-vf"), /scale=1080:1920,setsar=1$/);
   assert.equal(option(args, "-af"), "atrim=start=2.5,asetpts=PTS-2.5/TB");
-  assert.deepEqual(mappings(args), ["0:v:0", "0:a:0"]);
+  assert.deepEqual(mappings(args), ["0:v:0", "0:1"]);
   for (const [key, expected] of Object.entries({
     "-c:v": "libx264", "-pix_fmt": "yuv420p", "-c:a": "aac", "-profile:a": "aac_low",
     "-ar": "48000", "-movflags": "+faststart",
@@ -32,14 +32,24 @@ test("exports a trimmed vertical H.264/AAC MP4 with faststart", () => {
   assert.equal(args.at(-1), "/clip.mp4");
 });
 
+test("maps the default audio stream ahead of the first or highest-bitrate stream", () => {
+  const index = primaryAudioIndex([
+    { index: 1, bit_rate: "192000", disposition: { default: 0 } },
+    { index: 3, bit_rate: "96000", disposition: { default: 1 } },
+  ]);
+  assert.equal(index, 3);
+  assert.deepEqual(mappings(encodeArgs(clip, false, index)), ["0:v:0", "0:3"]);
+  assert.equal(primaryAudioIndex([]), null);
+});
+
 test("burns captions in and adds silent AAC only when audio is absent", () => {
-  const captioned = encodeArgs(clip, true, true);
+  const captioned = encodeArgs(clip, true, 1);
   assert.ok(captioned.includes("/caption.png"));
   assert.match(option(captioned, "-filter_complex"), /\[portrait\]\[1:v:0\]overlay\[v\]/);
-  assert.deepEqual(mappings(captioned), ["[v]", "0:a:0"]);
+  assert.deepEqual(mappings(captioned), ["[v]", "0:1"]);
   assert.ok(!captioned.includes("anullsrc=r=48000:cl=stereo"));
-  const silent = encodeArgs(clip, true, false);
+  const silent = encodeArgs(clip, true, null);
   assert.ok(silent.includes("anullsrc=r=48000:cl=stereo"));
   assert.deepEqual(mappings(silent), ["[v]", "2:a:0"]);
-  assert.deepEqual(mappings(encodeArgs(clip, false, false)), ["0:v:0", "1:a:0"]);
+  assert.deepEqual(mappings(encodeArgs(clip, false, null)), ["0:v:0", "1:a:0"]);
 });
