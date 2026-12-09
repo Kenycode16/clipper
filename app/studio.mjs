@@ -1,5 +1,6 @@
-import { audioLevels, findHighlights } from "./highlights.mjs";
+import { findHighlights } from "./highlights.mjs";
 import { drawFrame, exportClip } from "./media.mjs";
+import { scanAudio } from "./scan.mjs";
 
 const $ = id => document.getElementById(id);
 const video = $("video");
@@ -13,6 +14,7 @@ let busy = false;
 let validTrim = false;
 let animation;
 let levels;
+let scanController;
 
 function formatTime(seconds) {
   const minutes = Math.floor(seconds / 60);
@@ -23,6 +25,7 @@ function updateControls() {
   const ready = file && Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0 && !video.error;
   $("file").disabled = busy;
   $("scan").disabled = !ready || busy;
+  $("cancel-scan").hidden = !scanController;
   $("manual").disabled = !ready || busy;
   $("length").disabled = busy;
   $("editor").disabled = !selected || busy;
@@ -173,18 +176,18 @@ video.addEventListener("error", () => {
 
 $("scan").addEventListener("click", async () => {
   if (busy) return;
-  if (file.size > 256 * 1024 ** 2 || video.duration > 30 * 60) {
-    $("source-status").textContent = "Audio scanning supports videos up to 256 MiB and 30 minutes. Use Manual clip for this recording.";
-    return;
-  }
+  scanController = new AbortController();
   busy = true;
   video.pause();
   updateControls();
-  $("source-status").textContent = "Scanning audio for peaks…";
+  $("source-status").textContent = "Reading audio track…";
   try {
     if (!levels) {
-      const audio = new OfflineAudioContext(1, 1, 16000);
-      levels = audioLevels(await audio.decodeAudioData(await file.arrayBuffer()));
+      levels = await scanAudio(file, video.duration, percent => {
+        $("source-status").textContent = percent === null
+          ? "Decoding audio with the browser…"
+          : `Scanning audio for peaks… ${percent}%`;
+      }, scanController.signal);
     }
     const highlights = findHighlights(levels, video.duration, Number($("length").value));
     if (!highlights.length) {
@@ -193,15 +196,20 @@ $("scan").addEventListener("click", async () => {
     }
     const found = highlights.map((clip, i) => ({ ...clip, title: `Highlight ${i + 1}`, crop: 50, caption: "", kind: "suggested" }));
     clips.splice(0, clips.length, ...found, ...clips.filter(clip => clip.kind === "manual" || clip.edited));
-    $("source-status").textContent = `Found ${highlights.length} highlight${highlights.length === 1 ? "" : "s"} based on audio loudness.`;
+    $("source-status").textContent = `Found ${highlights.length} highlight${highlights.length === 1 ? "" : "s"} based on audio spikes.`;
     selectClip(found[0]);
   } catch {
-    $("source-status").textContent = "This browser couldn't scan the audio. Use Manual clip to create a cut.";
+    $("source-status").textContent = scanController.signal.aborted
+      ? "Scan canceled. Find highlights again or create a manual clip."
+      : "This browser couldn't scan the audio. Use Manual clip to create a cut.";
   } finally {
+    scanController = null;
     busy = false;
     updateControls();
   }
 });
+
+$("cancel-scan").addEventListener("click", () => scanController?.abort());
 
 $("manual").addEventListener("click", () => {
   const length = Math.min(video.duration, Number($("length").value));
