@@ -14,7 +14,7 @@ body::before { content: ''; position: fixed; inset: 0; z-index: -1; pointer-even
 .brand-icon svg { width: 100%; height: 100%; }
 .brand-sub { color: #8a9385; font: 10px/1.5 'Space Grotesk', sans-serif; letter-spacing: .14em; margin: 4px 0 0 8px; }
 .workspace-label { color: #747e6f; font-size: 9px; letter-spacing: .15em; display: flex; align-items: center; gap: 12px; }
-.workspace-label span { width: 20px; height: 14px; border: 1px solid #515b4b; background: linear-gradient(90deg, transparent 44%, #515b4b 45%, #515b4b 50%, transparent 51%); }
+.workspace-label svg { width: 20px; height: 16px; color: #7e8d6f; }
 .privacy { gap: 8px; font-size: 9px; letter-spacing: .12em; color: #b3bdaa; }
 .privacy > span, .ratio > span { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px #c1ff4077; }
 h1, h2, p { margin: 0; }
@@ -94,6 +94,7 @@ input:disabled, textarea:disabled, select:disabled { opacity: .65; }
 .preview-column, .editor-column { min-width: 0; }
 .stage { display: grid; justify-items: center; padding: 13px 16px; background: #0b0e0a; border: 1px solid #2a3324; background-image: radial-gradient(#53633b33 .7px, transparent .7px); background-size: 8px 8px; }
 .stage-label, .stage-bottom { display: flex; align-items: center; justify-content: space-between; width: 100%; font-size: 7px; letter-spacing: .1em; color: #8b9d7d; }.stage-label { margin-bottom: 17px; }.stage-label > span:last-child { color: #a7bb8d; font-size: 15px; line-height: 10px; }.stage-bottom { margin-top: 17px; font-size: 6px; }
+.stage-label svg { width: 13px; height: 13px; color: #a7bb8d; }
 .portrait { width: min(100%, 246px); aspect-ratio: 9 / 16; position: relative; overflow: hidden; background: #121a0e; box-shadow: 0 12px 50px #0008; border: 1px solid #3b4b2c; }
 canvas { display: block; width: 100%; height: 100%; }
 .empty-preview { display: flex; flex-direction: column; justify-content: center; align-items: center; position: relative; height: 100%; gap: 15px; text-align: center; background: radial-gradient(ellipse at 50% 20%, #718d2935, transparent 65%), repeating-linear-gradient(0deg, transparent, transparent 3px, #0002 4px), linear-gradient(150deg, #222d15, #0d130b 68%); }

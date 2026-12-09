@@ -6,6 +6,7 @@
   <meta name="description" content="Find highlights in your stream recordings and export vertical clips without uploading your footage.">
   <meta name="theme-color" content="#090b0a">
   <title>Clipper Studio — Make the cut.</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="studio.css">
   <script defer src="vendor/gsap.min.js"></script>
   <script type="module" src="studio.mjs"></script>
@@ -15,7 +16,7 @@
   <header class="topbar">
     <div class="shell topbar-inner">
       <a class="brand" href="../" aria-label="Clipper home"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="m19 3-3 10h11L12 29l3-12H5Z" fill="currentColor"/></svg></span>CLIPPER<span class="brand-sub">/ STUDIO</span></a>
-      <div class="workspace-label"><span></span> YOUR CREATIVE PLAYGROUND</div>
+      <div class="workspace-label"><svg viewBox="0 0 20 16" fill="none" stroke="currentColor" aria-hidden="true"><rect x="1" y="1" width="18" height="14" rx="1"/><path d="M7 1v14M7 6h12"/></svg> YOUR CREATIVE PLAYGROUND</div>
       <span class="privacy"><span></span> LOCAL. PRIVATE. YOURS.</span>
     </div>
   </header>
@@ -74,7 +75,7 @@
         <div class="edit-workspace">
           <div class="preview-column">
             <div class="stage">
-              <div class="stage-label"><span>LIVE PREVIEW</span><span aria-hidden="true">⌗</span></div>
+              <div class="stage-label"><span>LIVE PREVIEW</span><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="4.5"/><path d="M8 0v5m0 6v5M0 8h5m6 0h5"/></svg></div>
               <div class="portrait">
                 <canvas id="preview" width="360" height="640" aria-label="Vertical clip preview" hidden></canvas>
                 <div id="empty-preview" class="empty-preview">
