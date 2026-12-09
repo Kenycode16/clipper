@@ -57,14 +57,13 @@ export async function exportClip(video, canvas, clip, onProgress) {
   let finish;
   const stopAtEnd = () => finish?.();
   try {
-    await audio.resume();
-    if (video.error) throw new Error("Could not read the source video.");
-    if (video.readyState < 2) await waitForVideo(video, "loadeddata");
     const source = audio.createMediaElementSource(video);
     const destination = audio.createMediaStreamDestination();
     source.connect(destination);
 
     video.currentTime = clip.start;
+    // Safari requires both calls before the export click's activation is lost.
+    await Promise.all([audio.resume(), video.play()]);
     if (video.seeking) await waitForVideo(video, "seeked");
     drawFrame(canvas, video, clip.crop, clip.caption);
     stream = canvas.captureStream(30);
@@ -86,7 +85,6 @@ export async function exportClip(video, canvas, clip, onProgress) {
       };
     });
     recorder.start(250);
-    const playback = video.play();
     video.addEventListener("ended", stopAtEnd);
     video.addEventListener("error", stopAtEnd);
     const frame = () => {
@@ -99,7 +97,7 @@ export async function exportClip(video, canvas, clip, onProgress) {
       animation = requestAnimationFrame(frame);
     };
     animation = requestAnimationFrame(frame);
-    const [, blob] = await Promise.all([playback, recorded]);
+    const blob = await recorded;
     if (video.error) throw new Error("The source video could not finish playing.");
     return blob;
   } finally {
