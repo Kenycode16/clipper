@@ -16,10 +16,54 @@ export function audioLevels(buffer, windowSeconds = 0.5) {
   return levels;
 }
 
+export function createLevelMeter(windowSeconds = 0.5) {
+  const windows = [];
+  return {
+    add(timestamp, sampleRate, channels, frameCount, samples) {
+      let frame = Math.max(0, Math.ceil(-timestamp * sampleRate));
+      while (frame < frameCount) {
+        const time = timestamp + frame / sampleRate;
+        const index = Math.max(0, Math.floor(time / windowSeconds + 1e-9));
+        const next = Math.min(frameCount, Math.max(frame + 1,
+          Math.ceil(((index + 1) * windowSeconds - timestamp) * sampleRate - 1e-6)));
+        const window = windows[index] ??= { energy: 0, count: 0, end: 0 };
+        for (let i = frame * channels; i < next * channels; i++) window.energy += samples[i] ** 2;
+        window.count += (next - frame) * channels;
+        window.end = timestamp + next / sampleRate;
+        frame = next;
+      }
+    },
+    levels() {
+      return windows.flatMap(({ energy, count, end }, index) => [{
+        time: (index * windowSeconds + end) / 2,
+        rms: Math.sqrt(energy / count)
+      }]);
+    }
+  };
+}
+
 export function findHighlights(levels, duration, clipLength, limit = 5) {
   const length = Math.min(duration, clipLength);
   if (length <= 0 || limit <= 0) return [];
-  const ranked = [...levels].filter(({ rms }) => rms >= 0.01).sort((a, b) => b.rms - a.rms);
+  const timeline = [...levels].sort((a, b) => a.time - b.time);
+  let first = 0;
+  let last = 0;
+  let sum = 0;
+  const ranked = timeline.map(({ time, rms }, index) => {
+    while (last < timeline.length && timeline[last].time <= time + 15) sum += timeline[last++].rms;
+    while (timeline[first].time < time - 15) sum -= timeline[first++].rms;
+    let energy = rms;
+    let count = 1;
+    for (const neighbor of [timeline[index - 1], timeline[index + 1]]) {
+      if (!neighbor || Math.abs(neighbor.time - time) > 0.51) continue;
+      energy += neighbor.rms;
+      count++;
+    }
+    const sustained = energy / count;
+    const backgroundCount = last - first - count;
+    const background = backgroundCount >= 8 ? (sum - energy) / backgroundCount : 0;
+    return { time, score: sustained - background };
+  }).filter(({ score }) => score >= 0.01).sort((a, b) => b.score - a.score);
   const clips = [];
   for (const { time } of ranked) {
     const start = Math.max(0, Math.min(time - length * 0.4, duration - length));
