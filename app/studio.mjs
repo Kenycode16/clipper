@@ -1,9 +1,11 @@
 import { audioLevels, findHighlights } from "./highlights.mjs";
-import { drawFrame, exportClip } from "./media.mjs";
+import { drawFrame } from "./media.mjs";
+import { canExport, exportClip } from "./export.mjs";
 
 const $ = id => document.getElementById(id);
 const video = $("video");
 const canvas = $("preview");
+const exportUnavailable = canExport(canvas) ? "" : "This browser cannot run the MP4 exporter. Try a current desktop browser with WebAssembly and worker support.";
 const clips = [];
 let selected;
 let file;
@@ -28,7 +30,7 @@ function updateControls() {
   $("editor").disabled = !selected || busy;
   $("play").disabled = !validTrim || busy;
   $("scrub").disabled = !validTrim || busy;
-  $("export").disabled = !validTrim || !globalThis.MediaRecorder || !canvas.captureStream;
+  $("export").disabled = busy || !validTrim || Boolean(exportUnavailable);
   $("clips").querySelectorAll("button").forEach(button => { button.disabled = busy; });
 }
 
@@ -105,7 +107,7 @@ function clearDownload() {
   downloadUrl = null;
   $("download").hidden = true;
   $("download").removeAttribute("href");
-  $("export-status").textContent = "";
+  $("export-status").textContent = exportUnavailable;
 }
 
 function loadFile(next) {
@@ -262,44 +264,32 @@ $("play").addEventListener("click", async () => {
 });
 
 $("export").addEventListener("click", async () => {
-  if (busy || !validTrim) return;
+  if (busy || !validTrim || exportUnavailable) return;
   busy = true;
   video.pause();
   clearDownload();
   updateControls();
-  const workVideo = document.createElement("video");
-  workVideo.playsInline = true;
-  workVideo.preload = "auto";
-  workVideo.src = sourceUrl;
-  const workCanvas = document.createElement("canvas");
-  workCanvas.width = 720;
-  workCanvas.height = 1280;
-  $("export-status").textContent = "Preparing export… Keep this tab visible until it finishes.";
+  $("export-status").textContent = "Preparing the MP4 encoder… The first export may take longer.";
   let previousPercent = -1;
   try {
-    const blob = await exportClip(workVideo, workCanvas, selected, progress => {
+    const blob = await exportClip(file, selected, progress => {
       const percent = Math.floor(progress * 100);
-      if (percent === previousPercent) return;
+      if (percent <= previousPercent) return;
       previousPercent = percent;
-      $("export-status").textContent = `Exporting… ${percent}% · Keep this tab visible.`;
+      $("export-status").textContent = percent === 100 ? "Finalizing MP4…" : `Encoding MP4… ${percent}%`;
     });
-    const extension = blob.type.startsWith("video/mp4") ? "mp4" : "webm";
     const name = selected.title.trim().replace(/[<>:"/\\|?*]/g, "_") || "clip";
     downloadUrl = URL.createObjectURL(blob);
     $("download").href = downloadUrl;
-    $("download").download = `${name}.${extension}`;
-    $("download").textContent = `Download ${extension.toUpperCase()} clip`;
+    $("download").download = `${name}.mp4`;
+    $("download").textContent = "Download MP4 clip";
     $("download").hidden = false;
     $("export-status").textContent = "Export finished. Your clip is ready to download.";
   } catch {
-    $("export-status").textContent = "Export failed. Try a shorter clip or open the studio in a current desktop browser.";
+    $("export-status").textContent = "Export failed. Try a shorter clip or a recording in a different format.";
   } finally {
-    workVideo.removeAttribute("src");
-    workVideo.load();
     busy = false;
     updateControls();
   }
 });
-if (!globalThis.MediaRecorder || !canvas.captureStream) {
-  $("export-status").textContent = "This browser does not support video export. Try a current desktop browser.";
-}
+$("export-status").textContent = exportUnavailable;

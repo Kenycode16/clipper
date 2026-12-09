@@ -1,0 +1,35 @@
+import createFFmpegCore from "./vendor/ffmpeg/ffmpeg-core.js";
+import { encodeArgs } from "./export.mjs";
+
+self.onmessage = async ({ data: { file, clip, caption } }) => {
+  try {
+    const ffmpeg = await createFFmpegCore();
+    const { FS } = ffmpeg;
+    FS.mkdir("/input");
+    FS.mount(FS.filesystems.WORKERFS, { blobs: [{ name: "source", data: file }] }, "/input");
+    const metadata = [];
+    let diagnostic;
+    ffmpeg.setLogger(({ type, message }) => {
+      if (type === "stdout") metadata.push(message);
+      if (type === "stderr" && message.trim()) diagnostic = message.trim();
+    });
+    ffmpeg.ffprobe("-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index",
+      "-of", "json", "/input/source");
+    if (diagnostic) throw new Error(diagnostic);
+    const hasAudio = JSON.parse(metadata.join("\n")).streams.length > 0;
+    ffmpeg.reset();
+    if (caption) FS.writeFile("/caption.png", new Uint8Array(await caption.arrayBuffer()));
+    const duration = clip.end - clip.start;
+    ffmpeg.setProgress(({ time }) => {
+      if (time >= 0) self.postMessage({ progress: Math.min(1, time / 1e6 / duration) });
+    });
+    diagnostic = "";
+    if (ffmpeg.exec("-loglevel", "error", ...encodeArgs(clip, Boolean(caption), hasAudio)) !== 0) {
+      throw new Error(diagnostic || "Could not encode the source recording.");
+    }
+    const bytes = FS.readFile("/clip.mp4");
+    self.postMessage({ bytes }, [bytes.buffer]);
+  } catch (error) {
+    self.postMessage({ error: error.message });
+  }
+};

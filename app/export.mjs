@@ -1,0 +1,56 @@
+import { drawCaption } from "./media.mjs";
+
+const width = 1080;
+const height = 1920;
+
+export function canExport(canvas) {
+  return typeof Worker === "function" && typeof WebAssembly === "object" && typeof canvas.toBlob === "function";
+}
+
+export function encodeArgs({ start, end, crop }, hasCaption, hasAudio) {
+  const framing = `crop=min(iw\\,ih*9/16):min(ih\\,iw*16/9):(iw-ow)*${crop / 100}:(ih-oh)/2`;
+  const portrait = `${framing},scale=${width}:${height},setsar=1,fps=30`;
+  return [
+    "-ss", String(start), "-i", "/input/source",
+    ...(hasCaption ? ["-i", "/caption.png"] : []),
+    ...(!hasAudio ? ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"] : []),
+    ...(hasCaption
+      ? ["-filter_complex_threads", "1", "-filter_complex", `[0:v:0]${portrait}[portrait];[portrait][1:v:0]overlay[v]`, "-map", "[v]"]
+      : ["-vf", portrait, "-map", "0:v:0"]),
+    "-map", hasAudio ? "0:a:0" : hasCaption ? "2:a:0" : "1:a:0",
+    "-t", String(end - start),
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-profile:a", "aac_low", "-ar", "48000", "-ac", "2", "-b:a", "160k",
+    "-movflags", "+faststart", "/clip.mp4",
+  ];
+}
+
+async function captionImage(caption) {
+  if (!caption.trim()) return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  drawCaption(canvas, caption);
+  const png = await new Promise(resolve => canvas.toBlob(resolve));
+  if (!png) throw new Error("Could not render the caption.");
+  return png;
+}
+
+export async function exportClip(file, clip, onProgress) {
+  const caption = await captionImage(clip.caption);
+  const worker = new Worker(new URL("./export-worker.mjs", import.meta.url), { type: "module" });
+  try {
+    const bytes = await new Promise((resolve, reject) => {
+      worker.onmessage = ({ data }) => {
+        if (data.error) reject(new Error(data.error));
+        else if (data.bytes) resolve(data.bytes);
+        else onProgress(data.progress);
+      };
+      worker.onerror = event => reject(new Error(event.message || "Could not start the export worker."));
+      worker.postMessage({ file, clip, caption });
+    });
+    return new Blob([bytes], { type: "video/mp4" });
+  } finally {
+    worker.terminate();
+  }
+}

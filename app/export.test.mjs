@@ -1,0 +1,32 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { encodeArgs } from "./export.mjs";
+
+const clip = { start: 2.5, end: 8, crop: 75 };
+const option = (args, key) => args[args.indexOf(key) + 1];
+const mappings = args => args.flatMap((arg, index) => arg === "-map" ? [args[index + 1]] : []);
+
+test("exports a trimmed vertical H.264/AAC MP4 with faststart", () => {
+  const args = encodeArgs(clip, false, true);
+  assert.deepEqual(args.slice(0, 4), ["-ss", "2.5", "-i", "/input/source"]);
+  assert.equal(option(args, "-t"), "5.5");
+  assert.match(option(args, "-vf"), /\(iw-ow\)\*0\.75:.*scale=1080:1920,setsar=1,fps=30$/);
+  assert.deepEqual(mappings(args), ["0:v:0", "0:a:0"]);
+  for (const [key, expected] of Object.entries({
+    "-c:v": "libx264", "-pix_fmt": "yuv420p", "-c:a": "aac", "-profile:a": "aac_low",
+    "-ar": "48000", "-movflags": "+faststart",
+  })) assert.equal(option(args, key), expected);
+  assert.equal(args.at(-1), "/clip.mp4");
+});
+
+test("burns captions in and adds silent AAC only when audio is absent", () => {
+  const captioned = encodeArgs(clip, true, true);
+  assert.ok(captioned.includes("/caption.png"));
+  assert.match(option(captioned, "-filter_complex"), /\[portrait\]\[1:v:0\]overlay\[v\]/);
+  assert.deepEqual(mappings(captioned), ["[v]", "0:a:0"]);
+  assert.ok(!captioned.includes("anullsrc=r=48000:cl=stereo"));
+  const silent = encodeArgs(clip, true, false);
+  assert.ok(silent.includes("anullsrc=r=48000:cl=stereo"));
+  assert.deepEqual(mappings(silent), ["[v]", "2:a:0"]);
+  assert.deepEqual(mappings(encodeArgs(clip, false, false)), ["0:v:0", "1:a:0"]);
+});
