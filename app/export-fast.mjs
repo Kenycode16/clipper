@@ -1,7 +1,7 @@
 import { width, height } from "./export.mjs";
 import { coverFrame } from "./media.mjs";
 import {
-  ALL_FORMATS, BlobSource, BufferTarget, Conversion, Input, Mp4OutputFormat, Output,
+  ALL_FORMATS, BlobSource, BufferSource, BufferTarget, Conversion, Input, MP4, Mp4OutputFormat, Output,
   VideoSample, canEncodeVideo,
 } from "./vendor/mediabunny/mediabunny.min.mjs";
 import { toI420 } from "./video-pixels.mjs";
@@ -74,6 +74,14 @@ export async function encodeWithWebCodecs(file, clip, caption, onProgress) {
     }
     conversion.onProgress = onProgress;
     await conversion.execute();
+    const encoded = new Input({ source: new BufferSource(target.buffer), formats: [MP4] });
+    try {
+      if (!await encoded.getPrimaryAudioTrack()) {
+        throw new Error("The selected trim contains no encodable audio.");
+      }
+    } finally {
+      encoded.dispose();
+    }
     return target.buffer;
   } finally {
     bitmap?.close();

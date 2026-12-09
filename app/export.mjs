@@ -30,7 +30,7 @@ export function encodeArgs({ start, end, crop }, hasCaption, audioIndex) {
       ? ["-filter_complex_threads", "1", "-filter_complex", `[0:v:0]${portrait}[portrait];[portrait][1:v:0]overlay[v]`, "-map", "[v]"]
       : ["-vf", portrait, "-map", "0:v:0"]),
     "-map", hasAudio ? `0:${audioIndex}` : hasCaption ? "2:a:0" : "1:a:0",
-    ...(hasAudio ? ["-af", `atrim=start=${start},asetpts=PTS-${start}/TB`] : []),
+    ...(hasAudio ? ["-af", `atrim=start=${start},asetpts=PTS-${start}/TB,apad`] : []),
     "-t", String(end - start),
     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
     "-c:a", "aac", "-profile:a", "aac_low", "-ar", "48000", "-ac", "2", "-b:a", "160k",
