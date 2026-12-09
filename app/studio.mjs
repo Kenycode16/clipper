@@ -285,6 +285,9 @@ $("export").addEventListener("click", async () => {
       if (percent <= previousPercent) return;
       previousPercent = percent;
       $("export-status").textContent = percent === 100 ? "Finalizing MP4…" : `Encoding MP4… ${percent}%`;
+    }, () => {
+      previousPercent = -1;
+      $("export-status").textContent = "Loading the compatibility encoder for this recording…";
     });
     const name = selected.title.trim().replace(/[<>:"/\\|?*]/g, "_") || "clip";
     downloadUrl = URL.createObjectURL(blob);

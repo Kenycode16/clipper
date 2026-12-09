@@ -1,12 +1,15 @@
 export function drawFrame(canvas, video, crop, caption) {
-  const { width, height } = canvas;
   const ctx = canvas.getContext("2d");
   if (video.readyState < 2) return;
-  const scale = Math.max(width / video.videoWidth, height / video.videoHeight);
-  const w = video.videoWidth * scale;
-  const h = video.videoHeight * scale;
-  ctx.drawImage(video, (width - w) * crop / 100, (height - h) / 2, w, h);
+  ctx.drawImage(video, ...coverFrame(canvas, video.videoWidth, video.videoHeight, crop));
   drawCaption(canvas, caption);
+}
+
+export function coverFrame({ width, height }, sourceWidth, sourceHeight, crop) {
+  const scale = Math.max(width / sourceWidth, height / sourceHeight);
+  const w = sourceWidth * scale;
+  const h = sourceHeight * scale;
+  return [(width - w) * crop / 100, (height - h) / 2, w, h];
 }
 
 export function drawCaption(canvas, caption) {

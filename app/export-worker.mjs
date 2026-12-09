@@ -1,8 +1,19 @@
-import createFFmpegCore from "./vendor/ffmpeg/ffmpeg-core.js";
 import { encodeArgs } from "./export.mjs";
 
 self.onmessage = async ({ data: { file, clip, caption } }) => {
   try {
+    if (typeof VideoEncoder === "function" && typeof VideoDecoder === "function" && typeof OffscreenCanvas === "function") {
+      try {
+        const { encodeWithWebCodecs } = await import("./export-fast.mjs");
+        const buffer = await encodeWithWebCodecs(file, clip, caption, reportProgress);
+        self.postMessage({ bytes: buffer }, [buffer]);
+        return;
+      } catch {
+        // Source codec support and available encoders vary by browser.
+      }
+    }
+    self.postMessage({ fallback: true });
+    const { default: createFFmpegCore } = await import("./vendor/ffmpeg/ffmpeg-core.js");
     const ffmpeg = await createFFmpegCore();
     const { FS } = ffmpeg;
     FS.mkdir("/input");
@@ -21,7 +32,7 @@ self.onmessage = async ({ data: { file, clip, caption } }) => {
     if (caption) FS.writeFile("/caption.png", new Uint8Array(await caption.arrayBuffer()));
     const duration = clip.end - clip.start;
     ffmpeg.setProgress(({ time }) => {
-      if (time >= 0) self.postMessage({ progress: Math.min(1, time / 1e6 / duration) });
+      if (time >= 0) reportProgress(Math.min(1, time / 1e6 / duration));
     });
     diagnostic = "";
     if (ffmpeg.exec("-loglevel", "error", ...encodeArgs(clip, Boolean(caption), hasAudio)) !== 0) {
@@ -33,3 +44,7 @@ self.onmessage = async ({ data: { file, clip, caption } }) => {
     self.postMessage({ error: error.message });
   }
 };
+
+function reportProgress(progress) {
+  self.postMessage({ progress });
+}

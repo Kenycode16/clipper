@@ -1,7 +1,7 @@
 import { drawCaption } from "./media.mjs";
 
-const width = 1080;
-const height = 1920;
+export const width = 1080;
+export const height = 1920;
 
 export function canExport(canvas) {
   return typeof Worker === "function" && typeof WebAssembly === "object" && typeof canvas.toBlob === "function";
@@ -36,7 +36,7 @@ async function captionImage(caption) {
   return png;
 }
 
-export async function exportClip(file, clip, onProgress) {
+export async function exportClip(file, clip, onProgress, onFallback) {
   const caption = await captionImage(clip.caption);
   const worker = new Worker(new URL("./export-worker.mjs", import.meta.url), { type: "module" });
   try {
@@ -44,6 +44,7 @@ export async function exportClip(file, clip, onProgress) {
       worker.onmessage = ({ data }) => {
         if (data.error) reject(new Error(data.error));
         else if (data.bytes) resolve(data.bytes);
+        else if (data.fallback) onFallback();
         else onProgress(data.progress);
       };
       worker.onerror = event => reject(new Error(event.message || "Could not start the export worker."));

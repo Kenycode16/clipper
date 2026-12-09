@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { encodeArgs } from "./export.mjs";
+import { toI420 } from "./video-pixels.mjs";
 
 const clip = { start: 2.5, end: 8, crop: 75 };
 const option = (args, key) => args[args.indexOf(key) + 1];
 const mappings = args => args.flatMap((arg, index) => arg === "-map" ? [args[index + 1]] : []);
+
+test("converts RGBA to limited-range I420 with averaged 2 × 2 chroma", () => {
+  const black = [0, 0, 0, 255];
+  const white = [255, 255, 255, 255];
+  const blue = [0, 0, 255, 255];
+  const planes = new Uint8Array(6);
+  toI420(Uint8Array.from([...black, ...white, ...blue, ...blue]), 2, 2, planes);
+  assert.deepEqual([...planes], [16, 235, 32, 32, 184, 123]);
+});
 
 test("exports a trimmed vertical H.264/AAC MP4 with faststart", () => {
   const args = encodeArgs(clip, false, true);
