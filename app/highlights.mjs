@@ -1,3 +1,7 @@
+export function canScanRecording(bytes, seconds) {
+  return bytes <= 256 * 1024 ** 2 && seconds <= 30 * 60;
+}
+
 export function audioLevels(buffer, windowSeconds = 0.5) {
   const channels = Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i));
   const size = Math.max(1, Math.round(windowSeconds * buffer.sampleRate));

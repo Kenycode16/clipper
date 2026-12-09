@@ -1,9 +1,10 @@
-import { audioLevels, findHighlights } from "./highlights.mjs";
+import { audioLevels, canScanRecording, findHighlights } from "./highlights.mjs";
 import { drawFrame, exportClip } from "./media.mjs";
 
 const $ = id => document.getElementById(id);
 const video = $("video");
 const canvas = $("preview");
+const supportsExport = Boolean(globalThis.MediaRecorder && canvas.captureStream);
 const clips = [];
 let selected;
 let file;
@@ -21,14 +22,19 @@ function formatTime(seconds) {
 
 function updateControls() {
   const ready = file && Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0 && !video.error;
+  const canScan = ready && canScanRecording(file.size, video.duration);
   $("file").disabled = busy;
-  $("scan").disabled = !ready || busy;
+  $("scan").disabled = !canScan || busy;
   $("manual").disabled = !ready || busy;
+  $("empty-clips-hint").hidden = Boolean($("scan-status").textContent);
+  $("empty-clips-hint").textContent = ready
+    ? "Choose Find highlights for suggestions, or Make my own to pick the timing yourself."
+    : "Choose a recording to get started.";
   $("length").disabled = busy;
   $("editor").disabled = !selected || busy;
   $("play").disabled = !validTrim || busy;
   $("scrub").disabled = !validTrim || busy;
-  $("export").disabled = !validTrim || !globalThis.MediaRecorder || !canvas.captureStream;
+  $("export").disabled = !validTrim || !supportsExport;
   $("clips").querySelectorAll("button").forEach(button => { button.disabled = busy; });
 }
 
@@ -82,6 +88,7 @@ function syncTrim() {
 
 function selectClip(clip) {
   video.pause();
+  if (selected !== clip) clearDownload();
   selected = clip;
   validTrim = true;
   $("start").value = clip.start;
@@ -93,6 +100,7 @@ function selectClip(clip) {
   $("trim-status").textContent = "";
   $("empty-preview").hidden = true;
   $("playback").hidden = false;
+  $("editor").hidden = false;
   canvas.hidden = false;
   syncTrim();
   video.currentTime = clip.start;
@@ -100,16 +108,31 @@ function selectClip(clip) {
   renderClips();
 }
 
-function clearDownload() {
+function showDownload(ready) {
+  $("download").hidden = !ready;
+  $("export").hidden = ready;
+  $("export-hint").hidden = ready;
+}
+
+function clearDownload(afterEdit = false) {
+  if (afterEdit && !downloadUrl) return;
   if (downloadUrl) URL.revokeObjectURL(downloadUrl);
   downloadUrl = null;
-  $("download").hidden = true;
+  showDownload(false);
   $("download").removeAttribute("href");
-  $("export-status").textContent = "";
+  $("export-status").textContent = afterEdit
+    ? "Clip changed. Prepare a new download to save these edits."
+    : "";
 }
 
 function loadFile(next) {
   if (busy || !next) return;
+  if (next.type && !["application/octet-stream", "application/ogg", "application/x-matroska"].includes(next.type) &&
+      !next.type.startsWith("video/")) {
+    $("file-error").textContent = "Choose a video file, such as MP4 or WebM.";
+    return;
+  }
+  $("file-error").textContent = "";
   video.pause();
   video.removeAttribute("src");
   if (sourceUrl) URL.revokeObjectURL(sourceUrl);
@@ -123,7 +146,9 @@ function loadFile(next) {
   canvas.hidden = true;
   $("empty-preview").hidden = false;
   $("playback").hidden = true;
+  $("editor").hidden = true;
   $("trim-status").textContent = "";
+  $("scan-status").textContent = "";
   $("filename").textContent = file.name;
   $("file-info").textContent = `${(file.size / 1024 ** 2).toFixed(1)} MiB · Click to replace`;
   $("source-status").textContent = "Opening video…";
@@ -152,8 +177,11 @@ video.addEventListener("loadedmetadata", () => {
   $("end").max = video.duration;
   const supported = Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0;
   $("source-status").textContent = supported
-    ? `${formatTime(video.duration)} · ${video.videoWidth} × ${video.videoHeight} · Ready to clip`
-    : "Choose a playable video with a known duration.";
+    ? `Recording ready · ${formatTime(video.duration)}`
+    : "This recording can’t be played here. Try an MP4 or WebM video.";
+  $("scan-status").textContent = supported && !canScanRecording(file.size, video.duration)
+    ? "This recording is too large or long for automatic highlights (up to 256 MiB and 30 minutes). You can still make your own clip."
+    : "";
   updateControls();
 });
 video.addEventListener("loadeddata", paint);
@@ -167,20 +195,17 @@ video.addEventListener("pause", () => {
   $("play").textContent = "▶ Play";
 });
 video.addEventListener("error", () => {
-  $("source-status").textContent = "This browser could not open the video. Try a different file or format.";
+  $("source-status").textContent = "This video couldn’t open in your browser. Try another MP4 or WebM video.";
+  $("scan-status").textContent = "";
   updateControls();
 });
 
 $("scan").addEventListener("click", async () => {
-  if (busy) return;
-  if (file.size > 256 * 1024 ** 2 || video.duration > 30 * 60) {
-    $("source-status").textContent = "Audio scanning supports videos up to 256 MiB and 30 minutes. Use Manual clip for this recording.";
-    return;
-  }
+  if ($("scan").disabled) return;
   busy = true;
   video.pause();
+  $("scan-status").textContent = "Listening for loud moments…";
   updateControls();
-  $("source-status").textContent = "Scanning audio for peaks…";
   try {
     if (!levels) {
       const audio = new OfflineAudioContext(1, 1, 16000);
@@ -188,15 +213,15 @@ $("scan").addEventListener("click", async () => {
     }
     const highlights = findHighlights(levels, video.duration, Number($("length").value));
     if (!highlights.length) {
-      $("source-status").textContent = "No audio peaks found. Use Manual clip to create a cut.";
+      $("scan-status").textContent = "No loud moments found. Choose Make my own to set the clip’s start and end.";
       return;
     }
     const found = highlights.map((clip, i) => ({ ...clip, title: `Highlight ${i + 1}`, crop: 50, caption: "", kind: "suggested" }));
     clips.splice(0, clips.length, ...found, ...clips.filter(clip => clip.kind === "manual" || clip.edited));
-    $("source-status").textContent = `Found ${highlights.length} highlight${highlights.length === 1 ? "" : "s"} based on audio loudness.`;
+    $("scan-status").textContent = `Found ${highlights.length} highlight${highlights.length === 1 ? "" : "s"}. Pick one to preview and edit.`;
     selectClip(found[0]);
   } catch {
-    $("source-status").textContent = "This browser couldn't scan the audio. Use Manual clip to create a cut.";
+    $("scan-status").textContent = "Couldn’t read the sound in this recording. Choose Make my own to make a clip anyway.";
   } finally {
     busy = false;
     updateControls();
@@ -213,6 +238,7 @@ $("manual").addEventListener("click", () => {
 
 function updateTrim() {
   video.pause();
+  clearDownload(true);
   const start = $("start").valueAsNumber;
   const end = $("end").valueAsNumber;
   const minimum = Math.min(0.25, video.duration);
@@ -229,16 +255,19 @@ function updateTrim() {
 
 for (const id of ["start", "end"]) $(id).addEventListener("input", updateTrim);
 $("title").addEventListener("input", () => {
+  clearDownload(true);
   selected.title = $("title").value;
   selected.edited = true;
   renderClips();
 });
 $("caption").addEventListener("input", () => {
+  clearDownload(true);
   selected.caption = $("caption").value;
   selected.edited = true;
   paint();
 });
 $("crop").addEventListener("input", () => {
+  clearDownload(true);
   selected.crop = Number($("crop").value);
   selected.edited = true;
   $("crop-value").textContent = `${selected.crop}%`;
@@ -274,14 +303,14 @@ $("export").addEventListener("click", async () => {
   const workCanvas = document.createElement("canvas");
   workCanvas.width = 720;
   workCanvas.height = 1280;
-  $("export-status").textContent = "Preparing export… Keep this tab visible until it finishes.";
+  $("export-status").textContent = "Preparing your clip… Keep this tab visible.";
   let previousPercent = -1;
   try {
     const blob = await exportClip(workVideo, workCanvas, selected, progress => {
       const percent = Math.floor(progress * 100);
       if (percent === previousPercent) return;
       previousPercent = percent;
-      $("export-status").textContent = `Exporting… ${percent}% · Keep this tab visible.`;
+      $("export-status").textContent = `Preparing your clip… ${percent}% · Keep this tab visible.`;
     });
     const extension = blob.type.startsWith("video/mp4") ? "mp4" : "webm";
     const name = selected.title.trim().replace(/[<>:"/\\|?*]/g, "_") || "clip";
@@ -289,10 +318,11 @@ $("export").addEventListener("click", async () => {
     $("download").href = downloadUrl;
     $("download").download = `${name}.${extension}`;
     $("download").textContent = `Download ${extension.toUpperCase()} clip`;
-    $("download").hidden = false;
-    $("export-status").textContent = "Export finished. Your clip is ready to download.";
+    showDownload(true);
+    $("export-status").textContent = "Your clip is ready. Download it to save a copy.";
+    if (document.activeElement === document.body) $("download").focus();
   } catch {
-    $("export-status").textContent = "Export failed. Try a shorter clip or open the studio in a current desktop browser.";
+    $("export-status").textContent = "Couldn’t prepare the download. Try a shorter clip or open Clipper in a current desktop browser.";
   } finally {
     workVideo.removeAttribute("src");
     workVideo.load();
@@ -300,6 +330,4 @@ $("export").addEventListener("click", async () => {
     updateControls();
   }
 });
-if (!globalThis.MediaRecorder || !canvas.captureStream) {
-  $("export-status").textContent = "This browser does not support video export. Try a current desktop browser.";
-}
+$("export-support").hidden = supportsExport;

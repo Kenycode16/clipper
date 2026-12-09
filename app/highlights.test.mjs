@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { audioLevels, findHighlights } from "./highlights.mjs";
+import { audioLevels, canScanRecording, findHighlights } from "./highlights.mjs";
+
+test("automatic scanning allows recordings up to both limits", () => {
+  const maxBytes = 256 * 1024 ** 2;
+  assert.equal(canScanRecording(maxBytes, 1800), true);
+  assert.equal(canScanRecording(maxBytes + 1, 1), false);
+  assert.equal(canScanRecording(1, 1800.01), false);
+});
 
 test("measures energy across channels without canceling opposite waveforms", () => {
   const buffer = {
