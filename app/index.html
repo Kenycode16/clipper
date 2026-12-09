@@ -69,7 +69,7 @@
           <div id="playback" class="playback" hidden>
             <button type="button" id="play" class="button small">▶ Play</button>
             <input type="range" id="scrub" step="0.01" aria-label="Preview position">
-            <output id="position">0:00</output>
+            <span id="position" aria-hidden="true">0:00</span>
           </div>
         </div>
         <video id="video" playsinline preload="metadata" hidden></video>
@@ -80,13 +80,13 @@
           </div>
           <label>Clip title<input type="text" id="title" maxlength="80" placeholder="Give your clip a name"></label>
           <label>On-screen caption<textarea id="caption" rows="2" maxlength="140" placeholder="Text to burn into the clip"></textarea></label>
-          <label for="crop">Horizontal framing <output id="crop-value">50%</output></label>
+          <label for="crop">Horizontal framing <span id="crop-value" aria-hidden="true">50%</span></label>
           <input type="range" id="crop" min="0" max="100" value="50">
           <div class="range-labels"><span>Left</span><span>Right</span></div>
           <p id="trim-status" class="feedback" role="status"></p>
-          <button id="export" type="button" class="button primary export"><span aria-hidden="true">↓</span> Export clip</button>
         </fieldset>
-        <p id="export-status" class="feedback" role="status"></p>
+        <button id="export" type="button" class="button primary export" disabled><span aria-hidden="true">↓</span> Export clip</button>
+        <p class="feedback"><span id="export-status" role="status"></span><span id="export-progress" aria-hidden="true"></span></p>
         <a id="download" class="button download" hidden>Download clip</a>
       </section>
     </div>
