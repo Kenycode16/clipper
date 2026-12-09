@@ -82,6 +82,7 @@ function syncTrim() {
 
 function selectClip(clip) {
   video.pause();
+  if (clip !== selected) clearDownload();
   selected = clip;
   validTrim = true;
   $("start").value = clip.start;
@@ -213,6 +214,7 @@ $("manual").addEventListener("click", () => {
 
 function updateTrim() {
   video.pause();
+  clearDownload();
   const start = $("start").valueAsNumber;
   const end = $("end").valueAsNumber;
   const minimum = Math.min(0.25, video.duration);
@@ -229,16 +231,19 @@ function updateTrim() {
 
 for (const id of ["start", "end"]) $(id).addEventListener("input", updateTrim);
 $("title").addEventListener("input", () => {
+  clearDownload();
   selected.title = $("title").value;
   selected.edited = true;
   renderClips();
 });
 $("caption").addEventListener("input", () => {
+  clearDownload();
   selected.caption = $("caption").value;
   selected.edited = true;
   paint();
 });
 $("crop").addEventListener("input", () => {
+  clearDownload();
   selected.crop = Number($("crop").value);
   selected.edited = true;
   $("crop-value").textContent = `${selected.crop}%`;
