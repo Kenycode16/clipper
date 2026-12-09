@@ -1,5 +1,5 @@
 import { audioLevels, findHighlights } from "./highlights.mjs";
-import { drawFrame } from "./media.mjs";
+import { drawFrame, resolveVideoDuration } from "./media.mjs";
 import { canExport, exportClip } from "./export.mjs";
 
 const $ = id => document.getElementById(id);
@@ -84,6 +84,7 @@ function syncTrim() {
 
 function selectClip(clip) {
   video.pause();
+  if (clip !== selected) clearDownload();
   selected = clip;
   validTrim = true;
   $("start").value = clip.start;
@@ -149,12 +150,15 @@ $("drop").addEventListener("drop", event => {
   loadFile(event.dataTransfer.files[0]);
 });
 
-video.addEventListener("loadedmetadata", () => {
-  $("start").max = video.duration;
-  $("end").max = video.duration;
-  const supported = Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0;
+video.addEventListener("loadedmetadata", async () => {
+  const openingUrl = sourceUrl;
+  const duration = await resolveVideoDuration(video).catch(() => NaN);
+  if (sourceUrl !== openingUrl || video.error) return;
+  const supported = Number.isFinite(duration) && duration > 0 && video.videoWidth > 0;
+  $("start").max = supported ? duration : "";
+  $("end").max = supported ? duration : "";
   $("source-status").textContent = supported
-    ? `${formatTime(video.duration)} · ${video.videoWidth} × ${video.videoHeight} · Ready to clip`
+    ? `${formatTime(duration)} · ${video.videoWidth} × ${video.videoHeight} · Ready to clip`
     : "Choose a playable video with a known duration.";
   updateControls();
 });
@@ -215,6 +219,7 @@ $("manual").addEventListener("click", () => {
 
 function updateTrim() {
   video.pause();
+  clearDownload();
   const start = $("start").valueAsNumber;
   const end = $("end").valueAsNumber;
   const minimum = Math.min(0.25, video.duration);
@@ -231,16 +236,19 @@ function updateTrim() {
 
 for (const id of ["start", "end"]) $(id).addEventListener("input", updateTrim);
 $("title").addEventListener("input", () => {
+  clearDownload();
   selected.title = $("title").value;
   selected.edited = true;
   renderClips();
 });
 $("caption").addEventListener("input", () => {
+  clearDownload();
   selected.caption = $("caption").value;
   selected.edited = true;
   paint();
 });
 $("crop").addEventListener("input", () => {
+  clearDownload();
   selected.crop = Number($("crop").value);
   selected.edited = true;
   $("crop-value").textContent = `${selected.crop}%`;

@@ -45,3 +45,27 @@ export function drawCaption(canvas, caption) {
     ctx.fillText(text, width / 2, y);
   });
 }
+
+function waitForVideo(video, event) {
+  return new Promise((resolve, reject) => {
+    const abort = new AbortController();
+    const options = { signal: abort.signal, once: true };
+    const fail = () => { abort.abort(); reject(new Error("Could not read the source video.")); };
+    video.addEventListener(event, () => { abort.abort(); resolve(); }, options);
+    video.addEventListener("error", fail, options);
+    video.addEventListener("emptied", fail, options);
+  });
+}
+
+export async function resolveVideoDuration(video) {
+  if (video.duration !== Infinity) return video.duration;
+  const { currentSrc, currentTime } = video;
+  // WebM recorded without a duration can reveal it once the browser seeks to the end.
+  video.currentTime = 1e10;
+  try {
+    if (video.seeking) await waitForVideo(video, "seeked");
+    return video.duration;
+  } finally {
+    if (video.currentSrc === currentSrc && !video.error) video.currentTime = currentTime;
+  }
+}
