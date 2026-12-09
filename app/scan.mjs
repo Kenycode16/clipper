@@ -20,18 +20,33 @@ function scanInWorker(file, duration, onProgress, signal) {
   });
 }
 
+async function waitForAbortable(operation, signal) {
+  signal.throwIfAborted();
+  let abort;
+  const canceled = new Promise((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try {
+    const result = await Promise.race([canceled, Promise.resolve().then(operation)]);
+    signal.throwIfAborted();
+    return result;
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 export async function scanAudio(file, duration, onProgress, signal) {
+  signal.throwIfAborted();
   try {
     return await scanInWorker(file, duration, onProgress, signal);
   } catch (error) {
     signal.throwIfAborted();
     if (file.size > 256 * 1024 ** 2 || duration > 30 * 60) throw error;
     onProgress(null);
-    const contents = await file.arrayBuffer();
-    signal.throwIfAborted();
+    const contents = await waitForAbortable(() => file.arrayBuffer(), signal);
     const audio = new OfflineAudioContext(1, 1, 16000);
-    const decoded = await audio.decodeAudioData(contents);
-    signal.throwIfAborted();
+    const decoded = await waitForAbortable(() => audio.decodeAudioData(contents), signal);
     return audioLevels(decoded);
   }
 }
