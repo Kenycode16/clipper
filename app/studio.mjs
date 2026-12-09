@@ -1,5 +1,5 @@
 import { audioLevels, findHighlights } from "./highlights.mjs";
-import { drawFrame, exportClip } from "./media.mjs";
+import { drawFrame, exportClip, resolveVideoDuration } from "./media.mjs";
 
 const $ = id => document.getElementById(id);
 const video = $("video");
@@ -148,12 +148,15 @@ $("drop").addEventListener("drop", event => {
   loadFile(event.dataTransfer.files[0]);
 });
 
-video.addEventListener("loadedmetadata", () => {
-  $("start").max = video.duration;
-  $("end").max = video.duration;
-  const supported = Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0;
+video.addEventListener("loadedmetadata", async () => {
+  const openingUrl = sourceUrl;
+  const duration = await resolveVideoDuration(video).catch(() => NaN);
+  if (sourceUrl !== openingUrl || video.error) return;
+  const supported = Number.isFinite(duration) && duration > 0 && video.videoWidth > 0;
+  $("start").max = supported ? duration : "";
+  $("end").max = supported ? duration : "";
   $("source-status").textContent = supported
-    ? `${formatTime(video.duration)} · ${video.videoWidth} × ${video.videoHeight} · Ready to clip`
+    ? `${formatTime(duration)} · ${video.videoWidth} × ${video.videoHeight} · Ready to clip`
     : "Choose a playable video with a known duration.";
   updateControls();
 });
