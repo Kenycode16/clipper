@@ -1,4 +1,3 @@
-import hmac
 import logging
 import os
 import re
@@ -12,11 +11,23 @@ from pathlib import Path
 from threading import Event, Lock, Thread, Timer
 from uuid import uuid4
 
-from flask import Flask, Response, request
+from flask import Flask, Response, g, redirect, request
 from werkzeug.wsgi import FileWrapper
+
+from auth import (
+    MAX_OAUTH_STATES,
+    USAGE_WINDOW_SECONDS,
+    AccountStore,
+    GoogleOAuthClient,
+    OAuthError,
+    OAuthStateLimitError,
+    build_return_url,
+    is_allowed_return_to,
+)
 
 GIB = 1024 ** 3
 LOG = logging.getLogger(__name__)
+YT_DLP_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "TMPDIR", "SSL_CERT_FILE")
 VOD_URL = re.compile(
     r"https?://(?:www\.)?(?:twitch\.tv/videos/([0-9]{1,20})"
     r"|kick\.com/([a-z0-9_-]{1,64})/videos/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))"
@@ -68,8 +79,11 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout):
         "--remux-video", "mp4", "--output", "recording.%(ext)s", "--", url,
     ]
     deadline = time.monotonic() + timeout
-    env = os.environ.copy()
-    env.pop("VOD_API_KEY", None)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in YT_DLP_ENV_ALLOWLIST
+    }
     with subprocess.Popen(
         limit_output_size(command, max_bytes), cwd=folder, env=env,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
@@ -83,7 +97,7 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout):
                 if used_bytes > max_bytes or (result not in (None, 0) and used_bytes == max_bytes) or (
                     shutil.disk_usage(folder).free < 256 * 1024 ** 2
                 ):
-                    raise ImportFailure("This VOD exceeds the import server’s available storage.")
+                    raise ImportFailure("This VOD exceeds the available storage limit.")
                 if result is not None:
                     break
                 if time.monotonic() >= deadline:
@@ -103,13 +117,17 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout):
 
 @dataclass
 class ImportJob:
+    owner_id: str
     url: str
     filename: str
+    folder: Path
+    max_bytes: int
     id: str = field(default_factory=lambda: uuid4().hex)
     canceled: Event = field(default_factory=Event)
     state: str = "fetching"
     error: str | None = None
     expiry: Timer | None = None
+    stream: "MediaStream | None" = None
 
 
 class MediaStream(FileWrapper):
@@ -129,29 +147,110 @@ class MediaStream(FileWrapper):
 
 
 class ImportQueue:
-    def __init__(self, work_dir, downloader, retention):
-        self.folder = work_dir / "active-vod"
+    def __init__(
+        self,
+        work_dir,
+        downloader,
+        store,
+        *,
+        retention,
+        max_bytes,
+        max_concurrent=2,
+        max_user_concurrent=1,
+        daily_imports_limit=5,
+        daily_bytes_limit=2 * GIB,
+        usage_window=USAGE_WINDOW_SECONDS,
+    ):
+        self.jobs_root = work_dir / "jobs"
         self.downloader = downloader
+        self.store = store
         self.retention = retention
+        self.max_bytes = max_bytes
+        self.max_concurrent = max_concurrent
+        self.max_user_concurrent = max_user_concurrent
+        self.daily_imports_limit = daily_imports_limit
+        self.daily_bytes_limit = daily_bytes_limit
+        self.usage_window = usage_window
         self.lock = Lock()
-        self.job = None
-        self.stream = None
-        if self.folder.exists():
-            shutil.rmtree(self.folder)
+        self.jobs = {}
+        legacy = work_dir / "active-vod"
+        if legacy.exists():
+            shutil.rmtree(legacy)
+        if self.jobs_root.exists():
+            shutil.rmtree(self.jobs_root)
+        self.jobs_root.mkdir(parents=True, exist_ok=True)
+        self.store.fail_interrupted_imports()
 
-    def start(self, url, filename):
+    def _active_count_locked(self, owner_id):
+        return sum(1 for job in self.jobs.values() if job.owner_id == owner_id and not job.canceled.is_set())
+
+    def usage_for(self, owner_id):
         with self.lock:
-            if self.job:
-                return None
-            self.folder.mkdir(parents=True)
-            job = self.job = ImportJob(url, filename)
+            active = self._active_count_locked(owner_id)
+        return self.store.get_usage(
+            owner_id,
+            daily_imports_limit=self.daily_imports_limit,
+            daily_bytes_limit=self.daily_bytes_limit,
+            max_concurrent=self.max_user_concurrent,
+            active_imports=active,
+            window_seconds=self.usage_window,
+        )
+
+    def start(self, owner_id, url, filename):
+        with self.lock:
+            active_user = self._active_count_locked(owner_id)
+            if active_user >= self.max_user_concurrent:
+                return None, (
+                    "You already have a VOD import in progress. Wait for it to finish or cancel it first.",
+                    409,
+                )
+            if len(self.jobs) >= self.max_concurrent:
+                return None, ("The import server is busy. Try again after a current VOD finishes.", 409)
+            usage = self.store.get_usage(
+                owner_id,
+                daily_imports_limit=self.daily_imports_limit,
+                daily_bytes_limit=self.daily_bytes_limit,
+                max_concurrent=self.max_user_concurrent,
+                active_imports=active_user,
+                window_seconds=self.usage_window,
+            )
+            if usage["daily_imports_used"] >= self.daily_imports_limit:
+                return None, (
+                    f"You’ve reached your daily limit of {self.daily_imports_limit} VOD imports. Try again later.",
+                    429,
+                )
+            remaining_bytes = self.daily_bytes_limit - usage["daily_bytes_used"]
+            if remaining_bytes <= 0:
+                limit_gib = self.daily_bytes_limit / GIB
+                return None, (
+                    f"You’ve reached your daily VOD download limit ({limit_gib:.1f} GiB). Try again later.",
+                    429,
+                )
+            job_id = uuid4().hex
+            folder = self.jobs_root / job_id
+            folder.mkdir(parents=True, exist_ok=False)
+            job = ImportJob(
+                owner_id=owner_id,
+                url=url,
+                filename=filename,
+                folder=folder,
+                max_bytes=min(self.max_bytes, remaining_bytes * 2),
+                id=job_id,
+            )
+            self.jobs[job.id] = job
+            self.store.record_import_start(job.id, owner_id, url, filename)
             Thread(target=self.run, args=(job,), daemon=True).start()
-            return job.id
+            return job.id, None
 
     def run(self, job):
         error = None
+        media_size = 0
         try:
-            self.downloader(job.url, self.folder, job.canceled)
+            self.downloader(job.url, job.folder, job.canceled, job.max_bytes)
+            if not job.canceled.is_set():
+                media = job.folder / "recording.mp4"
+                if media.is_file():
+                    media_size = media.stat().st_size
         except ImportFailure as exc:
             error = str(exc)
         except Exception:
@@ -159,85 +258,242 @@ class ImportQueue:
             error = "The import server couldn’t finish the download."
         with self.lock:
             if job.canceled.is_set():
-                self.remove()
+                canceled_bytes = workspace_size(job.folder) if job.folder.exists() else 0
+                self.store.record_import_update(job.id, "canceled", bytes_size=canceled_bytes)
+                self._remove_locked(job.id)
                 return
+            if error is not None and media_size == 0 and job.folder.exists():
+                media_size = workspace_size(job.folder)
+            if error is None and media_size > 0:
+                usage = self.store.get_usage(
+                    job.owner_id,
+                    daily_imports_limit=self.daily_imports_limit,
+                    daily_bytes_limit=self.daily_bytes_limit,
+                    max_concurrent=self.max_user_concurrent,
+                    active_imports=self._active_count_locked(job.owner_id),
+                    window_seconds=self.usage_window,
+                )
+                if usage["daily_bytes_used"] + media_size > self.daily_bytes_limit:
+                    limit_gib = self.daily_bytes_limit / GIB
+                    error = f"This VOD exceeds your remaining daily download limit ({limit_gib:.1f} GiB)."
             job.state = "failed" if error else "ready"
             job.error = error
-            if error:
-                shutil.rmtree(self.folder)
-            job.expiry = Timer(self.retention, self.cancel, args=(job.id,))
+            self.store.record_import_update(job.id, job.state, bytes_size=media_size)
+            if error and job.folder.exists():
+                shutil.rmtree(job.folder)
+            job.expiry = Timer(self.retention, self._expire, args=(job.id,))
             job.expiry.daemon = True
             job.expiry.start()
 
-    def remove(self):
-        if self.job.expiry:
-            self.job.expiry.cancel()
-        if self.stream is not None:
-            self.stream.close()
-            self.stream = None
-        if self.folder.exists():
-            shutil.rmtree(self.folder)
-        self.job = None
+    def _remove_locked(self, job_id):
+        job = self.jobs.pop(job_id, None)
+        if not job:
+            return
+        if job.expiry:
+            job.expiry.cancel()
+        if job.stream is not None:
+            job.stream.close()
+            job.stream = None
+        if job.folder.exists():
+            shutil.rmtree(job.folder)
 
-    def cancel(self, job_id):
+    def _expire(self, job_id):
         with self.lock:
-            if self.job and self.job.id == job_id:
-                if self.job.state == "fetching":
-                    self.job.canceled.set()
-                else:
-                    self.remove()
+            job = self.jobs.get(job_id)
+            if not job:
+                return
+            if job.state == "fetching":
+                job.canceled.set()
+            else:
+                if job.state == "ready":
+                    self.store.record_import_update(job.id, "completed")
+                self._remove_locked(job_id)
 
-    def status(self, job_id):
+    def cancel(self, job_id, owner_id):
         with self.lock:
-            if not self.job or self.job.id != job_id or self.job.canceled.is_set():
+            job = self.jobs.get(job_id)
+            if not job or job.owner_id != owner_id:
+                return False
+            if job.state == "fetching":
+                job.canceled.set()
+                self.store.record_import_update(job.id, "canceled")
+            else:
+                final_status = "completed" if job.state == "ready" else job.state
+                self.store.record_import_update(job.id, final_status)
+                self._remove_locked(job_id)
+            return True
+
+    def status(self, job_id, owner_id):
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job or job.owner_id != owner_id or job.canceled.is_set():
                 return None
-            return {"state": self.job.state, "error": self.job.error}
+            return {"state": job.state, "error": job.error}
 
-    def open_media(self, job_id, *, head):
+    def open_media(self, job_id, owner_id, *, head):
         with self.lock:
-            if not self.job or self.job.id != job_id or self.job.state != "ready":
+            job = self.jobs.get(job_id)
+            if not job or job.owner_id != owner_id or job.state != "ready":
                 return None
-            path = self.folder / "recording.mp4"
+            path = job.folder / "recording.mp4"
+            if not path.is_file():
+                return None
             stream = None
-            if not head and (self.stream is None or self.stream.file.closed):
-                stream = self.stream = MediaStream(path.open("rb"))
-            return stream, self.job.filename, path.stat().st_size
+            if not head and (job.stream is None or job.stream.file.closed):
+                stream = job.stream = MediaStream(path.open("rb"))
+            return stream, job.filename, path.stat().st_size
 
 
-def create_app(config=None, downloader=None):
+class RateLimiter:
+    def __init__(self, *, limit=20, window_seconds=60, max_keys=1024, clock=time.time):
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self.max_keys = max_keys
+        self.clock = clock
+        self.lock = Lock()
+        self.hits = {}
+
+    def allow(self, key):
+        now = self.clock()
+        cutoff = now - self.window_seconds
+        with self.lock:
+            if len(self.hits) >= self.max_keys and key not in self.hits:
+                stale = [k for k, stamps in self.hits.items() if not stamps or stamps[-1] <= cutoff]
+                for k in stale:
+                    del self.hits[k]
+                if len(self.hits) >= self.max_keys:
+                    oldest_key = min(self.hits, key=lambda k: self.hits[k][-1])
+                    del self.hits[oldest_key]
+            recent = [stamp for stamp in self.hits.get(key, ()) if stamp > cutoff]
+            if len(recent) >= self.limit:
+                self.hits[key] = recent
+                return False
+            recent.append(now)
+            self.hits[key] = recent
+            return True
+
+
+def _client_ip():
+    fly_ip = (request.headers.get("Fly-Client-IP") or "").strip()
+    if fly_ip:
+        return fly_ip
+    forwarded = (request.headers.get("X-Forwarded-For") or "").strip()
+    if forwarded:
+        return forwarded.split(",", 1)[0].strip()
+    return request.remote_addr or "unknown"
+
+
+def _extract_bearer_token(header_value):
+    if not isinstance(header_value, str):
+        return None
+    prefix = "Bearer "
+    if not header_value.startswith(prefix):
+        return None
+    token = header_value[len(prefix):].strip()
+    return token or None
+
+
+def create_app(config=None, downloader=None, oauth_client=None, clock=time.time):
     app = Flask(__name__)
     app.config.from_mapping(
         MAX_CONTENT_LENGTH=4096,
-        VOD_API_KEY=os.environ.get("VOD_API_KEY", ""),
         VOD_ALLOWED_ORIGINS=os.environ.get("VOD_ALLOWED_ORIGINS", "https://kenycode16.github.io"),
         VOD_WORK_DIR=os.environ.get("VOD_WORK_DIR", "/tmp/clipper-vod"),
-        VOD_MAX_BYTES=int(os.environ.get("VOD_MAX_BYTES", 24 * GIB)),
+        VOD_MAX_BYTES=int(os.environ.get("VOD_MAX_BYTES", 2 * GIB)),
         VOD_TIMEOUT=int(os.environ.get("VOD_TIMEOUT", 3 * 60 * 60)),
         VOD_RETENTION=int(os.environ.get("VOD_RETENTION", 30 * 60)),
+        VOD_MAX_CONCURRENT=int(os.environ.get("VOD_MAX_CONCURRENT", 2)),
+        VOD_USER_MAX_CONCURRENT=int(os.environ.get("VOD_USER_MAX_CONCURRENT", 1)),
+        VOD_USER_DAILY_IMPORTS=int(os.environ.get("VOD_USER_DAILY_IMPORTS", 5)),
+        VOD_USER_DAILY_BYTES=int(os.environ.get("VOD_USER_DAILY_BYTES", 2 * GIB)),
+        VOD_USAGE_WINDOW=int(os.environ.get("VOD_USAGE_WINDOW", USAGE_WINDOW_SECONDS)),
+        VOD_MAX_OAUTH_STATES=int(os.environ.get("VOD_MAX_OAUTH_STATES", MAX_OAUTH_STATES)),
+        VOD_AUTH_START_RATE_LIMIT=int(os.environ.get("VOD_AUTH_START_RATE_LIMIT", 20)),
+        VOD_AUTH_START_RATE_WINDOW=int(os.environ.get("VOD_AUTH_START_RATE_WINDOW", 60)),
+        VOD_PUBLIC_BASE_URL=os.environ.get("VOD_PUBLIC_BASE_URL", ""),
+        GOOGLE_CLIENT_ID=os.environ.get("GOOGLE_CLIENT_ID", ""),
+        GOOGLE_CLIENT_SECRET=os.environ.get("GOOGLE_CLIENT_SECRET", ""),
+        GOOGLE_AUTH_URL=os.environ.get("GOOGLE_AUTH_URL", "https://accounts.google.com/o/oauth2/v2/auth"),
+        GOOGLE_TOKEN_URL=os.environ.get("GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token"),
+        GOOGLE_USERINFO_URL=os.environ.get("GOOGLE_USERINFO_URL", "https://openidconnect.googleapis.com/v1/userinfo"),
     )
     if config:
         app.config.update(config)
-    key = app.config["VOD_API_KEY"].encode()
-    origins = {origin.strip() for origin in app.config["VOD_ALLOWED_ORIGINS"].split(",")}
-    if not key:
-        raise RuntimeError("Set VOD_API_KEY before starting the VOD import server.")
 
-    def fetch(url, folder, canceled):
-        download_vod(url, folder, canceled, max_bytes=app.config["VOD_MAX_BYTES"], timeout=app.config["VOD_TIMEOUT"])
+    origins = {origin.strip() for origin in app.config["VOD_ALLOWED_ORIGINS"].split(",") if origin.strip()}
+    work_dir = Path(app.config["VOD_WORK_DIR"])
+    work_dir.mkdir(parents=True, exist_ok=True)
+    store = AccountStore(
+        work_dir / "clipper.db",
+        clock=clock,
+        max_oauth_states=int(app.config["VOD_MAX_OAUTH_STATES"]),
+    )
+    auth_start_limiter = RateLimiter(
+        limit=int(app.config["VOD_AUTH_START_RATE_LIMIT"]),
+        window_seconds=int(app.config["VOD_AUTH_START_RATE_WINDOW"]),
+        clock=clock,
+    )
+    google = oauth_client or GoogleOAuthClient(
+        app.config["GOOGLE_CLIENT_ID"],
+        app.config["GOOGLE_CLIENT_SECRET"],
+        auth_url=app.config["GOOGLE_AUTH_URL"],
+        token_url=app.config["GOOGLE_TOKEN_URL"],
+        userinfo_url=app.config["GOOGLE_USERINFO_URL"],
+    )
 
-    queue = ImportQueue(Path(app.config["VOD_WORK_DIR"]), downloader or fetch, app.config["VOD_RETENTION"])
+    def fetch(url, folder, canceled, max_bytes):
+        download_vod(url, folder, canceled, max_bytes=max_bytes, timeout=app.config["VOD_TIMEOUT"])
+
+    if downloader is not None:
+        def wrapped_downloader(url, folder, canceled, max_bytes):
+            return downloader(url, folder, canceled)
+    else:
+        wrapped_downloader = fetch
+
+    queue = ImportQueue(
+        work_dir,
+        wrapped_downloader,
+        store,
+        retention=app.config["VOD_RETENTION"],
+        max_bytes=app.config["VOD_MAX_BYTES"],
+        max_concurrent=app.config["VOD_MAX_CONCURRENT"],
+        max_user_concurrent=app.config["VOD_USER_MAX_CONCURRENT"],
+        daily_imports_limit=app.config["VOD_USER_DAILY_IMPORTS"],
+        daily_bytes_limit=app.config["VOD_USER_DAILY_BYTES"],
+        usage_window=app.config["VOD_USAGE_WINDOW"],
+    )
+
+    app.extensions["account_store"] = store
+    app.extensions["import_queue"] = queue
+
+    public_api_paths = {"/healthz", "/v1/auth/providers", "/v1/auth/exchange"}
+    browser_redirect_paths = {"/v1/auth/google/start", "/v1/auth/google/callback"}
+
+    def callback_uri(provider):
+        base = (app.config["VOD_PUBLIC_BASE_URL"] or "").strip().rstrip("/")
+        if not base:
+            base = request.url_root.rstrip("/")
+            if request.headers.get("X-Forwarded-Proto") == "https" and base.startswith("http://"):
+                base = "https://" + base[len("http://"):]
+        return f"{base}/v1/auth/{provider}/callback"
 
     @app.before_request
     def authorize():
-        if request.path == "/healthz":
+        if request.path == "/healthz" or request.path in browser_redirect_paths:
             return None
         origin = request.headers.get("Origin")
         if origin and origin not in origins:
             return {"error": "This site is not allowed to use the import server."}, 403
         if request.method == "OPTIONS":
             return "", 204
-        if not hmac.compare_digest(request.headers.get("Authorization", "").encode(), b"Bearer " + key):
-            return {"error": "The import server access key is missing or incorrect."}, 401
+        if request.path in public_api_paths:
+            return None
+        token = _extract_bearer_token(request.headers.get("Authorization", ""))
+        user = store.authenticate_session(token) if token else None
+        if not user:
+            return {"error": "Sign in with Google to use private VOD imports."}, 401
+        g.user = user
+        g.auth_token = token
         return None
 
     @app.after_request
@@ -245,6 +501,7 @@ def create_app(config=None, downloader=None):
         origin = request.headers.get("Origin")
         response.vary.add("Origin")
         response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
         if origin in origins:
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
@@ -255,30 +512,132 @@ def create_app(config=None, downloader=None):
     def health():
         return {"ok": True}
 
+    @app.get("/v1/auth/providers")
+    def auth_providers():
+        return {"providers": {"google": google.configured}}
+
+    @app.get("/v1/auth/google/start")
+    def google_start():
+        if not auth_start_limiter.allow(_client_ip()):
+            return {"error": "Too many sign-in attempts. Wait a minute and try again."}, 429
+        return_to = (request.args.get("return_to") or "").strip()
+        if not is_allowed_return_to(return_to, origins):
+            return {"error": "Invalid return URL for sign-in."}, 400
+        client_nonce = (request.args.get("nonce") or "").strip()
+        if len(client_nonce) < 16 or len(client_nonce) > 128:
+            return {"error": "Invalid sign-in nonce."}, 400
+        if not google.configured:
+            return redirect(build_return_url(return_to, {"auth_error": "not_configured"}), code=302)
+        try:
+            state, code_verifier = store.create_oauth_state("google", return_to, client_nonce)
+        except OAuthStateLimitError as exc:
+            return {"error": str(exc)}, 429
+        auth_url = google.authorization_url(
+            redirect_uri=callback_uri("google"),
+            state=state,
+            code_verifier=code_verifier,
+        )
+        return redirect(auth_url, code=302)
+
+    @app.get("/v1/auth/google/callback")
+    def google_callback():
+        state = request.args.get("state", "")
+        saved = store.consume_oauth_state(state, "google")
+        if not saved:
+            return Response(
+                "Sign-in expired or was invalid. Return to Clipper and try again.",
+                status=400,
+                mimetype="text/plain",
+            )
+        code_verifier, return_to, client_nonce_hash = saved
+        if request.args.get("error"):
+            reason = "canceled" if request.args.get("error") == "access_denied" else "failed"
+            return redirect(build_return_url(return_to, {"auth_error": reason}), code=302)
+        code = (request.args.get("code") or "").strip()
+        if not code:
+            return redirect(build_return_url(return_to, {"auth_error": "failed"}), code=302)
+        try:
+            profile = google.exchange_code(
+                code=code,
+                code_verifier=code_verifier,
+                redirect_uri=callback_uri("google"),
+            )
+        except OAuthError:
+            LOG.warning("Google OAuth exchange failed", exc_info=True)
+            return redirect(build_return_url(return_to, {"auth_error": "failed"}), code=302)
+        user = store.upsert_oauth_user(
+            "google",
+            profile["provider_user_id"],
+            profile["display_name"],
+            profile["email"],
+        )
+        handoff = store.create_handoff_code(user["id"], client_nonce_hash)
+        return redirect(build_return_url(return_to, {"auth": handoff}), code=302)
+
+    @app.post("/v1/auth/exchange")
+    def auth_exchange():
+        body = request.get_json(silent=True)
+        code = body.get("code") if isinstance(body, dict) else None
+        client_nonce = body.get("nonce") if isinstance(body, dict) else None
+        exchanged = store.exchange_handoff_code(code, client_nonce)
+        if not exchanged:
+            return {"error": "Sign-in link expired. Try signing in again."}, 401
+        token, expires_at, user = exchanged
+        return {
+            "token": token,
+            "expires_at": expires_at,
+            "user": user,
+            "usage": queue.usage_for(user["id"]),
+        }
+
+    @app.get("/v1/auth/me")
+    def auth_me():
+        return {
+            "user": g.user,
+            "usage": queue.usage_for(g.user["id"]),
+        }
+
+    @app.post("/v1/auth/logout")
+    def auth_logout():
+        store.revoke_session(g.auth_token)
+        return "", 204
+
+    @app.get("/v1/imports")
+    def list_imports():
+        return {
+            "imports": store.list_user_imports(g.user["id"]),
+            "usage": queue.usage_for(g.user["id"]),
+        }
+
     @app.post("/v1/imports")
     def start():
         body = request.get_json(silent=True)
         vod = parse_vod_url(body.get("url")) if isinstance(body, dict) else None
         if not vod:
             return {"error": "Paste a public Twitch or Kick VOD link, not a channel, clip, or live stream."}, 400
-        job_id = queue.start(*vod)
-        if not job_id:
-            return {"error": "The import server is busy. Try again after the current VOD finishes."}, 409
-        return {"id": job_id}, 202
+        job_id, err = queue.start(g.user["id"], *vod)
+        if err:
+            message, code = err
+            payload = {"error": message}
+            if code == 429:
+                payload["usage"] = queue.usage_for(g.user["id"])
+            return payload, code
+        return {"id": job_id, "usage": queue.usage_for(g.user["id"])}, 202
 
     @app.get("/v1/imports/<job_id>")
     def status(job_id):
-        return queue.status(job_id) or ({"error": "This import expired or was canceled."}, 404)
+        return queue.status(job_id, g.user["id"]) or ({"error": "This import expired or was canceled."}, 404)
 
     @app.delete("/v1/imports/<job_id>")
     def cancel(job_id):
-        queue.cancel(job_id)
+        if not queue.cancel(job_id, g.user["id"]):
+            return {"error": "This import expired or was canceled."}, 404
         return "", 204
 
     @app.get("/v1/imports/<job_id>/video")
     def video(job_id):
         head = request.method == "HEAD"
-        media = queue.open_media(job_id, head=head)
+        media = queue.open_media(job_id, g.user["id"], head=head)
         if not media:
             return {"error": "This VOD is not ready or has expired."}, 404
         stream, filename, size = media

@@ -55,7 +55,10 @@ export async function importVod(vod, api, key, {
     }
     if (!response.ok) {
       const body = await response.json().catch(() => null);
-      throw new Error(body?.error || `The VOD import server returned an error (${response.status}).`);
+      const error = new Error(body?.error || `The VOD import server returned an error (${response.status}).`);
+      error.status = response.status;
+      if (body?.usage) error.usage = body.usage;
+      throw error;
     }
     return response;
   }

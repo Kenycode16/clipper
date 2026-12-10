@@ -4,6 +4,18 @@ import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
 import { importVod, normalizeVodApi, parseVodLink } from "./vod.mjs";
+import {
+  DEFAULT_VOD_API,
+  authErrorMessage,
+  buildGoogleStartUrl,
+  createOAuthNonce,
+  exchangeAuthCode,
+  fetchAccount,
+  formatUsageSummary,
+  parseAuthFragment,
+  signOutAccount,
+  userInitials,
+} from "./auth.mjs";
 
 const $ = id => document.getElementById(id);
 const video = $("video");
@@ -20,6 +32,10 @@ let animation;
 let levels;
 let scanController;
 let vodController;
+let authToken = null;
+let authApi = null;
+let currentUser = null;
+let currentUsage = null;
 
 function formatTime(seconds) {
   const minutes = Math.floor(seconds / 60);
@@ -35,7 +51,9 @@ function updateControls() {
   const ready = file && Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0 && !video.error;
   const busy = Boolean(operation);
   $("file").disabled = busy;
-  for (const id of ["vod-link", "vod-submit", "vod-api-url", "vod-api-key"]) $(id).disabled = busy;
+  for (const id of ["vod-link", "vod-submit", "vod-api-url", "google-signin", "vod-google-signin", "sign-out"]) {
+    $(id).disabled = busy;
+  }
   $("vod-cancel").hidden = !vodController;
   $("scan").disabled = !ready || (busy && operation !== "scan");
   if (operation === "scan") $("scan").setAttribute("aria-disabled", "true");
@@ -202,12 +220,206 @@ $("drop").addEventListener("drop", event => {
 });
 
 const vodApiStorageKey = "clipper.vodApiUrl";
+const authTokenPrefix = "clipper.authToken:";
 try {
   $("vod-api-url").value = localStorage.getItem(vodApiStorageKey) || "";
 } catch {}
 
+function authTokenStorageKey(api) {
+  return `${authTokenPrefix}${api}`;
+}
+
+function readStoredToken(api) {
+  if (!api) return null;
+  try {
+    return localStorage.getItem(authTokenStorageKey(api));
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredToken(api, token) {
+  if (!api) return;
+  try {
+    if (token) localStorage.setItem(authTokenStorageKey(api), token);
+    else localStorage.removeItem(authTokenStorageKey(api));
+  } catch {}
+}
+
+function resolveVodApi() {
+  const custom = $("vod-api-url").value.trim();
+  if (!custom) return DEFAULT_VOD_API;
+  return normalizeVodApi(custom);
+}
+
+function saveCustomVodApi() {
+  const custom = $("vod-api-url").value.trim();
+  try {
+    if (!custom) {
+      localStorage.removeItem(vodApiStorageKey);
+    } else {
+      const normalized = normalizeVodApi(custom);
+      if (normalized) localStorage.setItem(vodApiStorageKey, normalized);
+    }
+  } catch {}
+}
+
+function clearSession(removeStored = true) {
+  if (removeStored && authApi) writeStoredToken(authApi, null);
+  authToken = null;
+  authApi = null;
+  currentUser = null;
+  currentUsage = null;
+  renderAccount();
+}
+
+function renderAccount() {
+  const signedIn = Boolean(currentUser && authToken && authApi === resolveVodApi());
+  $("account-signed-out").hidden = signedIn;
+  $("account-signed-in").hidden = !signedIn;
+  $("vod-auth-gate").hidden = signedIn;
+  $("vod-usage-bar").hidden = !signedIn;
+  if (signedIn) {
+    $("account-initials").textContent = userInitials(currentUser);
+    $("account-name").textContent = currentUser.display_name || currentUser.email || "Signed in";
+    const used = Number(currentUsage?.daily_imports_used) || 0;
+    const limit = Number(currentUsage?.daily_imports_limit) || 0;
+    $("account-quota").textContent = limit ? `${used}/${limit} VODs` : "";
+    $("vod-usage").textContent = currentUsage
+      ? `${formatUsageSummary(currentUsage)} · Private to your account`
+      : "Private to your account";
+  } else {
+    $("account-initials").textContent = "";
+    $("account-name").textContent = "";
+    $("account-quota").textContent = "";
+    $("vod-usage").textContent = "";
+  }
+  updateControls();
+}
+
+async function refreshAccount() {
+  const api = resolveVodApi();
+  if (!api || !authToken || authApi !== api) return;
+  const token = authToken;
+  try {
+    const data = await fetchAccount(api, token);
+    if (resolveVodApi() !== api || authToken !== token) return;
+    currentUser = data.user;
+    currentUsage = data.usage;
+    renderAccount();
+  } catch (error) {
+    if (error.status === 401 && authApi === api && authToken === token) clearSession(true);
+  }
+}
+
+const oauthNonceStorageKey = "clipper.oauthNonce";
+const oauthApiStorageKey = "clipper.oauthApi";
+
+function startGoogleSignIn() {
+  if (operation) return;
+  const api = resolveVodApi();
+  if (!api) {
+    $("vod-settings").open = true;
+    $("vod-status").textContent = "Enter a valid HTTPS URL in Custom VOD server, or leave it blank for Clipper’s server.";
+    $("vod-api-url").focus();
+    return;
+  }
+  saveCustomVodApi();
+  const nonce = createOAuthNonce();
+  try {
+    sessionStorage.setItem(oauthNonceStorageKey, nonce);
+    sessionStorage.setItem(oauthApiStorageKey, api);
+  } catch {
+    $("vod-status").textContent = "Sign-in requires browser session storage to be enabled.";
+    return;
+  }
+  const returnTo = `${window.location.origin}${window.location.pathname}${window.location.search}`;
+  window.location.assign(buildGoogleStartUrl(api, returnTo, nonce));
+}
+
+async function initAccount() {
+  const api = resolveVodApi();
+  const fragment = parseAuthFragment(window.location.hash);
+  if (fragment) {
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+  }
+  let expectedNonce = null;
+  let expectedApi = null;
+  if (fragment) {
+    try {
+      expectedNonce = sessionStorage.getItem(oauthNonceStorageKey);
+      expectedApi = sessionStorage.getItem(oauthApiStorageKey);
+      sessionStorage.removeItem(oauthNonceStorageKey);
+      sessionStorage.removeItem(oauthApiStorageKey);
+    } catch {}
+  }
+  if (fragment?.error) {
+    $("vod-status").textContent = authErrorMessage(fragment.error);
+    renderAccount();
+    return;
+  }
+  if (fragment?.code) {
+    const exchangeApi = expectedApi || api;
+    if (!exchangeApi || !expectedNonce || (api && expectedApi && expectedApi !== api)) {
+      $("vod-status").textContent = "Sign-in link expired or started in another browser. Try signing in again.";
+      renderAccount();
+      return;
+    }
+    $("vod-status").textContent = "Signing in…";
+    try {
+      const data = await exchangeAuthCode(exchangeApi, fragment.code, expectedNonce);
+      authToken = data.token;
+      authApi = exchangeApi;
+      currentUser = data.user;
+      currentUsage = data.usage;
+      writeStoredToken(exchangeApi, authToken);
+      $("vod-status").textContent = `Signed in as ${currentUser.display_name || currentUser.email || "your account"}.`;
+    } catch (error) {
+      clearSession(true);
+      $("vod-status").textContent = error.message;
+      return;
+    }
+    renderAccount();
+    return;
+  }
+  const savedToken = readStoredToken(api);
+  if (savedToken && api) {
+    authToken = savedToken;
+    authApi = api;
+    await refreshAccount();
+  } else {
+    renderAccount();
+  }
+}
+
+$("google-signin").addEventListener("click", startGoogleSignIn);
+$("vod-google-signin").addEventListener("click", startGoogleSignIn);
+$("sign-out").addEventListener("click", async () => {
+  if (operation) return;
+  const api = authApi || resolveVodApi();
+  const token = authToken;
+  clearSession(true);
+  $("vod-status").textContent = "Signed out.";
+  if (api && token) {
+    await signOutAccount(api, token).catch(() => {});
+  }
+});
+$("vod-api-url").addEventListener("change", () => {
+  saveCustomVodApi();
+  const nextApi = resolveVodApi();
+  if (nextApi !== authApi) {
+    clearSession(false);
+    const savedToken = readStoredToken(nextApi);
+    if (savedToken && nextApi) {
+      authToken = savedToken;
+      authApi = nextApi;
+      void refreshAccount();
+    }
+  }
+});
+
 const vodStages = {
-  starting: "Starting import…",
+  starting: "Starting private import…",
   fetching: "Fetching the full VOD on the server. Long recordings may take a while…",
   downloading: "Downloading the full recording into this browser…",
   canceled: "VOD import canceled.",
@@ -217,25 +429,25 @@ $("vod-import").addEventListener("submit", async event => {
   event.preventDefault();
   if (operation) return;
   const status = $("vod-status");
+  if (!authToken || !currentUser) {
+    status.textContent = "Sign in with Google to import private Twitch or Kick VODs.";
+    $("vod-google-signin").focus();
+    return;
+  }
   const vod = parseVodLink($("vod-link").value);
   if (!vod) {
     status.textContent = "Paste a public Twitch or Kick VOD link, not a channel, clip, or live stream.";
     $("vod-link").focus();
     return;
   }
-  const api = normalizeVodApi($("vod-api-url").value);
-  const key = $("vod-api-key").value.trim();
-  if (!api || !key) {
+  const api = resolveVodApi();
+  if (!api) {
     $("vod-settings").open = true;
-    status.textContent = !api
-      ? "Set your VOD server URL in VOD server settings. Use HTTPS for a hosted server."
-      : "Enter your VOD server access key.";
-    $(!api ? "vod-api-url" : "vod-api-key").focus();
+    status.textContent = "Enter a valid HTTPS URL in Custom VOD server, or leave it blank for Clipper’s server.";
+    $("vod-api-url").focus();
     return;
   }
-  try {
-    localStorage.setItem(vodApiStorageKey, api);
-  } catch {}
+  saveCustomVodApi();
   $("file-error").textContent = "";
   video.pause();
   vodController = new AbortController();
@@ -243,12 +455,21 @@ $("vod-import").addEventListener("submit", async event => {
   updateControls();
   let recording;
   try {
-    recording = await importVod(vod, api, key, {
+    recording = await importVod(vod, api, authToken, {
       signal: vodController.signal,
       onStage: stage => { status.textContent = vodStages[stage]; },
     });
   } catch (error) {
-    if (!vodController.signal.aborted) status.textContent = error.message;
+    if (error.status === 401) {
+      clearSession();
+      status.textContent = "Your session expired. Sign in with Google to import VODs.";
+    } else if (!vodController.signal.aborted) {
+      if (error.usage) {
+        currentUsage = error.usage;
+        renderAccount();
+      }
+      status.textContent = error.message;
+    }
   } finally {
     const canceled = document.activeElement === $("vod-cancel");
     vodController = null;
@@ -258,9 +479,12 @@ $("vod-import").addEventListener("submit", async event => {
   }
   if (recording) {
     loadFile(recording);
-    status.textContent = "VOD imported.";
+    status.textContent = "Private VOD imported.";
   }
+  if (authToken) void refreshAccount();
 });
+
+void initAccount();
 
 $("vod-cancel").addEventListener("click", () => vodController?.abort());
 

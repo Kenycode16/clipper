@@ -1,0 +1,485 @@
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+import sqlite3
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from threading import Lock
+from uuid import uuid4
+
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
+
+OAUTH_STATE_TTL = 10 * 60
+MAX_OAUTH_STATES = 500
+HANDOFF_TTL = 60
+SESSION_TTL = 30 * 24 * 60 * 60
+USAGE_WINDOW_SECONDS = 24 * 60 * 60
+
+
+class OAuthError(Exception):
+    pass
+
+
+class OAuthStateLimitError(OAuthError):
+    pass
+
+
+def hash_secret(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def pkce_challenge(verifier):
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def is_allowed_return_to(url, allowed_origins):
+    if not isinstance(url, str):
+        return False
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    if parsed.username or parsed.password or parsed.fragment:
+        return False
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    if origin not in allowed_origins:
+        return False
+    path = parsed.path or "/"
+    if ".." in path.split("/"):
+        return False
+    if parsed.hostname in ("localhost", "127.0.0.1"):
+        return path in ("/app", "/clipper") or path.startswith(("/app/", "/clipper/"))
+    return path == "/clipper" or path.startswith("/clipper/")
+
+
+def build_return_url(return_to, params):
+    base = return_to.split("#", 1)[0]
+    fragment = urllib.parse.urlencode(params)
+    return f"{base}#{fragment}" if fragment else base
+
+
+class GoogleOAuthClient:
+    def __init__(
+        self,
+        client_id,
+        client_secret,
+        *,
+        auth_url=GOOGLE_AUTH_URL,
+        token_url=GOOGLE_TOKEN_URL,
+        userinfo_url=GOOGLE_USERINFO_URL,
+        timeout=15,
+    ):
+        self.client_id = (client_id or "").strip()
+        self.client_secret = (client_secret or "").strip()
+        self.auth_url = auth_url
+        self.token_url = token_url
+        self.userinfo_url = userinfo_url
+        self.timeout = timeout
+
+    @property
+    def configured(self):
+        return bool(self.client_id and self.client_secret)
+
+    def authorization_url(self, *, redirect_uri, state, code_verifier):
+        if not self.configured:
+            raise OAuthError("Google sign-in is not configured on this server.")
+        query = urllib.parse.urlencode({
+            "client_id": self.client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": "openid email profile",
+            "state": state,
+            "code_challenge": pkce_challenge(code_verifier),
+            "code_challenge_method": "S256",
+            "prompt": "select_account",
+        })
+        return f"{self.auth_url}?{query}"
+
+    def exchange_code(self, *, code, code_verifier, redirect_uri):
+        if not self.configured:
+            raise OAuthError("Google sign-in is not configured on this server.")
+        payload = urllib.parse.urlencode({
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "code": code,
+            "code_verifier": code_verifier,
+            "grant_type": "authorization_code",
+            "redirect_uri": redirect_uri,
+        }).encode("utf-8")
+        token_request = urllib.request.Request(
+            self.token_url,
+            data=payload,
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+            method="POST",
+        )
+        token_data = self._json_request(token_request, "Couldn’t complete Google sign-in.")
+        access_token = token_data.get("access_token")
+        if not isinstance(access_token, str) or not access_token:
+            raise OAuthError("Google did not return an access token.")
+
+        userinfo_request = urllib.request.Request(
+            self.userinfo_url,
+            headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+            method="GET",
+        )
+        profile = self._json_request(userinfo_request, "Couldn’t load your Google profile.")
+        sub = profile.get("sub")
+        if not isinstance(sub, str) or not sub.strip():
+            raise OAuthError("Google profile did not include an account identifier.")
+        email = profile.get("email") if profile.get("email_verified") and isinstance(profile.get("email"), str) else None
+        name = profile.get("name") if isinstance(profile.get("name"), str) else ""
+        return {
+            "provider_user_id": sub.strip(),
+            "email": email.strip().lower() if email else None,
+            "display_name": name.strip() or (email.split("@", 1)[0] if email else "Clipper user"),
+        }
+
+    def _json_request(self, req, error_message):
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read(64 * 1024)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise OAuthError(error_message) from exc
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise OAuthError(error_message) from exc
+        if not isinstance(data, dict):
+            raise OAuthError(error_message)
+        return data
+
+
+class AccountStore:
+    def __init__(self, db_path, *, clock=time.time, max_oauth_states=MAX_OAUTH_STATES):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.clock = clock
+        self.max_oauth_states = max_oauth_states
+        self.lock = Lock()
+        self._init_db()
+
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
+
+    def _init_db(self):
+        with self.lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    email TEXT,
+                    display_name TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS identities (
+                    provider TEXT NOT NULL,
+                    provider_user_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    email TEXT,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY (provider, provider_user_id)
+                );
+                CREATE TABLE IF NOT EXISTS oauth_states (
+                    state TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    code_verifier TEXT NOT NULL,
+                    return_to TEXT NOT NULL,
+                    client_nonce_hash TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS auth_handoffs (
+                    code_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    client_nonce_hash TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    last_used_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS import_usage (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    vod_url TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    bytes_size INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_import_usage_user_created
+                    ON import_usage (user_id, created_at);
+                """
+            )
+            for table in ("oauth_states", "auth_handoffs"):
+                cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                if "client_nonce_hash" not in cols:
+                    conn.execute(f"DELETE FROM {table}")
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN client_nonce_hash TEXT NOT NULL DEFAULT ''")
+
+    def _now(self):
+        return int(self.clock())
+
+    def create_oauth_state(self, provider, return_to, client_nonce, ttl=OAUTH_STATE_TTL):
+        now = self._now()
+        state = secrets.token_urlsafe(32)
+        code_verifier = secrets.token_urlsafe(48)
+        nonce_hash = hash_secret(client_nonce)
+        with self.lock, self._connect() as conn:
+            conn.execute("DELETE FROM oauth_states WHERE expires_at <= ?", (now,))
+            active_count = conn.execute("SELECT COUNT(*) AS count FROM oauth_states").fetchone()["count"]
+            if active_count >= self.max_oauth_states:
+                raise OAuthStateLimitError("Too many sign-in attempts in progress. Try again shortly.")
+            conn.execute(
+                "INSERT INTO oauth_states (state, provider, code_verifier, return_to, client_nonce_hash, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (state, provider, code_verifier, return_to, nonce_hash, now + ttl),
+            )
+        return state, code_verifier
+
+    def consume_oauth_state(self, state, provider):
+        if not isinstance(state, str) or not state:
+            return None
+        now = self._now()
+        with self.lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT code_verifier, return_to, client_nonce_hash, expires_at FROM oauth_states "
+                "WHERE state = ? AND provider = ?",
+                (state, provider),
+            ).fetchone()
+            conn.execute("DELETE FROM oauth_states WHERE state = ? OR expires_at <= ?", (state, now))
+        if not row or row["expires_at"] <= now:
+            return None
+        return row["code_verifier"], row["return_to"], row["client_nonce_hash"]
+
+    def upsert_oauth_user(self, provider, provider_user_id, display_name, email=None):
+        now = self._now()
+        clean_name = (display_name or "Clipper user").strip()[:80] or "Clipper user"
+        clean_email = email.strip().lower()[:254] if isinstance(email, str) and email.strip() else None
+        with self.lock, self._connect() as conn:
+            identity = conn.execute(
+                "SELECT user_id FROM identities WHERE provider = ? AND provider_user_id = ?",
+                (provider, provider_user_id),
+            ).fetchone()
+            if identity:
+                user_id = identity["user_id"]
+                conn.execute(
+                    "UPDATE users SET display_name = ?, email = COALESCE(?, email), updated_at = ? WHERE id = ?",
+                    (clean_name, clean_email, now, user_id),
+                )
+                if clean_email:
+                    conn.execute(
+                        "UPDATE identities SET email = ? WHERE provider = ? AND provider_user_id = ?",
+                        (clean_email, provider, provider_user_id),
+                    )
+            else:
+                user_id = f"usr_{uuid4().hex[:16]}"
+                conn.execute(
+                    "INSERT INTO users (id, email, display_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (user_id, clean_email, clean_name, now, now),
+                )
+                conn.execute(
+                    "INSERT INTO identities (provider, provider_user_id, user_id, email, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (provider, provider_user_id, user_id, clean_email, now),
+                )
+            return self._get_user_locked(conn, user_id)
+
+    def _get_user_locked(self, conn, user_id):
+        row = conn.execute(
+            "SELECT id, email, display_name, created_at FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        if not row:
+            return None
+        providers = [
+            item["provider"]
+            for item in conn.execute(
+                "SELECT provider FROM identities WHERE user_id = ? ORDER BY provider",
+                (user_id,),
+            ).fetchall()
+        ]
+        return {
+            "id": row["id"],
+            "email": row["email"],
+            "display_name": row["display_name"],
+            "created_at": row["created_at"],
+            "providers": providers,
+        }
+
+    def get_user(self, user_id):
+        with self.lock, self._connect() as conn:
+            return self._get_user_locked(conn, user_id)
+
+    def create_handoff_code(self, user_id, client_nonce_hash, ttl=HANDOFF_TTL):
+        now = self._now()
+        code = secrets.token_urlsafe(32)
+        with self.lock, self._connect() as conn:
+            conn.execute("DELETE FROM auth_handoffs WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "INSERT INTO auth_handoffs (code_hash, user_id, client_nonce_hash, expires_at) VALUES (?, ?, ?, ?)",
+                (hash_secret(code), user_id, client_nonce_hash, now + ttl),
+            )
+        return code
+
+    def exchange_handoff_code(self, code, client_nonce, session_ttl=SESSION_TTL):
+        if not isinstance(code, str) or not code or not isinstance(client_nonce, str) or len(client_nonce) < 16:
+            return None
+        now = self._now()
+        digest = hash_secret(code)
+        nonce_hash = hash_secret(client_nonce)
+        with self.lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT user_id, client_nonce_hash, expires_at FROM auth_handoffs WHERE code_hash = ?",
+                (digest,),
+            ).fetchone()
+            conn.execute("DELETE FROM auth_handoffs WHERE code_hash = ? OR expires_at <= ?", (digest, now))
+            if not row or row["expires_at"] <= now:
+                return None
+            if not hmac.compare_digest(row["client_nonce_hash"], nonce_hash):
+                return None
+            user = self._get_user_locked(conn, row["user_id"])
+            if not user:
+                return None
+            token = secrets.token_urlsafe(32)
+            expires_at = now + session_ttl
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_used_at) VALUES (?, ?, ?, ?, ?)",
+                (hash_secret(token), user["id"], now, expires_at, now),
+            )
+            return token, expires_at, user
+
+    def create_session(self, user_id, session_ttl=SESSION_TTL):
+        now = self._now()
+        token = secrets.token_urlsafe(32)
+        expires_at = now + session_ttl
+        with self.lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_used_at) VALUES (?, ?, ?, ?, ?)",
+                (hash_secret(token), user_id, now, expires_at, now),
+            )
+        return token, expires_at
+
+    def authenticate_session(self, token):
+        if not isinstance(token, str) or not token:
+            return None
+        now = self._now()
+        digest = hash_secret(token)
+        with self.lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT user_id, expires_at FROM sessions WHERE token_hash = ?",
+                (digest,),
+            ).fetchone()
+            if not row or row["expires_at"] <= now:
+                if row:
+                    conn.execute("DELETE FROM sessions WHERE token_hash = ?", (digest,))
+                return None
+            conn.execute("UPDATE sessions SET last_used_at = ? WHERE token_hash = ?", (now, digest))
+            return self._get_user_locked(conn, row["user_id"])
+
+    def revoke_session(self, token):
+        if not isinstance(token, str) or not token:
+            return False
+        with self.lock, self._connect() as conn:
+            cursor = conn.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_secret(token),))
+            return cursor.rowcount > 0
+
+    def record_import_start(self, job_id, user_id, vod_url, filename):
+        now = self._now()
+        with self.lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO import_usage (id, user_id, vod_url, filename, status, bytes_size, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'fetching', 0, ?, ?)
+                """,
+                (job_id, user_id, vod_url, filename, now, now),
+            )
+
+    def record_import_update(self, job_id, status, bytes_size=None):
+        now = self._now()
+        with self.lock, self._connect() as conn:
+            if bytes_size is None:
+                conn.execute(
+                    "UPDATE import_usage SET status = ?, updated_at = ? WHERE id = ?",
+                    (status, now, job_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE import_usage SET status = ?, bytes_size = ?, updated_at = ? WHERE id = ?",
+                    (status, int(bytes_size), now, job_id),
+                )
+
+    def fail_interrupted_imports(self):
+        now = self._now()
+        with self.lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE import_usage SET status = 'failed', updated_at = ? WHERE status = 'fetching'",
+                (now,),
+            )
+
+    def get_usage(
+        self,
+        user_id,
+        *,
+        daily_imports_limit,
+        daily_bytes_limit,
+        max_concurrent,
+        active_imports,
+        window_seconds=USAGE_WINDOW_SECONDS,
+    ):
+        now = self._now()
+        since = now - window_seconds
+        with self.lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN status != 'failed' THEN 1 ELSE 0 END), 0) AS imports_used,
+                    COALESCE(SUM(bytes_size), 0) AS bytes_used,
+                    MIN(CASE WHEN status != 'failed' OR bytes_size > 0 THEN created_at END) AS oldest_created_at
+                FROM import_usage
+                WHERE user_id = ? AND created_at > ?
+                """,
+                (user_id, since),
+            ).fetchone()
+        imports_used = int(row["imports_used"]) if row else 0
+        bytes_used = int(row["bytes_used"]) if row else 0
+        oldest = row["oldest_created_at"] if row else None
+        resets_at = int(oldest) + window_seconds if oldest is not None else None
+        return {
+            "daily_imports_used": imports_used,
+            "daily_imports_limit": daily_imports_limit,
+            "daily_bytes_used": bytes_used,
+            "daily_bytes_limit": daily_bytes_limit,
+            "active_imports": active_imports,
+            "max_concurrent_imports": max_concurrent,
+            "window_hours": max(1, window_seconds // 3600),
+            "resets_at": resets_at,
+        }
+
+    def list_user_imports(self, user_id, limit=10):
+        with self.lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, vod_url, filename, status, bytes_size, created_at, updated_at
+                FROM import_usage
+                WHERE user_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (user_id, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]

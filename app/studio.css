@@ -59,6 +59,18 @@ h2 { font: 700 24px/1 'Barlow Condensed', Impact, sans-serif; letter-spacing: .0
 .upload-action { color: var(--accent); font-size: 10px; }.upload-action span { margin-left: 3px; }
 .upload small { color: #8b9a7e; font-size: 9px; margin-top: 5px; overflow-wrap: anywhere; }
 .upload-corner { position: absolute; width: 13px; height: 13px; border-bottom: 2px solid var(--accent); border-right: 2px solid var(--accent); bottom: -1px; right: -1px; }
+.topbar-right, .account-bar, .account-signed-out, .account-signed-in, .account-pill { display: flex; align-items: center; }
+.topbar-right { gap: 14px; }
+.account-signed-in { gap: 8px; }
+.account-pill { gap: 8px; padding: 3px 10px 3px 4px; border: 1px solid #35402c; background: #121710; border-radius: 2px; font-size: 10px; }
+.account-avatar { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 2px; background: #c1ff401f; border: 1px solid #6b8d2d; color: var(--accent); font-size: 9px; font-weight: 700; letter-spacing: .04em; flex-shrink: 0; }
+.account-name { color: var(--text); font-weight: 600; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-quota { color: #9cb089; font-size: 9px; padding-left: 8px; border-left: 1px solid #2c3625; white-space: nowrap; }
+.google-btn { border-color: #4b5d3b; background: #192115; }
+.google-icon { width: 12px; height: 12px; color: var(--accent); flex-shrink: 0; }
+.vod-auth-gate { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; padding: 10px; border: 1px solid #35412b; background: #10150e; border-radius: 2px; font-size: 10px; color: #b7c6a7; }
+.vod-usage { display: flex; align-items: center; gap: 7px; margin-top: 10px; padding: 7px 10px; border: 1px solid #2b3524; background: #0d110c; border-radius: 2px; font-size: 10px; color: #a9b89b; }
+.vod-usage-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px #c1ff4077; flex-shrink: 0; }
 .vod-import { margin-top: 16px; padding: 14px 0; border-block: 1px solid var(--line); }
 .vod-row { display: flex; align-items: stretch; gap: 8px; margin-top: 7px; }
 .vod-row input:not([type="file"], [type="range"]) { margin-top: 0; }
@@ -139,6 +151,8 @@ input[aria-invalid="true"] { border-color: #ffada1; }
   select, input:not([type="file"], [type="range"]), textarea { font-size: 16px; }
   footer a { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; }
   footer { flex-wrap: wrap; }
+  .account-quota { display: none; }
+  .vod-auth-gate { flex-direction: column; align-items: stretch; }
 }
 
 /* Fine trim nudges and aspect-aware crop controls from the clip-quality fixes. */
