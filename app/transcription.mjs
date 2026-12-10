@@ -24,11 +24,12 @@ export function pcmWav(samples) {
   return new Blob([bytes], { type: "audio/wav" });
 }
 
-export async function extractClipAudio(file, { start, end }) {
+export async function extractClipAudio(file, { start, end }, signal) {
   const { ALL_FORMATS, AudioSampleSink, BlobSource, Input } =
     await import("./vendor/mediabunny/mediabunny.min.mjs");
   const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
   try {
+    signal?.throwIfAborted();
     const track = await readPreferredAudioTrack(input);
     if (!track) throw new Error("This recording has no audio track.");
     if (!await track.canDecode()) throw new Error("This browser cannot decode this recording’s audio.");
@@ -39,6 +40,7 @@ export async function extractClipAudio(file, { start, end }) {
     let hasAudio = false;
     for await (const sample of new AudioSampleSink(track).samples(start, end)) {
       try {
+        signal?.throwIfAborted();
         const offset = Math.round((sample.timestamp - start) * rate);
         const from = Math.max(0, -offset);
         const count = Math.min(sample.numberOfFrames - from, mono.length - offset - from);
@@ -55,6 +57,7 @@ export async function extractClipAudio(file, { start, end }) {
       }
     }
     if (!hasAudio) throw new Error("There is no audio in this clip.");
+    signal?.throwIfAborted();
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(context.destination);
@@ -95,10 +98,10 @@ export async function fetchCaptionCatalog(api, token, { fetcher = fetch } = {}) 
   return data;
 }
 
-export async function requestCaptions(api, token, audio, language, { fetcher = fetch } = {}) {
+export async function requestCaptions(api, token, audio, language, { fetcher = fetch, signal } = {}) {
   const query = new URLSearchParams({ language });
   const data = await captionRequest(api, token, `?${query}`, {
-    method: "POST", headers: { "Content-Type": "audio/wav" }, body: audio,
+    method: "POST", headers: { "Content-Type": "audio/wav" }, body: audio, signal,
   }, fetcher);
   if (!Array.isArray(data?.segments)) throw new Error("The caption server returned an invalid transcript.");
   return data;

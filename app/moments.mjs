@@ -30,12 +30,16 @@ const WEIGHTS = { spike: 0.45, sustain: 0.15, motion: 0.2, reaction: 0.2 };
 export function momentScore(features) {
   const used = Object.keys(WEIGHTS).filter(key => Number.isFinite(features[key]));
   const total = used.reduce((sum, key) => sum + WEIGHTS[key], 0);
-  const score = total ? Math.round(100 * used.reduce((sum, key) => sum + WEIGHTS[key] * features[key], 0) / total) : 0;
+  const base = total ? used.reduce((sum, key) => sum + WEIGHTS[key] * features[key], 0) / total : 0;
+  const lift = 1 - (1 - 0.45 * (features.chat ?? 0)) * (1 - 0.30 * (features.hook ?? 0));
+  const score = Math.round(100 * (base + (1 - base) * lift));
   const reasons = [];
   if (features.spike >= 0.5) reasons.push(`Loud spike +${Math.round(features.gainDb)} dB`);
   if (features.sustain >= 0.5) reasons.push("Sustained hype");
   if (features.motion >= 0.5) reasons.push("Fast action");
   if (features.reaction >= 0.5) reasons.push("Facecam reaction");
+  if (features.chat >= 0.35) reasons.push("Chat spike");
+  if (features.hook >= 0.65) reasons.push("Spoken hook");
   return { score, reasons };
 }
 

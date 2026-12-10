@@ -435,6 +435,7 @@ class ImportTests(unittest.TestCase):
             downloader=self.download,
             oauth_client=FakeGoogleOAuth(),
             clock=lambda: self.now,
+            chat_replay=lambda url, anchors: {"available": url == TWITCH_URL and anchors == [60], "spikes": []},
         )
         self.client = self.app.test_client()
         self.recording = b"mp4 fixture"
@@ -662,6 +663,22 @@ class ImportTests(unittest.TestCase):
             self.assertIn(f"kick-{KICK_ID}.mp4", response.headers["Content-Disposition"])
         self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
         self.assertFalse((self.work_dir / "jobs" / job_id).exists())
+
+    def test_chat_replay_requires_auth_and_valid_public_vod_offsets(self):
+        path = "/v1/chat-replay"
+        body = {"url": "https://TWITCH.TV/videos/12345/?t=1h", "anchors": [60]}
+        self.assertEqual(self.client.post(path, json=body).status_code, 401)
+        for invalid in (
+            {**body, "url": "http://127.0.0.1/videos/12345"},
+            {**body, "anchors": [True]},
+            {**body, "anchors": [60] * 9},
+            {**body, "anchors": [-1]},
+        ):
+            self.assertEqual(self.client.post(path, json=invalid, headers=self.alice_headers).status_code, 400)
+        for _ in range(3):
+            response = self.client.post(path, json=body, headers=self.alice_headers)
+            self.assertEqual(response.json, {"available": True, "spikes": []})
+        self.assertEqual(self.client.post(path, json=body, headers=self.alice_headers).status_code, 429)
 
     def test_reports_partial_download_size_to_owner(self):
         path, job_id = self.start()

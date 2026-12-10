@@ -22,6 +22,12 @@ After signing into an ASR-enabled VOD server with Google, select a clip (up to 6
 
 Choose **Auto-detect language** or explicitly select English, French, Spanish, German, Italian, Portuguese, Turkish, Modern Standard Arabic, or an Arabic dialect (Tunisian, Algerian, Moroccan, Egyptian, Levantine, or Gulf). Auto-detect identifies a base language, not an Arabic dialect. Captions transcribe the speech rather than translate it.
 
+### VOD highlight scanner
+
+For imported Twitch and Kick VODs, **Find highlights** samples public replay chat near strong audio peaks and at a few other points in the VOD. Bursts in message rate and reactions are aligned back to the action, combined with audio cues, and checked using small frames from the candidate clips. This is bounded sampling, not a full replay download: suggestions can miss quieter moments between samples. Missing or disabled replay falls back to local scoring, as do uploaded recordings. Scores are heuristic, not a prediction of views.
+
+If the existing keyless Whisper engine below is enabled, **Analyze spoken hooks** opts the imported recording into sending the audio around up to three candidate peaks (up to 16 seconds each) for transcription. Spoken reactions can improve the score, and speech and replay timing can tighten the suggested bounds within the target length. The scanner does not attach transcripts as captions. Captions remain a separate action.
+
 ### Enable server-side recognition
 
 - Install the optional engine alongside the server requirements with `python3 -m pip install faster-whisper==1.2.1`, or build the VOD Docker image with `--build-arg ENABLE_ASR=1`. Keep Google OAuth and allowed origins configured as for VOD imports. Images built without the optional engine still support imports.

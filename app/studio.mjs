@@ -1,7 +1,6 @@
 import { clipCues } from "./captions.mjs";
-import { findMoments } from "./highlights.mjs";
 import { analyzeLayout, measureMotion, openFrameSampler } from "./frames.mjs";
-import { audioFeatures, momentScore, rankMoments, visualFeatures } from "./moments.mjs";
+import { momentScore, rankMoments, visualFeatures } from "./moments.mjs";
 import { autoFraming, describeCorner } from "./vision.mjs";
 import { cornerZoom, defaultCaptionPosition, dragCaptionPosition, drawFrame, panRegion, resolveVideoDuration, singleRegion, splitPanes, zoomRegion } from "./media.mjs";
 import { canExport, exportClip } from "./export.mjs";
@@ -9,6 +8,7 @@ import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
 import { extractClipAudio, fetchCaptionCatalog, requestCaptions } from "./transcription.mjs";
 import { importVod, normalizeVodApi, openImportedVod, parseVodLink } from "./vod.mjs";
+import { analyzeSpeech, audioCandidates, fetchReplaySpikes, fuseCandidates, refineBounds, replayAnchors } from "./virality.mjs";
 import {
   DEFAULT_VOD_API,
   authErrorMessage,
@@ -32,6 +32,7 @@ const supportsExport = canExport(canvas);
 const clips = [];
 let selected;
 let file;
+let sourceVod;
 let sourceUrl;
 let downloadUrl;
 let operation;
@@ -80,6 +81,8 @@ function updateControls() {
     ? "Choose Find highlights for suggestions, or Make my own to pick the timing yourself."
     : "Choose a recording to get started.";
   $("length").disabled = busy;
+  $("speech-hooks-option").hidden = !sourceVod || !captionService?.catalog?.available;
+  $("speech-hooks").disabled = busy;
   $("editor").disabled = !selected || busy;
   $("open-framing").disabled = !validTrim || busy;
   $("open-framing").hidden = !selected;
@@ -207,7 +210,7 @@ function clearDownload(afterEdit = false) {
   $("export-progress").textContent = "";
 }
 
-function loadFile(next) {
+function loadFile(next, vod = null) {
   if (operation || !next) return;
   if (next.type && !["application/octet-stream", "application/ogg", "application/x-matroska"].includes(next.type) &&
       !next.type.startsWith("video/")) {
@@ -221,6 +224,8 @@ function loadFile(next) {
   if (sourceUrl) URL.revokeObjectURL(sourceUrl);
   clearDownload();
   file = next;
+  sourceVod = vod;
+  $("speech-hooks").checked = false;
   sourceUrl = URL.createObjectURL(next);
   levels = null;
   layoutAnalysis = null;
@@ -495,7 +500,7 @@ function syncCaptionCatalog(api, token) {
     } catch (error) {
       service.error = error.message;
     } finally {
-      if (captionService === service) updateCaptionControls();
+      if (captionService === service) updateControls();
     }
   })();
 }
@@ -723,7 +728,7 @@ async function loadPrivateVod(vod, automatic, status) {
     if (canceled) $(automatic ? "vod-refresh" : "vod-submit").focus();
   }
   if (recording) {
-    loadFile(recording);
+    loadFile(recording, parseVodLink(automatic ? vod.vod_url ?? "" : vod.url));
     status.textContent = automatic ? "Automatic VOD opened." : "Private VOD imported.";
   }
   if (authToken) void refreshAccount();
@@ -764,25 +769,49 @@ video.addEventListener("error", () => {
 $("scan").addEventListener("click", async () => {
   if (operation || $("scan").disabled) return;
   scanController = new AbortController();
+  const { signal } = scanController;
   operation = "scan";
   video.pause();
   $("scan-status").textContent = "Listening for loud moments…";
   updateControls();
   try {
+    const duration = video.duration;
+    const length = Number($("length").value);
+    const session = authToken && authApi === resolveVodApi() ? { api: authApi, token: authToken } : null;
+    let audioError;
     if (!levels) {
-      levels = await scanAudio(file, video.duration, percent => {
+      levels = await scanAudio(file, duration, percent => {
         $("scan-status").textContent = percent === null
           ? "Trying another way to read the sound…"
           : `Listening for loud moments… ${percent}%`;
-      }, scanController.signal);
+      }, signal).catch(error => {
+        if (signal.aborted || !sourceVod || !session) throw error;
+        audioError = error;
+        return null;
+      });
     }
-    const candidates = findMoments(levels, video.duration, Number($("length").value), 10)
-      .map(moment => ({ ...moment, features: audioFeatures(levels, moment) }));
+    const audio = audioCandidates(levels ?? [], duration, length);
+    let replay;
+    if (sourceVod && session) {
+      $("scan-status").textContent = "Checking VOD replay chat around likely moments…";
+      replay = await fetchReplaySpikes(session.api, session.token, sourceVod.url, replayAnchors(audio, duration), {
+        signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+      }).catch(() => {
+        signal.throwIfAborted();
+        return null;
+      });
+    }
+    let candidates = replay?.spikes.length ? fuseCandidates(audio, replay.spikes, duration, length) : audio;
     if (!candidates.length) {
-      $("scan-status").textContent = "No loud moments found. Choose Make my own to set the clip’s start and end.";
+      if (audioError && !replay?.available) throw audioError;
+      $("scan-status").textContent = (sourceVod ? "No audio or replay chat spikes found." : "No loud moments found.")
+        + " Choose Make my own to set the clip’s start and end.";
       return;
     }
-    const watched = await watchMoments(candidates, scanController.signal);
+    const spoken = sourceVod && session && captionService?.catalog?.available && $("speech-hooks").checked
+      ? await scoreSpokenHooks(candidates, session, duration, captionService.catalog.max_seconds, signal) : null;
+    if (sourceVod) candidates = candidates.map(moment => refineBounds(moment, levels ?? [], duration, length));
+    const watched = await watchMoments(candidates, signal);
     const highlights = rankMoments(candidates.map(moment => ({ ...moment, ...momentScore(moment.features) })), 5);
     const framing = layoutAnalysis ? detectedFraming(0.5) : null;
     const found = highlights.map(({ start, end, score, reasons }, i) => ({
@@ -791,7 +820,9 @@ $("scan").addEventListener("click", async () => {
     }));
     clips.splice(0, clips.length, ...found, ...clips.filter(clip => clip.kind === "manual" || clip.edited));
     $("scan-status").textContent = `Found ${highlights.length} highlight${highlights.length === 1 ? "" : "s"}, best first.`
-      + (watched ? ` ${framingSummary(framing)}` : " Scored on sound only; the video frames couldn’t be read.")
+      + (sourceVod ? (replay?.available ? " Checked replay chat." : " Replay chat unavailable.") : "")
+      + (spoken === null ? "" : spoken ? " Checked spoken hooks." : " Spoken hook analysis unavailable.")
+      + (watched ? ` ${framingSummary(framing)}` : " The video frames couldn’t be read.")
       + " Pick one to preview and edit.";
     selectClip(found[0]);
   } catch {
@@ -810,6 +841,32 @@ $("scan").addEventListener("click", async () => {
 });
 
 $("cancel-scan").addEventListener("click", () => scanController?.abort());
+
+async function scoreSpokenHooks(candidates, { api, token }, duration, maxSeconds, signal) {
+  let checked = 0;
+  const shortlist = candidates.slice(0, 3);
+  for (const [i, candidate] of shortlist.entries()) {
+    $("scan-status").textContent = `Checking spoken hooks… ${i + 1}/${shortlist.length}`;
+    const start = Math.max(candidate.start, candidate.time - 6);
+    const end = Math.min(duration, candidate.end, candidate.time + 10, start + maxSeconds);
+    if (end - start < 1) continue;
+    try {
+      const audio = await extractClipAudio(file, { start, end }, signal);
+      signal.throwIfAborted();
+      const { segments } = await requestCaptions(api, token, audio, "auto", {
+        signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]),
+      });
+      signal.throwIfAborted();
+      candidate.speech = analyzeSpeech(segments, start, end, candidate.time);
+      if (candidate.speech?.strength) candidate.features.hook = candidate.speech.strength;
+      checked++;
+    } catch {
+      signal.throwIfAborted();
+      break;
+    }
+  }
+  return checked;
+}
 
 function detectedFraming(minConfidence) {
   const canvasSize = { width: canvas.width, height: canvas.height };
