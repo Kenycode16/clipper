@@ -78,7 +78,9 @@ class WindowPlaylistTests(unittest.TestCase):
 
     def test_clip_range_validation(self):
         self.assertEqual(parse_clip_range(1, 31.5), (1.0, 31.5))
-        for start, end in ((5, 5), (-1, 3), (0, 601), ("1", 3), (True, 3), (0, float("nan")), (0, None)):
+        self.assertEqual(parse_clip_range(0.10, 0.35), (0.10, 0.35))
+        self.assertEqual(parse_clip_range(0, 1800), (0.0, 1800.0))
+        for start, end in ((5, 5), (-1, 3), (0, 1801), ("1", 3), (True, 3), (0, float("nan")), (0, None)):
             with self.subTest(start=start, end=end):
                 self.assertIsNone(parse_clip_range(start, end))
 
@@ -93,6 +95,15 @@ class WindowPlaylistTests(unittest.TestCase):
         with YoutubeDL(options) as ydl:
             result = ydl.process_video_result({"id": "vod", "title": "VOD", "formats": formats, "is_live": False})
         self.assertEqual(result["format_id"], "1080p60")
+
+    def test_clip_format_never_selects_above_1080p(self):
+        formats = [{
+            "format_id": "1440p60", "url": "https://example.com/1440p60.m3u8", "protocol": "m3u8_native",
+            "height": 1440, "fps": 60, "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a",
+        }]
+        options = parse_options(["--ignore-config", "--skip-download", "--quiet", *clip_format_args()]).ydl_opts
+        with YoutubeDL(options) as ydl, self.assertRaises(Exception):
+            ydl.process_video_result({"id": "vod", "title": "VOD", "formats": formats, "is_live": False})
 
 
 class ClipFetchTests(unittest.TestCase):
@@ -126,7 +137,6 @@ class ClipApiTests(unittest.TestCase):
                 "VOD_RETENTION": 60, "VOD_USER_DAILY_IMPORTS": 1, "VOD_USER_DAILY_BYTES": 256 * 1024,
                 "VOD_CLIP_RATE_LIMIT": 3,
             },
-            downloader=lambda url, folder, canceled: None,
             oauth_client=FakeGoogleOAuth(),
             clip_fetcher=self.fetch,
         )
@@ -186,7 +196,7 @@ class ClipApiTests(unittest.TestCase):
         for body in (
             {"url": "https://example.com/videos/1", "start": 0, "end": 5},
             {"url": TWITCH_URL, "start": 5, "end": 2},
-            {"url": TWITCH_URL, "start": 0, "end": 900},
+            {"url": TWITCH_URL, "start": 0, "end": 1801},
             {"url": TWITCH_URL},
         ):
             with self.subTest(body=body):

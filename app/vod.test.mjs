@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  exportFrameRate, fetchClipWindow, importVod, normalizeVodApi, openImportedVod, parseVodLink, vodSourceUrl, windowClip,
+  canStreamDirect, exportFrameRate, fetchClipWindow, normalizeVodApi, openVodStream, parseVodLink, vodSourceUrl, windowClip,
 } from "./vod.mjs";
 
 const twitch = "https://www.twitch.tv/videos/12345";
@@ -48,192 +48,85 @@ test("requires HTTPS for hosted import servers and accepts HTTP loopback for dev
   }
 });
 
-test("polls for a VOD preview, returns a File, and releases the server job", async () => {
-  const stages = [];
+const playlist = "https://cdn.example/vod/480p30/index-dvr.m3u8";
+const proxy = "/v1/hls/token/index-dvr.m3u8";
+const streamReply = (extra = {}) => Response.json({
+  id, url: twitch, filename: "twitch-12345.mp4", title: "Big stream", duration: 3600,
+  preview: { url: playlist, proxy, height: 480, fps: 30 }, scan: { url: playlist, proxy }, usage: { daily_imports_used: 1 },
+  ...extra,
+}, { status: 201 });
+
+test("opens a VOD as a direct 480p stream without downloading a recording", async () => {
   const calls = [];
-  const responses = [
-    Response.json({ id }, { status: 202 }), Response.json({ state: "fetching" }),
-    Response.json({ state: "ready" }), new Response("whole mp4", { headers: { "Content-Type": "video/mp4" } }),
-    new Response(null, { status: 204 }),
-  ];
-  const file = await importVod(parseVodLink(twitch), api, "test-key", {
+  const stream = await openVodStream(parseVodLink(twitch), api, "test-key", {
     signal: new AbortController().signal,
-    onStage: stage => stages.push(stage),
-    pollInterval: 0,
+    probe: async url => url === playlist,
     fetcher: async (url, options) => {
       assert.equal(options.headers.Authorization, "Bearer test-key");
       assert.equal(options.redirect, "error");
-      calls.push([url, options.method || "GET", options.body]);
-      return responses.shift();
+      calls.push([url, options.method, options.body]);
+      return streamReply();
     },
   });
-  assert.deepEqual(stages, ["starting", "fetching", "downloading"]);
-  assert.deepEqual(calls, [
-    [imports, "POST", JSON.stringify({ url: twitch })], [job, "GET", undefined],
-    [job, "GET", undefined], [`${job}/video`, "GET", undefined], [job, "DELETE", undefined],
-  ]);
-  assert.ok(file instanceof File);
-  assert.equal(file.name, "twitch-12345.mp4");
-  assert.equal(file.type, "video/mp4");
-  assert.equal(await file.text(), "whole mp4");
+  assert.deepEqual(calls, [[`${api}/v1/streams`, "POST", JSON.stringify({ url: twitch })]]);
+  assert.equal(stream.playlistUrl, playlist);
+  assert.equal(stream.proxyUrl, `${api}${proxy}`);
+  assert.equal(stream.direct, true);
+  assert.equal(stream.height, 480);
+  assert.equal(stream.url, twitch);
+  assert.equal(stream.api, api);
 });
 
-test("surfaces a server failure and cleans it up without requesting video", async () => {
-  const calls = [];
-  await assert.rejects(importVod(parseVodLink(twitch), api, "test-key", {
-    signal: new AbortController().signal,
-    onStage: () => {},
+test("falls back to the stateless proxy when the host blocks the browser and reopens library VODs by id", async () => {
+  const bodies = [];
+  const stream = await openVodStream(parseVodLink(twitch), api, "test-key", {
+    signal: new AbortController().signal, importId: id, probe: async () => false,
     fetcher: async (url, options) => {
-      calls.push([url, options.method]);
-      if (options.method === "POST") return Response.json({ id }, { status: 202 });
-      if (options.method === "DELETE") return new Response(null, { status: 204 });
-      return Response.json({ state: "failed", error: "This VOD is unavailable." });
-    },
-  }), /This VOD is unavailable/);
-  assert.deepEqual(calls, [[imports, "POST"], [job, undefined], [job, "DELETE"]]);
-});
-
-test("opens an automatic recording without creating or releasing its import job", async () => {
-  const calls = [];
-  const file = await openImportedVod({ id, filename: "twitch-12345.mp4" }, api, "test-key", {
-    signal: new AbortController().signal,
-    onStage: () => {},
-    fetcher: async (url, options) => {
-      calls.push([url, options.method, options.headers.Authorization]);
-      return new Response("whole mp4", { headers: { "Content-Type": "video/mp4" } });
+      bodies.push(options.body);
+      return streamReply();
     },
   });
-  assert.deepEqual(calls, [[`${job}/video`, undefined, "Bearer test-key"]]);
-  assert.equal(file.name, "twitch-12345.mp4");
-  assert.equal(await file.text(), "whole mp4");
+  assert.deepEqual(bodies, [JSON.stringify({ import_id: id })]);
+  assert.equal(stream.direct, false);
+  assert.equal(stream.playlistUrl, `${api}${proxy}`);
 });
 
-test("waits for a server delivery slot without releasing the recording", async () => {
-  const calls = [];
-  const stages = [];
-  const responses = [
-    Response.json({ id }, { status: 202 }), Response.json({ state: "ready" }),
-    Response.json({ code: "delivery_busy" }, { status: 503 }),
-    new Response("whole mp4", { headers: { "Content-Type": "video/mp4" } }),
-    new Response(null, { status: 204 }),
-  ];
-  const file = await importVod(parseVodLink(twitch), api, "test-key", {
-    signal: new AbortController().signal,
-    onStage: stage => stages.push(stage),
-    pollInterval: 0,
-    fetcher: async (url, options) => {
-      calls.push([url, options.method || "GET"]);
-      return responses.shift();
-    },
-  });
-  assert.deepEqual(calls, [[imports, "POST"], [job, "GET"], [`${job}/video`, "GET"],
-    [`${job}/video`, "GET"], [job, "DELETE"]]);
-  assert.deepEqual(stages, ["starting", "fetching", "waitingForDelivery", "downloading"]);
-  assert.equal(await file.text(), "whole mp4");
-});
-
-test("reports increasing server download progress and surfaces a stalled import", async () => {
-  const stages = [];
-  const responses = [
-    Response.json({ id }, { status: 202 }),
-    Response.json({ state: "fetching", received_bytes: 2 * 1024 ** 2 + 12 }),
-    Response.json({ state: "fetching", received_bytes: 1024 ** 2 }),
-    Response.json({ state: "failed", error: "The VOD stopped downloading on the server." }),
-    new Response(null, { status: 204 }),
-  ];
-  await assert.rejects(importVod(parseVodLink(twitch), api, "test-key", {
-    signal: new AbortController().signal,
-    onStage: (...args) => stages.push(args),
-    pollInterval: 0,
-    fetcher: async () => responses.shift(),
-  }), /stopped downloading/);
-  assert.deepEqual(stages, [["starting"], ["fetching"], ["fetching", 2]]);
-});
-
-test("canceling a poll cancels the server job without reusing the aborted signal", async () => {
-  const controller = new AbortController();
-  const calls = [];
-  await assert.rejects(importVod(parseVodLink(twitch), api, "test-key", {
-    signal: controller.signal,
-    onStage: () => {},
-    fetcher: async (url, options) => {
-      calls.push([url, options.method]);
-      if (options.method === "POST") return Response.json({ id }, { status: 202 });
-      if (options.method === "DELETE") {
-        assert.equal(options.signal, undefined);
-        return new Response(null, { status: 204 });
-      }
-      controller.abort();
-      return Response.json({ state: "fetching" });
-    },
-  }), { name: "AbortError" });
-  assert.deepEqual(calls, [[imports, "POST"], [job, undefined], [job, "DELETE"]]);
-});
-
-test("polls faster for the first four seconds, then resumes the regular interval and can cancel the wait", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const controller = new AbortController();
-  const calls = [];
-  const settle = () => new Promise(resolve => setImmediate(resolve));
-  const pending = importVod(parseVodLink(twitch), api, "test-key", {
-    signal: controller.signal,
-    onStage: () => {},
-    fetcher: async (url, options) => {
-      calls.push(options.method || "GET");
-      if (options.method === "POST") return Response.json({ id }, { status: 202 });
-      if (options.method === "DELETE") {
-        assert.equal(options.signal, undefined);
-        return new Response(null, { status: 204 });
-      }
-      assert.equal(url, job);
-      return Response.json({ state: "fetching" });
-    },
-  });
-  await settle();
-  assert.deepEqual(calls, ["POST", "GET"]);
-  for (const interval of [750, 750, 750, 750, 1000, 2000, 2000]) {
-    const before = calls.length;
-    t.mock.timers.tick(interval - 1);
-    await settle();
-    assert.equal(calls.length, before);
-    t.mock.timers.tick(1);
-    await settle();
-    assert.equal(calls.length, before + 1);
+test("rejects stream replies with unsafe or missing playlist addresses", async () => {
+  for (const preview of [
+    { url: "http://cdn.example/a.m3u8", proxy }, { url: playlist, proxy: "https://evil.example/v1/hls/x/a.m3u8" },
+    { url: playlist }, null,
+  ]) {
+    await assert.rejects(openVodStream(parseVodLink(twitch), api, "k", {
+      signal: new AbortController().signal, probe: async () => true, fetcher: async () => streamReply({ preview }),
+    }), /invalid stream/);
   }
-  controller.abort();
-  await assert.rejects(pending, { name: "AbortError" });
-  assert.deepEqual(calls, ["POST", ...Array(8).fill("GET"), "DELETE"]);
 });
 
-test("canceling before the job receipt reports it immediately and still releases the server job", async () => {
-  const controller = new AbortController();
-  const calls = [];
-  const stages = [];
-  let finishCreate;
-  const pending = importVod(parseVodLink(twitch), api, "test-key", {
-    signal: controller.signal,
-    onStage: stage => stages.push(stage),
+test("surfaces daily limits from the stream server", async () => {
+  await assert.rejects(openVodStream(parseVodLink(twitch), api, "k", {
+    signal: new AbortController().signal,
+    fetcher: async () => Response.json({ error: "Daily limit", usage: { daily_imports_used: 5 } }, { status: 429 }),
+  }), error => error.status === 429 && error.usage.daily_imports_used === 5);
+});
+
+test("direct streaming requires a readable playlist and first chunk", async () => {
+  const text = "#EXTM3U\n#EXT-X-MAP:URI=\"init-0.mp4\"\n#EXTINF:10,\n0.mp4\n#EXT-X-ENDLIST\n";
+  const seen = [];
+  const ok = await canStreamDirect(playlist, {
     fetcher: async (url, options) => {
-      calls.push([url, options.method]);
-      if (options.method === "POST") {
-        return new Promise((resolve, reject) => {
-          finishCreate = () => resolve(Response.json({ id }, { status: 202 }));
-          options.signal?.addEventListener("abort", () => reject(options.signal.reason), { once: true });
-        });
-      }
-      assert.equal(options.method, "DELETE");
-      assert.equal(options.signal, undefined);
-      return new Response(null, { status: 204 });
+      seen.push([url, options.headers.Range, options.credentials]);
+      return new Response(url === playlist ? text : "chunk");
     },
   });
-  assert.deepEqual(calls, [[imports, "POST"]]);
-  controller.abort();
-  assert.deepEqual(stages, ["starting", "canceled"]);
-  assert.deepEqual(calls, [[imports, "POST"]]);
-  finishCreate();
-  await assert.rejects(pending, { name: "AbortError" });
-  assert.deepEqual(stages, ["starting", "canceled"]);
-  assert.deepEqual(calls, [[imports, "POST"], [job, "DELETE"]]);
+  assert.equal(ok, true);
+  assert.deepEqual(seen, [[playlist, undefined, "omit"], ["https://cdn.example/vod/480p30/0.mp4", "bytes=0-1023", "omit"]]);
+  assert.equal(await canStreamDirect(playlist, { fetcher: async () => { throw new TypeError("CORS"); } }), false);
+  assert.equal(await canStreamDirect(playlist, {
+    fetcher: async url => url === playlist ? new Response(text) : new Response("no", { status: 403 }),
+  }), false);
+  assert.equal(await canStreamDirect(playlist, {
+    fetcher: async () => new Response("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:10,\n0.ts\n"),
+  }), false);
 });
 
 test("fetches the native-quality clip window, reports its offset, and releases the clip job", async () => {

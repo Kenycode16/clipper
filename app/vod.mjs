@@ -1,5 +1,4 @@
 const vodPattern = /^https?:\/\/(?:www\.)?(?:twitch\.tv\/videos\/([0-9]{1,20})|kick\.com\/([a-z0-9_-]{1,64})\/videos\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))\/?(?:[?#][^\s]*)?$/i;
-const initialPollDelays = [750, 750, 750, 750, 1000];
 
 export function parseVodLink(value) {
   const match = vodPattern.exec(value.trim());
@@ -38,19 +37,6 @@ function waitToPoll(ms, signal) {
   });
 }
 
-export async function importVod(vod, api, key, {
-  signal, onStage, fetcher = fetch, pollInterval,
-}) {
-  return receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval });
-}
-
-export async function openImportedVod(vod, api, key, {
-  signal, onStage, fetcher = fetch, pollInterval,
-}) {
-  if (!/^[0-9a-f]{32}$/.test(vod?.id)) throw new Error("The import server returned an invalid job.");
-  return receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval, existingJob: vod.id });
-}
-
 function apiRequester(key, fetcher, signal) {
   const headers = { Authorization: `Bearer ${key}` };
   const options = { headers, credentials: "omit", redirect: "error" };
@@ -75,70 +61,71 @@ function apiRequester(key, fetcher, signal) {
   return { headers, options, request };
 }
 
-async function receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval, existingJob }) {
-  const imports = `${api}/v1/imports`;
-  const { headers, options, request } = apiRequester(key, fetcher, signal);
-  const showCanceled = () => onStage("canceled");
-  let job;
-  signal.addEventListener("abort", showCanceled, { once: true });
+function hlsUrl(value, api) {
+  if (typeof value !== "string") return null;
+  let url;
   try {
-    signal.throwIfAborted();
-    if (existingJob) {
-      job = `${imports}/${existingJob}`;
-    } else {
-      onStage("starting");
-      const created = await request(imports, {
-        // Keep the receipt readable so a canceled import can still release its server job.
-        signal: undefined,
-        method: "POST", headers: { ...headers, "Content-Type": "application/json" },
-        body: JSON.stringify({ url: vod.url }),
-      });
-      const receipt = await created.json();
-      if (!/^[0-9a-f]{32}$/.test(receipt?.id)) throw new Error("The import server returned an invalid job.");
-      job = `${imports}/${receipt.id}`;
-      signal.throwIfAborted();
-      onStage("fetching");
-      let received = 0;
-      let polls = 0;
-      while (true) {
-        const status = await (await request(job)).json();
-        signal.throwIfAborted();
-        if (status.state === "ready") break;
-        if (status.state === "failed") throw new Error(status.error || "The import server couldn’t fetch this VOD.");
-        if (status.state !== "fetching") throw new Error("The import server returned an unknown job status.");
-        const receivedMiB = Math.floor(status.received_bytes / 1024 ** 2);
-        if (receivedMiB > received) {
-          received = receivedMiB;
-          onStage("fetching", received);
-        }
-        await waitToPoll(pollInterval ?? initialPollDelays[polls++] ?? 2000, signal);
-      }
-    }
-
-    let response;
-    while (true) {
-      try {
-        response = await request(`${job}/video`);
-        break;
-      } catch (error) {
-        if (error.status !== 503 || error.code !== "delivery_busy") throw error;
-        onStage("waitingForDelivery");
-        await waitToPoll(pollInterval ?? 2000, signal);
-      }
-    }
-    onStage("downloading");
-    if (response.headers.get("Content-Type") !== "video/mp4") {
-      throw new Error("The import server didn’t return an MP4.");
-    }
-    const blob = await response.blob().catch(() => {
-      throw new Error("The VOD preview couldn’t be downloaded. Check your connection and available browser storage.");
-    });
-    if (!blob.size) throw new Error("The import server returned an empty recording.");
-    return new File([blob], vod.filename, { type: "video/mp4" });
-  } finally {
-    signal.removeEventListener("abort", showCanceled);
-    if (job && !existingJob) void fetcher(job, { ...options, method: "DELETE", keepalive: true }).catch(() => {});
+    url = new URL(value, `${api}/`);
+  } catch {
+    return null;
   }
+  return url.protocol === "https:" || url.href.startsWith(`${api}/v1/hls/`) ? url.href : null;
+}
+
+// True when this browser may read the playlist and its first chunk straight from Twitch or Kick.
+export async function canStreamDirect(playlistUrl, { fetcher = fetch, signal } = {}) {
+  const read = async (url, headers = {}) => {
+    const controller = new AbortController();
+    const response = await fetcher(url, {
+      credentials: "omit", cache: "no-store", headers, signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+    });
+    if (!response.ok) throw new Error("Not readable");
+    return { response, done: () => controller.abort() };
+  };
+  try {
+    const { response } = await read(playlistUrl);
+    const text = await response.text();
+    if (!text.startsWith("#EXTM3U") || /#EXT-X-(STREAM-INF|KEY:METHOD=(?!NONE))/.test(text)) return false;
+    const chunk = text.split(/\r?\n/).find(line => line && !line.startsWith("#"));
+    if (!chunk) return false;
+    const { done } = await read(new URL(chunk, playlistUrl).href, { Range: "bytes=0-1023" });
+    done();
+    return true;
+  } catch {
+    signal?.throwIfAborted();
+    return false;
+  }
+}
+
+// Resolves a VOD to its low-resolution HLS playlist; nothing is downloaded before playback starts.
+export async function openVodStream(vod, api, key, { signal, fetcher = fetch, importId, probe = canStreamDirect }) {
+  const { headers, request } = apiRequester(key, fetcher, signal);
+  signal.throwIfAborted();
+  const response = await request(`${api}/v1/streams`, {
+    method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify(importId ? { import_id: importId } : { url: vod.url }),
+  });
+  const data = await response.json();
+  const preview = { direct: hlsUrl(data?.preview?.url, api), proxy: hlsUrl(data?.preview?.proxy, api) };
+  const source = parseVodLink(data?.url ?? "");
+  if (!source || !preview.direct || !preview.proxy?.startsWith(`${api}/v1/hls/`) ||
+      !Number.isFinite(data.duration) || data.duration <= 0) {
+    throw new Error("The VOD server returned an invalid stream.");
+  }
+  const direct = await probe(preview.direct, { fetcher, signal });
+  signal.throwIfAborted();
+  return {
+    ...source,
+    id: data.id,
+    api,
+    title: typeof data.title === "string" ? data.title : source.filename,
+    duration: data.duration,
+    height: Number.isFinite(data.preview.height) ? data.preview.height : null,
+    direct,
+    usage: data.usage,
+    playlistUrl: direct ? preview.direct : preview.proxy,
+    proxyUrl: preview.proxy,
+  };
 }
 
 export function vodSourceUrl(vod) {
