@@ -64,8 +64,8 @@ def timestamp(value):
     return int((dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp())
 
 
-def get_json(session, url, **options):
-    with closing(session.request(url=url, allow_redirects=False, timeout=12, stream=True, **options)) as response:
+def get_json(session, url, *, timeout=12, **options):
+    with closing(session.request(url=url, allow_redirects=False, timeout=timeout, stream=True, **options)) as response:
         if response.status_code == 404:
             raise ChannelNotFound
         if not 200 <= response.status_code < 300:

@@ -27,6 +27,7 @@ from auth import (
     is_allowed_return_to,
 )
 from channels import ChannelNotFound, ChannelWatcher, discover_channel, parse_channel
+from chat_replay import MAX_ANCHORS, MAX_OFFSET, fetch_chat_replay
 from transcription import LANGUAGES, MAX_SECONDS, MAX_WAV_BYTES, WhisperASR, model_settings, read_wav, timed_segments
 
 GIB = 1024 ** 3
@@ -540,7 +541,7 @@ def _extract_bearer_token(header_value):
 
 
 def create_app(config=None, downloader=None, oauth_client=None, clock=time.time, asr=None,
-               channel_discovery=None, channel_catalog=None):
+               channel_discovery=None, chat_replay=fetch_chat_replay, channel_catalog=None):
     app = Flask(__name__)
     app.config.from_mapping(
         MAX_CONTENT_LENGTH=4096,
@@ -580,6 +581,8 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
     speech_limiter = RateLimiter(limit=6, window_seconds=60, clock=clock)
     catalog_limiter = RateLimiter(limit=30, window_seconds=60, clock=clock)
     catalog_slot = Lock()
+    chat_slot = Lock()
+    chat_limiter = RateLimiter(limit=3, window_seconds=60, clock=clock)
     store = AccountStore(
         work_dir / "clipper.db",
         clock=clock,
@@ -894,6 +897,21 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
                 payload["usage"] = queue.usage_for(g.user["id"])
             return payload, code
         return {"id": job_id, "usage": queue.usage_for(g.user["id"])}, 202
+
+    @app.post("/v1/chat-replay")
+    def vod_chat_replay():
+        body = request.get_json(silent=True)
+        vod = parse_vod_url(body.get("url")) if isinstance(body, dict) else None
+        anchors = body.get("anchors") if vod else None
+        if (not isinstance(anchors, list) or not 1 <= len(anchors) <= MAX_ANCHORS
+                or any(type(second) is not int or not 0 <= second <= MAX_OFFSET for second in anchors)):
+            return {"error": "Provide a public VOD link and valid replay offsets."}, 400
+        if not chat_limiter.allow(g.user["id"]) or not chat_slot.acquire(blocking=False):
+            return {"error": "Chat replay is busy. Try again in a moment."}, 429
+        try:
+            return chat_replay(vod[0], anchors)
+        finally:
+            chat_slot.release()
 
     @app.get("/v1/imports/<job_id>")
     def status(job_id):

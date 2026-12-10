@@ -96,8 +96,10 @@ h2 { font: 700 24px/1 'Barlow Condensed', Impact, sans-serif; letter-spacing: .0
 .vod-list [data-vod-status="done"] { color: var(--accent); }
 .scan-row { display: grid; grid-template-columns: .8fr 1.25fr; align-items: end; gap: 11px; margin-top: 19px; }
 label { display: block; color: #b1bba8; font-size: 9px; font-weight: 500; letter-spacing: .08em; }
+#speech-hooks-option { display: flex; align-items: baseline; gap: 6px; }
+#speech-hooks { margin: 0; accent-color: var(--accent); }
 button, input, select, textarea { font: inherit; }
-select, input:not([type="file"], [type="range"]), textarea { width: 100%; min-width: 0; color: var(--text); background: var(--inset); border: 1px solid var(--control-line); border-radius: 2px; padding: 11px 10px; margin-top: 7px; font-size: 11px; letter-spacing: 0; transition: border-color .2s; }
+select, input:not([type="file"], [type="range"], [type="checkbox"]), textarea { width: 100%; min-width: 0; color: var(--text); background: var(--inset); border: 1px solid var(--control-line); border-radius: 2px; padding: 11px 10px; margin-top: 7px; font-size: 11px; letter-spacing: 0; transition: border-color .2s; }
 select { min-height: 40px; }textarea { resize: vertical; min-height: 88px; line-height: 1.7; }
 input::placeholder, textarea::placeholder { color: #89977d; opacity: 1; }
 .button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 40px; color: var(--text); background: #1b2118; border: 1px solid #37412f; border-radius: 2px; padding: 9px 12px; font-size: 11px; font-weight: 700; cursor: pointer; text-decoration: none; transition: border-color .2s, box-shadow .2s, background-color .2s; }
