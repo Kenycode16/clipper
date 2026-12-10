@@ -4,6 +4,7 @@ import {
   DEFAULT_VOD_API,
   authErrorMessage,
   buildGoogleStartUrl,
+  createOAuthNonce,
   exchangeAuthCode,
   fetchAccount,
   formatByteSize,
@@ -20,13 +21,15 @@ test("parses OAuth handoff codes and errors from the URL hash", () => {
   assert.equal(parseAuthFragment(""), null);
 });
 
-test("maps auth errors and builds Google start URLs", () => {
+test("maps auth errors and builds Google start URLs with a client nonce", () => {
   assert.match(authErrorMessage("canceled"), /canceled/i);
   assert.match(authErrorMessage("not_configured"), /not configured/i);
   assert.match(authErrorMessage("unknown"), /Try again/i);
+  const nonce = createOAuthNonce();
+  assert.match(nonce, /^[0-9a-f]{48}$/);
   assert.equal(
-    buildGoogleStartUrl(DEFAULT_VOD_API, "https://kenycode16.github.io/clipper/app/"),
-    "https://clipper-vod-kenycode16.fly.dev/v1/auth/google/start?return_to=https%3A%2F%2Fkenycode16.github.io%2Fclipper%2Fapp%2F",
+    buildGoogleStartUrl(DEFAULT_VOD_API, "https://kenycode16.github.io/clipper/app/", "nonce-1234567890abcdef"),
+    "https://clipper-vod-kenycode16.fly.dev/v1/auth/google/start?return_to=https%3A%2F%2Fkenycode16.github.io%2Fclipper%2Fapp%2F&nonce=nonce-1234567890abcdef",
   );
 });
 
@@ -50,7 +53,7 @@ test("exchanges handoff code, fetches account, and signs out with strict fetch o
     throw new Error(`Unexpected URL ${url}`);
   };
 
-  const exchanged = await exchangeAuthCode("https://vod.example", "code-1", { fetcher });
+  const exchanged = await exchangeAuthCode("https://vod.example", "code-1", "nonce-1234567890abcdef", { fetcher });
   assert.equal(exchanged.token, "tok-1");
 
   const account = await fetchAccount("https://vod.example", "tok-1", { fetcher });

@@ -452,9 +452,12 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
         return_to = (request.args.get("return_to") or "").strip()
         if not is_allowed_return_to(return_to, origins):
             return {"error": "Invalid return URL for sign-in."}, 400
+        client_nonce = (request.args.get("nonce") or "").strip()
+        if len(client_nonce) < 16 or len(client_nonce) > 128:
+            return {"error": "Invalid sign-in nonce."}, 400
         if not google.configured:
             return redirect(build_return_url(return_to, {"auth_error": "not_configured"}), code=302)
-        state, code_verifier = store.create_oauth_state("google", return_to)
+        state, code_verifier = store.create_oauth_state("google", return_to, client_nonce)
         auth_url = google.authorization_url(
             redirect_uri=callback_uri("google"),
             state=state,
@@ -472,7 +475,7 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
                 status=400,
                 mimetype="text/plain",
             )
-        code_verifier, return_to = saved
+        code_verifier, return_to, client_nonce_hash = saved
         if request.args.get("error"):
             reason = "canceled" if request.args.get("error") == "access_denied" else "failed"
             return redirect(build_return_url(return_to, {"auth_error": reason}), code=302)
@@ -494,14 +497,15 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
             profile["display_name"],
             profile["email"],
         )
-        handoff = store.create_handoff_code(user["id"])
+        handoff = store.create_handoff_code(user["id"], client_nonce_hash)
         return redirect(build_return_url(return_to, {"auth": handoff}), code=302)
 
     @app.post("/v1/auth/exchange")
     def auth_exchange():
         body = request.get_json(silent=True)
         code = body.get("code") if isinstance(body, dict) else None
-        exchanged = store.exchange_handoff_code(code)
+        client_nonce = body.get("nonce") if isinstance(body, dict) else None
+        exchanged = store.exchange_handoff_code(code, client_nonce)
         if not exchanged:
             return {"error": "Sign-in link expired. Try signing in again."}, 401
         token, expires_at, user = exchanged

@@ -83,8 +83,10 @@ class AuthTests(unittest.TestCase):
         )
         self.client = self.app.test_client()
 
-    def sign_in(self, code="alice-code"):
-        start = self.client.get(f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}")
+    def sign_in(self, code="alice-code", nonce="browser-nonce-1234567890"):
+        start = self.client.get(
+            f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}&nonce={nonce}"
+        )
         self.assertEqual(start.status_code, 302)
         auth_query = urllib.parse.parse_qs(urllib.parse.urlsplit(start.headers["Location"]).query)
         self.assertEqual(auth_query["redirect_uri"], ["https://clipper-vod-kenycode16.fly.dev/v1/auth/google/callback"])
@@ -98,7 +100,11 @@ class AuthTests(unittest.TestCase):
         fragment = urllib.parse.parse_qs(urllib.parse.urlsplit(callback.headers["Location"]).fragment)
         handoff = fragment["auth"][0]
 
-        exchange = self.client.post("/v1/auth/exchange", json={"code": handoff}, headers={"Origin": ORIGIN})
+        exchange = self.client.post(
+            "/v1/auth/exchange",
+            json={"code": handoff, "nonce": nonce},
+            headers={"Origin": ORIGIN},
+        )
         self.assertEqual(exchange.status_code, 200)
         return exchange.json, handoff, state
 
@@ -111,14 +117,36 @@ class AuthTests(unittest.TestCase):
             unconfigured = create_app({"TESTING": True, "VOD_WORK_DIR": work, "VOD_ALLOWED_ORIGINS": ORIGIN})
             client = unconfigured.test_client()
             self.assertEqual(client.get("/v1/auth/providers", headers={"Origin": ORIGIN}).json, {"providers": {"google": False}})
-            start = client.get(f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}")
+            start = client.get(
+                f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}&nonce=browser-nonce-1234567890"
+            )
             self.assertEqual(start.status_code, 302)
             self.assertEqual(start.headers["Location"], f"{RETURN_TO}#auth_error=not_configured")
 
-    def test_rejects_disallowed_return_to(self):
+    def test_rejects_disallowed_return_to_and_missing_nonce(self):
         for bad in ("", "https://evil.example/app/", "javascript:alert(1)", f"{ORIGIN}/app/#frag"):
-            resp = self.client.get(f"/v1/auth/google/start?return_to={urllib.parse.quote(bad, safe='')}")
+            resp = self.client.get(
+                f"/v1/auth/google/start?return_to={urllib.parse.quote(bad, safe='')}&nonce=browser-nonce-1234567890"
+            )
             self.assertEqual(resp.status_code, 400, bad)
+        self.assertEqual(
+            self.client.get(f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}").status_code,
+            400,
+        )
+
+    def test_handoff_rejects_mismatched_browser_nonce(self):
+        start = self.client.get(
+            f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}&nonce=attacker-nonce-1234567890"
+        )
+        state = urllib.parse.parse_qs(urllib.parse.urlsplit(start.headers["Location"]).query)["state"][0]
+        callback = self.client.get(f"/v1/auth/google/callback?state={state}&code=alice-code")
+        handoff = urllib.parse.parse_qs(urllib.parse.urlsplit(callback.headers["Location"]).fragment)["auth"][0]
+        rejected = self.client.post(
+            "/v1/auth/exchange",
+            json={"code": handoff, "nonce": "victim-nonce-0987654321"},
+            headers={"Origin": ORIGIN},
+        )
+        self.assertEqual(rejected.status_code, 401)
 
     def test_google_signin_handoff_session_and_logout(self):
         payload, handoff, state = self.sign_in("alice-code")
@@ -129,7 +157,14 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(payload["usage"]["daily_imports_used"], 0)
 
         # Handoff code and OAuth state are strictly single-use
-        self.assertEqual(self.client.post("/v1/auth/exchange", json={"code": handoff}, headers={"Origin": ORIGIN}).status_code, 401)
+        self.assertEqual(
+            self.client.post(
+                "/v1/auth/exchange",
+                json={"code": handoff, "nonce": "browser-nonce-1234567890"},
+                headers={"Origin": ORIGIN},
+            ).status_code,
+            401,
+        )
         self.assertEqual(self.client.get(f"/v1/auth/google/callback?state={state}&code=alice-code").status_code, 400)
 
         headers = {"Authorization": f"Bearer {token}", "Origin": ORIGIN}
@@ -155,14 +190,18 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(self.client.get("/v1/auth/me", headers=headers).status_code, 401)
 
     def test_oauth_cancel_and_exchange_error(self):
-        start = self.client.get(f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}")
+        start = self.client.get(
+            f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}&nonce=browser-nonce-1234567890"
+        )
         state = urllib.parse.parse_qs(urllib.parse.urlsplit(start.headers["Location"]).query)["state"][0]
         canceled = self.client.get(f"/v1/auth/google/callback?state={state}&error=access_denied")
         self.assertEqual(canceled.status_code, 302)
         self.assertEqual(canceled.headers["Location"], f"{RETURN_TO}#auth_error=canceled")
 
         self.oauth.fail = True
-        start2 = self.client.get(f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}")
+        start2 = self.client.get(
+            f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}&nonce=browser-nonce-1234567890"
+        )
         state2 = urllib.parse.parse_qs(urllib.parse.urlsplit(start2.headers["Location"]).query)["state"][0]
         failed = self.client.get(f"/v1/auth/google/callback?state={state2}&code=alice-code")
         self.assertEqual(failed.status_code, 302)

@@ -16,8 +16,15 @@ export function authErrorMessage(error) {
   return "Couldn’t finish Google sign-in. Try again.";
 }
 
-export function buildGoogleStartUrl(api, returnTo) {
-  return `${api}/v1/auth/google/start?return_to=${encodeURIComponent(returnTo)}`;
+export function createOAuthNonce() {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function buildGoogleStartUrl(api, returnTo, nonce) {
+  const params = new URLSearchParams({ return_to: returnTo, nonce });
+  return `${api}/v1/auth/google/start?${params.toString()}`;
 }
 
 async function authRequest(url, init, fetcher) {
@@ -38,13 +45,13 @@ async function authRequest(url, init, fetcher) {
   return body;
 }
 
-export function exchangeAuthCode(api, code, { fetcher = fetch } = {}) {
+export function exchangeAuthCode(api, code, nonce, { fetcher = fetch } = {}) {
   return authRequest(
     `${api}/v1/auth/exchange`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code }),
+      body: JSON.stringify({ code, nonce }),
     },
     fetcher,
   );

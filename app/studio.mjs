@@ -8,6 +8,7 @@ import {
   DEFAULT_VOD_API,
   authErrorMessage,
   buildGoogleStartUrl,
+  createOAuthNonce,
   exchangeAuthCode,
   fetchAccount,
   formatUsageSummary,
@@ -311,6 +312,9 @@ async function refreshAccount() {
   }
 }
 
+const oauthNonceStorageKey = "clipper.oauthNonce";
+const oauthApiStorageKey = "clipper.oauthApi";
+
 function startGoogleSignIn() {
   if (operation) return;
   const api = resolveVodApi();
@@ -321,8 +325,16 @@ function startGoogleSignIn() {
     return;
   }
   saveCustomVodApi();
+  const nonce = createOAuthNonce();
+  try {
+    sessionStorage.setItem(oauthNonceStorageKey, nonce);
+    sessionStorage.setItem(oauthApiStorageKey, api);
+  } catch {
+    $("vod-status").textContent = "Sign-in requires browser session storage to be enabled.";
+    return;
+  }
   const returnTo = `${window.location.origin}${window.location.pathname}${window.location.search}`;
-  window.location.assign(buildGoogleStartUrl(api, returnTo));
+  window.location.assign(buildGoogleStartUrl(api, returnTo, nonce));
 }
 
 async function initAccount() {
@@ -331,28 +343,39 @@ async function initAccount() {
   if (fragment) {
     window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
   }
+  let expectedNonce = null;
+  let expectedApi = null;
+  if (fragment) {
+    try {
+      expectedNonce = sessionStorage.getItem(oauthNonceStorageKey);
+      expectedApi = sessionStorage.getItem(oauthApiStorageKey);
+      sessionStorage.removeItem(oauthNonceStorageKey);
+      sessionStorage.removeItem(oauthApiStorageKey);
+    } catch {}
+  }
   if (fragment?.error) {
     $("vod-status").textContent = authErrorMessage(fragment.error);
     renderAccount();
     return;
   }
   if (fragment?.code) {
-    if (!api) {
-      $("vod-status").textContent = "Couldn’t finish Google sign-in: invalid VOD server URL.";
+    const exchangeApi = expectedApi || api;
+    if (!exchangeApi || !expectedNonce || (api && expectedApi && expectedApi !== api)) {
+      $("vod-status").textContent = "Sign-in link expired or started in another browser. Try signing in again.";
       renderAccount();
       return;
     }
     $("vod-status").textContent = "Signing in…";
     try {
-      const data = await exchangeAuthCode(api, fragment.code);
+      const data = await exchangeAuthCode(exchangeApi, fragment.code, expectedNonce);
       authToken = data.token;
-      authApi = api;
+      authApi = exchangeApi;
       currentUser = data.user;
       currentUsage = data.usage;
-      writeStoredToken(api, authToken);
+      writeStoredToken(exchangeApi, authToken);
       $("vod-status").textContent = `Signed in as ${currentUser.display_name || currentUser.email || "your account"}.`;
     } catch (error) {
-      clearSession();
+      clearSession(true);
       $("vod-status").textContent = error.message;
       return;
     }

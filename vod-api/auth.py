@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import hmac
 import json
 import secrets
 import sqlite3
@@ -182,11 +183,13 @@ class AccountStore:
                     provider TEXT NOT NULL,
                     code_verifier TEXT NOT NULL,
                     return_to TEXT NOT NULL,
+                    client_nonce_hash TEXT NOT NULL,
                     expires_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS auth_handoffs (
                     code_hash TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    client_nonce_hash TEXT NOT NULL,
                     expires_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -214,15 +217,17 @@ class AccountStore:
     def _now(self):
         return int(self.clock())
 
-    def create_oauth_state(self, provider, return_to, ttl=OAUTH_STATE_TTL):
+    def create_oauth_state(self, provider, return_to, client_nonce, ttl=OAUTH_STATE_TTL):
         now = self._now()
         state = secrets.token_urlsafe(32)
         code_verifier = secrets.token_urlsafe(48)
+        nonce_hash = hash_secret(client_nonce)
         with self.lock, self._connect() as conn:
             conn.execute("DELETE FROM oauth_states WHERE expires_at <= ?", (now,))
             conn.execute(
-                "INSERT INTO oauth_states (state, provider, code_verifier, return_to, expires_at) VALUES (?, ?, ?, ?, ?)",
-                (state, provider, code_verifier, return_to, now + ttl),
+                "INSERT INTO oauth_states (state, provider, code_verifier, return_to, client_nonce_hash, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (state, provider, code_verifier, return_to, nonce_hash, now + ttl),
             )
         return state, code_verifier
 
@@ -232,13 +237,14 @@ class AccountStore:
         now = self._now()
         with self.lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT code_verifier, return_to, expires_at FROM oauth_states WHERE state = ? AND provider = ?",
+                "SELECT code_verifier, return_to, client_nonce_hash, expires_at FROM oauth_states "
+                "WHERE state = ? AND provider = ?",
                 (state, provider),
             ).fetchone()
             conn.execute("DELETE FROM oauth_states WHERE state = ? OR expires_at <= ?", (state, now))
         if not row or row["expires_at"] <= now:
             return None
-        return row["code_verifier"], row["return_to"]
+        return row["code_verifier"], row["return_to"], row["client_nonce_hash"]
 
     def upsert_oauth_user(self, provider, provider_user_id, display_name, email=None):
         now = self._now()
@@ -298,29 +304,32 @@ class AccountStore:
         with self.lock, self._connect() as conn:
             return self._get_user_locked(conn, user_id)
 
-    def create_handoff_code(self, user_id, ttl=HANDOFF_TTL):
+    def create_handoff_code(self, user_id, client_nonce_hash, ttl=HANDOFF_TTL):
         now = self._now()
         code = secrets.token_urlsafe(32)
         with self.lock, self._connect() as conn:
             conn.execute("DELETE FROM auth_handoffs WHERE expires_at <= ?", (now,))
             conn.execute(
-                "INSERT INTO auth_handoffs (code_hash, user_id, expires_at) VALUES (?, ?, ?)",
-                (hash_secret(code), user_id, now + ttl),
+                "INSERT INTO auth_handoffs (code_hash, user_id, client_nonce_hash, expires_at) VALUES (?, ?, ?, ?)",
+                (hash_secret(code), user_id, client_nonce_hash, now + ttl),
             )
         return code
 
-    def exchange_handoff_code(self, code, session_ttl=SESSION_TTL):
-        if not isinstance(code, str) or not code:
+    def exchange_handoff_code(self, code, client_nonce, session_ttl=SESSION_TTL):
+        if not isinstance(code, str) or not code or not isinstance(client_nonce, str) or len(client_nonce) < 16:
             return None
         now = self._now()
         digest = hash_secret(code)
+        nonce_hash = hash_secret(client_nonce)
         with self.lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT user_id, expires_at FROM auth_handoffs WHERE code_hash = ?",
+                "SELECT user_id, client_nonce_hash, expires_at FROM auth_handoffs WHERE code_hash = ?",
                 (digest,),
             ).fetchone()
             conn.execute("DELETE FROM auth_handoffs WHERE code_hash = ? OR expires_at <= ?", (digest, now))
             if not row or row["expires_at"] <= now:
+                return None
+            if not hmac.compare_digest(row["client_nonce_hash"], nonce_hash):
                 return None
             user = self._get_user_locked(conn, row["user_id"])
             if not user:
