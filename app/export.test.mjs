@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { encodeArgs, primaryAudioIndex } from "./export.mjs";
+import { readPreferredAudioTrack } from "./audio-track.mjs";
+import { captionManifest, captionTimeline, encodeArgs, primaryAudioIndex } from "./export.mjs";
 import { toI420 } from "./video-pixels.mjs";
 
 const clip = { start: 2.5, end: 8, crop: 75 };
@@ -49,7 +50,7 @@ test("exports a trimmed vertical H.264/AAC MP4 with faststart", () => {
   assert.equal(args.at(-1), "/clip.mp4");
 });
 
-test("maps the default audio stream ahead of the first or highest-bitrate stream", () => {
+test("maps the default audio stream ahead of an earlier non-default stream", () => {
   const index = primaryAudioIndex([
     { index: 1, bit_rate: "192000", disposition: { default: 0 } },
     { index: 3, bit_rate: "96000", disposition: { default: 1 } },
@@ -57,6 +58,18 @@ test("maps the default audio stream ahead of the first or highest-bitrate stream
   assert.equal(index, 3);
   assert.deepEqual(mappings(encodeArgs(clip, false, index)), ["0:v:0", "0:3"]);
   assert.equal(primaryAudioIndex([]), null);
+});
+
+test("caption and export track selection prefer the same first audio track when flags tie", async () => {
+  for (const preferred of [true, false]) {
+    const streams = [
+      { index: 1, bit_rate: "48000", disposition: { default: Number(preferred) } },
+      { index: 3, bit_rate: "160000", disposition: { default: Number(preferred) } },
+    ];
+    const tracks = streams.map(stream => ({ getDisposition: async () => ({ default: preferred }) }));
+    assert.equal(primaryAudioIndex(streams), 1);
+    assert.equal(await readPreferredAudioTrack({ getAudioTracks: async () => tracks }), tracks[0]);
+  }
 });
 
 test("burns captions in and adds silent AAC only when audio is absent", () => {
@@ -86,4 +99,27 @@ test("compatibility export stacks the facecam over gameplay before adding captio
   assert.ok(graph.endsWith("[pane0][pane1]vstack[portrait];[portrait][1:v:0]overlay[v]"));
   assert.deepEqual(mappings(captioned), ["[v]", "0:1"]);
   assert.deepEqual(mappings(encodeArgs(split, false, null, sourceSize)), ["[portrait]", "1:a:0"]);
+});
+
+test("compatibility export overlays one caption track with clip-relative timings and transparent gaps", () => {
+  const cues = captionTimeline({ ...clip, captionCues: [
+    { start: 3, end: 4, text: "برشة" },
+    { start: 5.125, end: 9, text: "Deux" },
+  ] });
+  assert.deepEqual(cues, [
+    { start: 0.5, end: 1.5, text: "برشة" },
+    { start: 2.625, end: 5.5, text: "Deux" },
+  ]);
+  assert.equal(captionManifest(cues), [
+    "ffconcat version 1.0",
+    "file 'blank.png'", "option framerate 1000", "duration 0.500",
+    "file '0.png'", "option framerate 1000", "duration 1.000",
+    "file 'blank.png'", "option framerate 1000", "duration 1.125",
+    "file '1.png'", "option framerate 1000", "duration 2.875",
+    "file 'blank.png'", "option framerate 1000", "",
+  ].join("\n"));
+  const args = encodeArgs(clip, false, null, undefined, true);
+  assert.ok(args.includes("/captions/timeline.ffconcat"));
+  assert.match(option(args, "-filter_complex"), /\[portrait\]\[1:v:0\]overlay\[v\]/);
+  assert.deepEqual(mappings(args), ["[v]", "2:a:0"]);
 });

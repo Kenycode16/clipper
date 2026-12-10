@@ -1,3 +1,4 @@
+import { preferredAudioTrack } from "./audio-track.mjs";
 import { drawCaption, splitFrame } from "./media.mjs";
 
 export const width = 1080;
@@ -8,13 +9,7 @@ export function canExport(canvas) {
 }
 
 export function primaryAudioIndex(streams) {
-  return streams.reduce((primary, stream) => {
-    const preferred = stream.disposition?.default ?? 0;
-    const current = primary?.disposition?.default ?? 0;
-    return !primary || preferred > current ||
-      (preferred === current && Number(stream.bit_rate || 0) > Number(primary.bit_rate || 0))
-      ? stream : primary;
-  }, null)?.index ?? null;
+  return preferredAudioTrack(streams, stream => stream.disposition?.default)?.index ?? null;
 }
 
 function splitFilters(clip, { width: sourceWidth, height: sourceHeight }, timing) {
@@ -24,7 +19,7 @@ function splitFilters(clip, { width: sourceWidth, height: sourceHeight }, timing
   return `[0:v:0]${timing},split[src0][src1];${filters.join(";")};[pane0][pane1]vstack[portrait]`;
 }
 
-export function encodeArgs(clip, hasCaption, audioIndex, sourceSize) {
+export function encodeArgs(clip, hasCaption, audioIndex, sourceSize, hasTimedCaptions = false) {
   const { start, end, crop, layout } = clip;
   const hasAudio = audioIndex !== null;
   const position = String(crop / 100);
@@ -33,15 +28,17 @@ export function encodeArgs(clip, hasCaption, audioIndex, sourceSize) {
   const portrait = `${timing},${framing},scale=${width}:${height},setsar=1`;
   const split = layout === "split";
   const graph = split ? splitFilters(clip, sourceSize, timing) : `[0:v:0]${portrait}[portrait]`;
+  const hasOverlay = hasCaption || hasTimedCaptions;
   return [
     "-copyts", "-start_at_zero", "-ss", String(start), "-noaccurate_seek", "-i", "/input/source",
     ...(hasCaption ? ["-i", "/caption.png"] : []),
+    ...(hasTimedCaptions ? ["-f", "concat", "-safe", "0", "-i", "/captions/timeline.ffconcat"] : []),
     ...(!hasAudio ? ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"] : []),
-    ...(split || hasCaption
-      ? ["-filter_complex_threads", "1", "-filter_complex", hasCaption ? `${graph};[portrait][1:v:0]overlay[v]` : graph,
-        "-map", hasCaption ? "[v]" : "[portrait]"]
+    ...(split || hasOverlay
+      ? ["-filter_complex_threads", "1", "-filter_complex", hasOverlay ? `${graph};[portrait][1:v:0]overlay[v]` : graph,
+        "-map", hasOverlay ? "[v]" : "[portrait]"]
       : ["-vf", portrait, "-map", "0:v:0"]),
-    "-map", hasAudio ? `0:${audioIndex}` : hasCaption ? "2:a:0" : "1:a:0",
+    "-map", hasAudio ? `0:${audioIndex}` : hasOverlay ? "2:a:0" : "1:a:0",
     ...(hasAudio ? ["-af", `atrim=start=${start},asetpts=PTS-${start}/TB,apad`] : []),
     "-t", String(end - start),
     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
@@ -51,7 +48,6 @@ export function encodeArgs(clip, hasCaption, audioIndex, sourceSize) {
 }
 
 async function captionImage(caption, captionStyle) {
-  if (!caption.trim()) return null;
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
@@ -61,8 +57,39 @@ async function captionImage(caption, captionStyle) {
   return png;
 }
 
+export function captionTimeline(clip) {
+  return (clip.captionCues ?? []).flatMap(cue => {
+    const start = Math.max(clip.start, cue.start) - clip.start;
+    const end = Math.min(clip.end, cue.end) - clip.start;
+    return start < end ? [{ start, end, text: cue.text }] : [];
+  });
+}
+
+export function captionManifest(cues) {
+  const lines = ["ffconcat version 1.0"];
+  let previous = 0;
+  const append = (name, duration) => {
+    lines.push(`file '${name}.png'`, "option framerate 1000");
+    if (duration !== undefined) lines.push(`duration ${(duration / 1000).toFixed(3)}`);
+  };
+  for (const [index, cue] of cues.entries()) {
+    const start = Math.round(cue.start * 1000), end = Math.round(cue.end * 1000);
+    if (end <= start) continue;
+    if (start > previous) append("blank", start - previous);
+    append(index, end - start);
+    previous = end;
+  }
+  append("blank");
+  return `${lines.join("\n")}\n`;
+}
+
 export async function exportClip(file, clip, sourceSize, onProgress, onFallback) {
-  const caption = await captionImage(clip.caption, clip.captionStyle);
+  const timedCaptions = [];
+  for (const { text, ...timing } of captionTimeline(clip)) {
+    timedCaptions.push({ ...timing, image: await captionImage(text, clip.captionStyle) });
+  }
+  const caption = !clip.captionCues?.length && clip.caption.trim()
+    ? await captionImage(clip.caption, clip.captionStyle) : null;
   const worker = new Worker(new URL("./export-worker.mjs", import.meta.url), { type: "module" });
   try {
     const bytes = await new Promise((resolve, reject) => {
@@ -73,7 +100,7 @@ export async function exportClip(file, clip, sourceSize, onProgress, onFallback)
         else onProgress(data.progress);
       };
       worker.onerror = event => reject(new Error(event.message || "Could not start the export worker."));
-      worker.postMessage({ file, clip, caption, sourceSize });
+      worker.postMessage({ file, clip, caption, timedCaptions, sourceSize });
     });
     return new Blob([bytes], { type: "video/mp4" });
   } finally {

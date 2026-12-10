@@ -13,6 +13,7 @@ from threading import Event, Lock, Thread, Timer
 from uuid import uuid4
 
 from flask import Flask, Response, g, redirect, request
+from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.wsgi import FileWrapper
 
 from auth import (
@@ -25,6 +26,7 @@ from auth import (
     build_return_url,
     is_allowed_return_to,
 )
+from transcription import LANGUAGES, MAX_SECONDS, MAX_WAV_BYTES, WhisperASR, model_settings, read_wav, timed_segments
 
 GIB = 1024 ** 3
 MIN_FREE_BYTES = 256 * 1024 ** 2
@@ -488,7 +490,7 @@ def _extract_bearer_token(header_value):
     return token or None
 
 
-def create_app(config=None, downloader=None, oauth_client=None, clock=time.time):
+def create_app(config=None, downloader=None, oauth_client=None, clock=time.time, asr=None):
     app = Flask(__name__)
     app.config.from_mapping(
         MAX_CONTENT_LENGTH=4096,
@@ -512,6 +514,8 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
         GOOGLE_AUTH_URL=os.environ.get("GOOGLE_AUTH_URL", "https://accounts.google.com/o/oauth2/v2/auth"),
         GOOGLE_TOKEN_URL=os.environ.get("GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token"),
         GOOGLE_USERINFO_URL=os.environ.get("GOOGLE_USERINFO_URL", "https://openidconnect.googleapis.com/v1/userinfo"),
+        CLIPPER_ASR_MODEL=os.environ.get("CLIPPER_ASR_MODEL", "small"),
+        **{key: value for key, value in os.environ.items() if key.startswith("CLIPPER_ASR_MODEL_")},
     )
     if config:
         app.config.update(config)
@@ -519,6 +523,9 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
     origins = {origin.strip() for origin in app.config["VOD_ALLOWED_ORIGINS"].split(",") if origin.strip()}
     work_dir = Path(app.config["VOD_WORK_DIR"])
     work_dir.mkdir(parents=True, exist_ok=True)
+    speech = asr if asr is not None else WhisperASR(str(work_dir / "asr-models"))
+    speech_slot = Lock()
+    speech_limiter = RateLimiter(limit=6, window_seconds=60, clock=clock)
     store = AccountStore(
         work_dir / "clipper.db",
         clock=clock,
@@ -587,6 +594,8 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
         token = _extract_bearer_token(request.headers.get("Authorization", ""))
         user = store.authenticate_session(token) if token else None
         if not user:
+            if request.path.startswith("/v1/transcribe"):
+                return {"error": "Sign in with Google to generate captions."}, 401
             return {"error": "Sign in with Google to use private VOD imports."}, 401
         g.user = user
         g.auth_token = token
@@ -611,6 +620,44 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
     @app.get("/v1/auth/providers")
     def auth_providers():
         return {"providers": {"google": google.configured}}
+
+    @app.get("/v1/transcribe/languages")
+    def transcription_languages():
+        return {
+            "available": speech.available(),
+            "max_seconds": MAX_SECONDS,
+            "languages": [{"code": code, "label": label} for code, (label, _, _) in LANGUAGES.items()],
+        }
+
+    @app.post("/v1/transcribe")
+    def transcribe():
+        if not speech.available():
+            return {"error": "Auto-captioning is unavailable on this server. Install faster-whisper to enable it."}, 503
+        code = request.args.get("language", "auto")
+        if code not in LANGUAGES:
+            return {"error": "Choose a supported caption language."}, 400
+        if request.mimetype != "audio/wav":
+            return {"error": "Upload clip audio as audio/wav."}, 415
+        if not speech_limiter.allow(g.user["id"]):
+            return {"error": "Too many caption requests. Try again in a minute."}, 429
+        request.max_content_length = MAX_WAV_BYTES
+        try:
+            pcm, duration = read_wav(request.get_data(cache=False))
+        except RequestEntityTooLarge:
+            return {"error": f"Auto-captions support up to {MAX_SECONDS} seconds of audio."}, 413
+        except ValueError as exc:
+            return {"error": str(exc)}, 400
+        if not speech_slot.acquire(blocking=False):
+            return {"error": "The caption server is busy. Try again in a moment."}, 429
+        try:
+            try:
+                segments, language = speech.transcribe(pcm, *model_settings(code, app.config))
+                return {"segments": timed_segments(segments, duration), "language": language}
+            except Exception:
+                LOG.error("Caption transcription failed", exc_info=True)
+                return {"error": "The caption server could not generate a transcript. Try again or contact the server operator."}, 503
+        finally:
+            speech_slot.release()
 
     @app.get("/v1/auth/google/start")
     def google_start():

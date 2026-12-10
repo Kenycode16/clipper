@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { drawFrame, framingAxis, resolveVideoDuration, splitFrame } from "./media.mjs";
 
-function render(sourceWidth, sourceHeight, clip) {
+function render(sourceWidth, sourceHeight, clip, currentTime = 0) {
   const calls = [];
   const ctx = {
     drawImage: (_, ...args) => calls.push(["image", ...args]),
@@ -12,7 +12,7 @@ function render(sourceWidth, sourceHeight, clip) {
     fillText: (...args) => calls.push(["text", ...args]),
   };
   const canvas = { width: 720, height: 1280, getContext: () => ctx };
-  const video = { videoWidth: sourceWidth, videoHeight: sourceHeight, readyState: 2 };
+  const video = { videoWidth: sourceWidth, videoHeight: sourceHeight, readyState: 2, currentTime };
   drawFrame(canvas, video, { crop: 50, caption: "", ...clip });
   return calls;
 }
@@ -37,6 +37,37 @@ test("caption wraps words and keeps boxed or outlined text inside the crop", () 
   const [, x, y, boxWidth, boxHeight] = boxed.find(([type]) => type === "box");
   assert.ok(x > 720 * 0.08 && x + boxWidth < 720 * 0.92);
   assert.ok(y > 1280 * 0.1 && y + boxHeight < 1280 * 0.8);
+});
+
+test("draws the active timed caption in RTL without drawing manual text in gaps", () => {
+  const drawn = [];
+  const ctx = {
+    drawImage() {},
+    measureText: () => ({ width: 30 }),
+    fillText: text => drawn.push([text, ctx.direction]),
+    strokeText() {},
+  };
+  const canvas = { width: 720, height: 1280, getContext: () => ctx };
+  const video = { videoWidth: 720, videoHeight: 1280, readyState: 2, currentTime: 3 };
+  const clip = { caption: "Manual", captionCues: [{ start: 3, end: 4, text: "برشة ça va" }] };
+  drawFrame(canvas, video, clip);
+  video.currentTime = 4;
+  drawFrame(canvas, video, clip);
+  assert.deepEqual(drawn, [["برشة ça va", "rtl"]]);
+});
+
+test("Latin words on a wrapped Arabic caption line keep the paragraph's RTL direction", () => {
+  const drawn = [];
+  const ctx = {
+    drawImage() {},
+    measureText: text => ({ width: [...text].length * 40 }),
+    fillText: text => drawn.push([text, ctx.direction]),
+    strokeText() {},
+  };
+  const canvas = { width: 720, height: 1280, getContext: () => ctx };
+  const video = { videoWidth: 720, videoHeight: 1280, readyState: 2 };
+  drawFrame(canvas, video, { caption: "الكلام بالتونسي gaming اليوم" });
+  assert.deepEqual(drawn, [["الكلام", "rtl"], ["بالتونسي", "rtl"], ["gaming اليوم", "rtl"]]);
 });
 
 const split = {
@@ -72,6 +103,18 @@ test("excessive line breaks reflow rather than placing captions above the video"
   const text = calls.filter(([type]) => type === "text");
   assert.equal(text.map(([, line]) => line).join(" "), Array(60).fill("A").join(" "));
   assert.ok(text.every(([, , , y]) => y >= 1280 * 0.1));
+});
+
+test("an overlong generated cue fits entirely inside the frame without dropping text", () => {
+  const caption = Array.from({ length: 40 }, (_, index) => `caption-${index}`).join(" ");
+  const calls = render(720, 1280, {
+    captionCues: [{ start: 0, end: 2, text: caption }],
+    captionStyle: "box",
+  }, 1);
+  const text = calls.filter(([type]) => type === "text");
+  assert.equal(text.map(([, line]) => line).join(" "), caption);
+  const [, , top, , height] = calls.find(([type]) => type === "box");
+  assert.ok(top >= 1280 * 0.1 && top + height <= 1280 * 0.8);
 });
 
 test("duration recovery seeks past the end, then restores the original position", async () => {

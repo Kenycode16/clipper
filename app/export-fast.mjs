@@ -1,4 +1,6 @@
+import { readPreferredAudioTrack } from "./audio-track.mjs";
 import { width, height } from "./export.mjs";
+import { activeCue } from "./captions.mjs";
 import { drawLayout } from "./media.mjs";
 import {
   ALL_FORMATS, BlobSource, BufferSource, BufferTarget, Conversion, Input, MP4, Mp4OutputFormat, Output,
@@ -15,12 +17,13 @@ function canvasFramesKeepLimitedRange() {
   return /Edg\//.test(ua) || (/Version\/.*Safari\//.test(ua) && !/Chrome\//.test(ua));
 }
 
-export async function encodeWithWebCodecs(file, clip, caption, onProgress) {
+export async function encodeWithWebCodecs(file, clip, caption, timedCaptions, onProgress) {
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   let bitmap;
+  let currentCue;
   try {
     const videoTrack = await input.getPrimaryVideoTrack();
-    const audioTrack = await input.getPrimaryAudioTrack();
+    const audioTrack = await readPreferredAudioTrack(input);
     const videoOptions = { width, height, frameRate, bitrate: videoBitrate };
     const hardware = await canEncodeVideo("avc", { ...videoOptions, hardwareAcceleration: "prefer-hardware" });
     if (!videoTrack || !audioTrack || (!hardware && !await canEncodeVideo("avc", videoOptions))) {
@@ -41,10 +44,10 @@ export async function encodeWithWebCodecs(file, clip, caption, onProgress) {
     const conversion = await Conversion.init({
       input,
       output: new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target }),
-      tracks: "primary",
+      tracks: "all",
       trim: { start: clip.start, end: clip.end },
       tags: {},
-      video: {
+      video: track => track === videoTrack ? {
         codec: "avc",
         bitrate: videoBitrate,
         frameRate,
@@ -52,7 +55,15 @@ export async function encodeWithWebCodecs(file, clip, caption, onProgress) {
         forceTranscode: true,
         processedWidth: width,
         processedHeight: height,
-        process(sample) {
+        async process(sample) {
+          if (timedCaptions.length) {
+            const cue = activeCue(timedCaptions, sample.timestamp);
+            if (cue !== currentCue) {
+              bitmap?.close();
+              bitmap = cue ? await createImageBitmap(cue.image) : null;
+              currentCue = cue;
+            }
+          }
           drawLayout(canvas, sample.displayWidth, sample.displayHeight, clip, (...rect) => sample.draw(context, ...rect));
           if (bitmap) context.drawImage(bitmap, 0, 0);
           const timing = { timestamp: sample.microsecondTimestamp, duration: sample.microsecondDuration };
@@ -65,8 +76,10 @@ export async function encodeWithWebCodecs(file, clip, caption, onProgress) {
             ...timing,
           }));
         },
-      },
-      audio: { codec: "aac", bitrate: audioBitrate, sampleRate: 48000, numberOfChannels: 2, forceTranscode: true },
+      } : { discard: true },
+      audio: track => track === audioTrack
+        ? { codec: "aac", bitrate: audioBitrate, sampleRate: 48000, numberOfChannels: 2, forceTranscode: true }
+        : { discard: true },
       showWarnings: false,
     });
     if (!conversion.isValid || !conversion.utilizedTracks.includes(videoTrack) || !conversion.utilizedTracks.includes(audioTrack)) {

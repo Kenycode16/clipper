@@ -1,3 +1,5 @@
+import { captionAt, captionDirection } from "./captions.mjs";
+
 export function framingAxis(sourceWidth, sourceHeight, width, height) {
   const difference = sourceWidth * height - sourceHeight * width;
   return difference > 0 ? "horizontal" : difference < 0 ? "vertical" : null;
@@ -86,20 +88,31 @@ export function drawCaption(canvas, caption, captionStyle = "outline") {
   const ctx = canvas.getContext("2d");
   if (!caption.trim()) return;
 
-  const font = Math.round(width * 0.057);
-  ctx.font = `800 ${font}px system-ui, sans-serif`;
+  ctx.direction = captionDirection(caption);
+  let font = Math.max(1, Math.round(width * 0.057));
+  const setFont = () => {
+    ctx.font = `800 ${font}px system-ui, "Noto Sans Arabic", "Segoe UI", "DejaVu Sans", Arial, sans-serif`;
+  };
+  setFont();
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.lineJoin = "round";
-  ctx.lineWidth = font * 0.17;
   ctx.strokeStyle = "#11121a";
-  const spacing = font * 1.25;
   const lastBaseline = height * 0.77;
   const fits = text => ctx.measureText(text).width <= width * 0.8;
   let lines = wrapCaption(caption, fits);
-  if (lastBaseline - (lines.length - 1) * spacing - font * 0.75 < height * 0.1) {
-    lines = wrapCaption(caption.replace(/\n/g, " "), fits);
+  const fitsVertically = () => font * ((lines.length - 1) * 1.25 + 0.75) <= lastBaseline - height * 0.1;
+  if (!fitsVertically()) {
+    const reflowed = caption.replace(/\n/g, " ");
+    lines = wrapCaption(reflowed, fits);
+    while (!fitsVertically() && font > 1) {
+      font = Math.floor(font * 0.9);
+      setFont();
+      lines = wrapCaption(reflowed, fits);
+    }
   }
+  ctx.lineWidth = font * 0.17;
+  const spacing = font * 1.25;
   const firstBaseline = lastBaseline - (lines.length - 1) * spacing;
   if (captionStyle === "box") {
     const boxWidth = Math.max(...lines.map(text => ctx.measureText(text).width)) + font;
@@ -118,7 +131,7 @@ export function drawFrame(canvas, video, clip) {
   const ctx = canvas.getContext("2d");
   if (video.readyState < 2) return;
   drawLayout(canvas, video.videoWidth, video.videoHeight, clip, (...rect) => ctx.drawImage(video, ...rect));
-  drawCaption(canvas, clip.caption, clip.captionStyle);
+  drawCaption(canvas, captionAt(clip, video.currentTime), clip.captionStyle);
 }
 
 function waitForVideo(video, event) {
