@@ -1,15 +1,33 @@
+import json
 import unittest
 from datetime import datetime
-from unittest.mock import patch
+from threading import Event
+from time import monotonic
+from unittest.mock import Mock, patch
 
-from chat_replay import chat_spikes, fetch_chat_replay, kick_window, twitch_window
-from channels import TwitchBaseIE, YoutubeDL
+from curl_cffi import CurlOpt
+
+from channels import MAX_RESPONSE_BYTES, TwitchBaseIE, YoutubeDL, requests
+from chat_replay import (
+    ReplayBudget, ReplayBusy, ReplayDeadlineExceeded, ReplaySession, chat_spikes, fetch_chat_replay,
+    kick_window, replay_json, twitch_window,
+)
+
+TWITCH_URL = "https://www.twitch.tv/videos/12345"
+KICK_ID = "ccc6eadf-b085-439b-8a69-9897830a348d"
+KICK_URL = f"https://kick.com/xqc/videos/{KICK_ID}"
 
 
 def comment(id, second, *fragments):
     return {"cursor": str(id), "node": {
         "id": id, "contentOffsetSeconds": second, "message": {"fragments": fragments},
     }}
+
+
+def upstream_response(body=None, status=200):
+    response = Mock(status_code=status)
+    response.iter_content.return_value = [json.dumps(body).encode()]
+    return response
 
 
 class ChatReplayTests(unittest.TestCase):
@@ -21,13 +39,103 @@ class ChatReplayTests(unittest.TestCase):
         }}}}
 
         with patch("chat_replay.YoutubeDL", wraps=YoutubeDL) as downloader, \
-                patch("chat_replay.replay_json", return_value=page) as fetch:
-            replay = fetch_chat_replay("https://www.twitch.tv/videos/123", [15])
+                patch.dict("chat_replay.UPSTREAM_BUDGETS", twitch=ReplayBudget()), \
+                patch.object(requests.Session, "request", return_value=upstream_response(page)) as fetch:
+            replay = fetch_chat_replay(TWITCH_URL, [15])
 
         self.assertEqual(replay, {"available": True, "spikes": []})
         downloader.assert_called_once_with(auto_init=False)
         fetch.assert_called_once()
         self.assertEqual(fetch.call_args.kwargs["headers"], {"Client-ID": client_id})
+
+    def test_twitch_pagination_shares_a_budget_across_replays(self):
+        page = {"data": {"video": {"comments": {
+            "edges": [comment(1, 10, {"text": "POG"})], "pageInfo": {"hasNextPage": True},
+        }}}}
+        with patch.dict("chat_replay.UPSTREAM_BUDGETS", twitch=ReplayBudget(limit=3)), \
+                patch.object(requests.Session, "request", side_effect=lambda **_: upstream_response(page)) as fetch:
+            self.assertEqual(fetch_chat_replay(TWITCH_URL, [20]), {"available": True, "spikes": []})
+            self.assertEqual(fetch.call_count, 3)
+            with self.assertRaises(ReplayBusy):
+                fetch_chat_replay(TWITCH_URL, [20])
+            self.assertEqual(fetch.call_count, 3)
+
+    def test_kick_metadata_and_message_requests_use_one_budget(self):
+        responses = [
+            upstream_response({"slug": "xqc", "id": 668}),
+            upstream_response({"data": {"id": KICK_ID, "status": "public", "is_live": False,
+                                        "start_time": "2026-12-09T23:55:14Z", "duration": 120}}),
+            upstream_response({"data": {"messages": []}}),
+        ]
+        with patch.dict("chat_replay.UPSTREAM_BUDGETS", kick=ReplayBudget(limit=3)), \
+                patch.object(requests.Session, "request", side_effect=responses) as fetch:
+            with self.assertRaises(ReplayBusy):
+                fetch_chat_replay(KICK_URL, [20])
+            self.assertEqual(fetch.call_count, 3)
+            self.assertTrue(fetch.call_args.kwargs["url"].endswith("/668/messages"))
+
+    def test_provider_backoff_stops_replays_and_expires_without_blocking_other_provider(self):
+        limited = upstream_response(status=429)
+        not_found = upstream_response(status=404)
+        now = 100
+        with patch("chat_replay.monotonic", side_effect=lambda: now), \
+                patch.dict("chat_replay.UPSTREAM_BUDGETS", twitch=ReplayBudget(), kick=ReplayBudget()), \
+                patch.object(requests.Session, "request", side_effect=[limited, not_found, not_found]) as fetch:
+            with self.assertRaises(ReplayBusy):
+                fetch_chat_replay(TWITCH_URL, [20])
+            limited.close.assert_called_once_with()
+            with self.assertRaises(ReplayBusy):
+                fetch_chat_replay(TWITCH_URL, [20])
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(fetch_chat_replay(KICK_URL, [20]), {"available": False, "spikes": []})
+            now += 60
+            self.assertEqual(fetch_chat_replay(TWITCH_URL, [20]), {"available": False, "spikes": []})
+            self.assertEqual(fetch.call_count, 3)
+
+    def test_streaming_transfer_is_capped_by_overall_replay_deadline(self):
+        now = 100
+        timeouts = []
+
+        def request(session, **options):
+            self.assertTrue(options["stream"])
+            self.assertFalse(options["allow_redirects"])
+            timeouts.append(session.curl_options[CurlOpt.TIMEOUT_MS])
+            return upstream_response({})
+
+        with patch("chat_replay.monotonic", side_effect=lambda: now), \
+                patch.object(requests.Session, "request", autospec=True, side_effect=request), \
+                ReplaySession(ReplayBudget(), 120, Event()) as session:
+            replay_json(session, TWITCH_URL, method="POST")
+            now = 119.5
+            replay_json(session, TWITCH_URL, method="POST")
+            now = 120
+            with self.assertRaises(ReplayDeadlineExceeded):
+                replay_json(session, TWITCH_URL, method="POST")
+        self.assertEqual(timeouts, [3000, 500])
+
+    def test_replay_cannot_complete_after_the_overall_deadline(self):
+        now = 100
+
+        def request(**_):
+            nonlocal now
+            now += 20
+            return upstream_response(status=404)
+
+        with patch("chat_replay.monotonic", side_effect=lambda: now), \
+                patch.dict("chat_replay.UPSTREAM_BUDGETS", twitch=ReplayBudget()), \
+                patch.object(requests.Session, "request", side_effect=request) as fetch:
+            with self.assertRaises(ReplayDeadlineExceeded):
+                fetch_chat_replay(TWITCH_URL, [20])
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_replay_retains_streamed_response_size_cap(self):
+        response = upstream_response({})
+        response.iter_content.return_value = [b" " * MAX_RESPONSE_BYTES, b" "]
+        with patch.object(requests.Session, "request", return_value=response), \
+                ReplaySession(ReplayBudget(), monotonic() + 20, Event()) as session:
+            with self.assertRaisesRegex(ValueError, "response was too large"):
+                replay_json(session, TWITCH_URL, method="POST")
+        response.close.assert_called_once_with()
 
     def test_twitch_follows_cursor_and_filters_to_window(self):
         def page(edges):
