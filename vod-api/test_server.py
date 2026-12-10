@@ -648,6 +648,34 @@ class ImportTests(unittest.TestCase):
         self.addCleanup(self.client.delete, path, headers=self.alice_headers)
         self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
 
+    def test_watcher_reuses_catalog_job_before_and_after_expiry(self):
+        watcher = self.app.extensions["channel_watcher"]
+        queue = self.app.extensions["import_queue"]
+        for headers in (self.alice_headers, self.bob_headers):
+            response = self.client.post("/v1/channels", headers=headers, json={"channel": "https://twitch.tv/test"})
+            self.assertEqual(response.status_code, 201)
+        archive = Archive("12345", "new", self.now + 1, "New stream", TWITCH_URL)
+        self.now += 2
+        jobs = []
+        for headers in (self.alice_headers, self.bob_headers):
+            result = self.client.post("/v1/imports", headers=headers, json={"url": TWITCH_URL, "reuse": True})
+            self.assertEqual(result.status_code, 202)
+            jobs.append(result.json["id"])
+        self.allowed_to_download.set()
+        for headers, job in zip((self.alice_headers, self.bob_headers), jobs):
+            self.expect(lambda: self.client.get(f"/v1/imports/{job}", headers=headers).json["state"] == "ready")
+        queue._expire(jobs[1])
+        watcher.discover = lambda *_: Snapshot(None, [archive])
+        watcher.tick()
+        watcher.tick()
+        for headers, job, status in zip((self.alice_headers, self.bob_headers), jobs, ("ready", "completed")):
+            history = self.client.get("/v1/imports?automatic=1", headers=headers).json["imports"]
+            self.assertEqual([(row["id"], row["status"], row["auto_title"]) for row in history],
+                             [(job, status, "New stream")])
+            all_jobs = self.client.get("/v1/imports", headers=headers).json["imports"]
+            self.assertEqual([row["id"] for row in all_jobs], [job])
+        self.assertTrue(queue.jobs[jobs[0]].automatic)
+
     def test_automatic_history_filters_manual_imports_before_the_limit(self):
         store = self.app.extensions["account_store"]
         owner = store.authenticate_session(self.alice_token)["id"]

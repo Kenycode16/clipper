@@ -270,11 +270,23 @@ class ImportQueue:
 
     def start(self, owner_id, url, filename, *, archive_id=None, reuse=False):
         with self.lock:
-            if reuse:
-                for job in self.jobs.values():
-                    if (job.owner_id == owner_id and job.filename == filename
-                            and job.state in ("ready", "fetching") and not job.canceled.is_set()):
-                        return job.id, None
+            if reuse or archive_id is not None:
+                existing = next((job for job in self.jobs.values()
+                                 if job.owner_id == owner_id and job.filename == filename
+                                 and job.state in ("ready", "fetching") and not job.canceled.is_set()), None)
+                if archive_id is not None:
+                    job_id = self.store.reuse_archive_import(
+                        archive_id, owner_id, filename, existing.id if existing else None,
+                    )
+                    if existing and not existing.automatic:
+                        existing.automatic = True
+                        if existing.expiry:
+                            existing.expiry.cancel()
+                            self._schedule_expiry_locked(existing, self.auto_retention)
+                    if job_id:
+                        return job_id, None
+                elif existing:
+                    return existing.id, None
             active_user = self._active_count_locked(owner_id)
             if active_user >= self.max_user_concurrent:
                 return None, (

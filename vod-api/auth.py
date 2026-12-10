@@ -465,6 +465,27 @@ class AccountStore:
                     (status, int(bytes_size), now, error, job_id),
                 )
 
+    def reuse_archive_import(self, archive_id, user_id, filename, active_job_id):
+        with self.lock, self._connect() as conn:
+            job_id = active_job_id
+            if job_id is None:
+                prior = conn.execute(
+                    "SELECT id FROM import_usage WHERE user_id = ? AND filename = ? "
+                    "AND status IN ('ready', 'completed') ORDER BY updated_at DESC LIMIT 1",
+                    (user_id, filename),
+                ).fetchone()
+                if not prior:
+                    return None
+                job_id = prior["id"]
+                conn.execute("UPDATE import_usage SET status = 'completed' WHERE id = ?", (job_id,))
+            conn.execute(
+                "UPDATE import_usage SET auto_title = COALESCE(auto_title, "
+                "(SELECT title FROM channel_archives WHERE id = ?)) WHERE id = ?",
+                (archive_id, job_id),
+            )
+            conn.execute("UPDATE channel_archives SET status = 'started', job_id = ? WHERE id = ?", (job_id, archive_id))
+            return job_id
+
     def fail_interrupted_imports(self, sizes):
         now = self._now()
         with self.lock, self._connect() as conn:
