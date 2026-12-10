@@ -5,6 +5,8 @@ primary_region = "iad"
   dockerfile = "vod-api/Dockerfile"
 
 [env]
+  VOD_ALLOWED_ORIGINS = "https://kenycode16.github.io"
+  VOD_ENFORCE_EGRESS = "1"
   VOD_WORK_DIR = "/var/lib/clipper-vod"
 
 [[mounts]]

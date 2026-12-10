@@ -1,5 +1,7 @@
 *
 !vod-api/
 !vod-api/Dockerfile
+!vod-api/egress.nft
+!vod-api/entrypoint.sh
 !vod-api/requirements.txt
 !vod-api/server.py

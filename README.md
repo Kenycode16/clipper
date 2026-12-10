@@ -37,9 +37,9 @@ fly secrets set --app YOUR_APP_NAME VOD_API_KEY="$VOD_API_KEY"
 fly deploy --app YOUR_APP_NAME --ha=false
 ```
 
-Use `https://YOUR_APP_NAME.fly.dev` in the editor. Keep the single machine running during imports.
+Use `https://YOUR_APP_NAME.fly.dev` in the editor. Keep the single machine running during imports. On Fly the container installs IPv4/IPv6 egress filtering before starting the unprivileged server. It rejects outbound connections to non-public destinations, except DNS to Fly's resolver. If the firewall cannot be installed, the server does not start.
 
-**Render:** Create a Blueprint from this repository. The included `render.yaml` creates a Docker web service, a generated `VOD_API_KEY`, and a 30 GB persistent disk on a paid plan. Use the web service's HTTPS URL and copy the generated key from its environment settings.
+**Render:** The included `render.yaml` creates a Docker web service, a generated `VOD_API_KEY`, and a 30 GB persistent disk on a paid plan. Before exposing it publicly, configure equivalent non-public egress filtering for that deployment; the Fly DNS exception is specific to Fly. Use the web service's HTTPS URL and copy the generated key from its environment settings.
 
 Both hosts can check `/healthz` without the key. The scratch directory is set via `VOD_WORK_DIR`. The default disk budget (`VOD_MAX_BYTES`) is 24 GiB: the server caps individual downloader files at this size and samples aggregate scratch usage (including temporary and remuxed files). Use a dedicated scratch volume and leave headroom for writes between samples. The fetch timeout (`VOD_TIMEOUT`) defaults to 10,800 seconds. One client can download the finished file at a time; expiry (`VOD_RETENTION`, default 1,800 seconds) or cancellation ends any active transfer and releases the scratch files.
 
