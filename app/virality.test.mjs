@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { momentScore, rankMoments } from "./moments.mjs";
-import { analyzeSpeech, fetchReplaySpikes, fuseCandidates, refineBounds, replayAnchors } from "./virality.mjs";
+import { analyzeSpeech, audioCandidates, fetchReplaySpikes, fuseCandidates, refineBounds, replayAnchors } from "./virality.mjs";
 
 const audio = [
   { time: 40, start: 28, end: 58, features: { spike: 0.8, sustain: 0.2 } },
@@ -44,6 +44,21 @@ test("uses only cues near the peak and tightens to onset and decay within clip l
     (({ start, end }) => [start, end])(refineBounds({ time: 4, chat: { time: 4, end: 8 } }, [], 5, 15)),
     [0, 5],
   );
+});
+
+test("trimmed suggestions don't score sustained loudness outside their new bounds", () => {
+  const levels = Array.from({ length: 240 }, (_, i) => {
+    const time = i / 2 + 0.25;
+    return { time, rms: time > 39 && time < 41 ? 0.8 : time > 52 && time < 58 ? 0.15 : 0.02 };
+  });
+  const [candidate] = audioCandidates(levels, 120, 30);
+  const [fused] = fuseCandidates([candidate], [{ time: 40, end: 41, strength: 1 }], 120, 30);
+  const trimmed = refineBounds(fused, levels, 120, 30);
+  assert.equal(fused.features.sustain, 1);
+  assert.ok(trimmed.end < 52);
+  assert.equal(trimmed.features.sustain, 1 / 3);
+  assert.equal(trimmed.features.chat, 1);
+  assert.ok(!momentScore(trimmed.features).reasons.includes("Sustained hype"));
 });
 
 test("uses authenticated, bounded requests and rejects invalid spike values", async () => {

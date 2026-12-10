@@ -96,5 +96,11 @@ export function refineBounds(moment, levels, duration, targetLength) {
   const decay = Math.max(moment.time, active.at(-1)?.time ?? 0, moment.chat?.end ?? 0, moment.speech?.end ?? 0);
   const start = Math.max(0, Math.min(onset - 1.5, duration - minLength));
   const end = Math.max(start + minLength, Math.min(duration, start + maxLength, decay + 1.5));
-  return { ...moment, start: round(start), end: Math.min(duration, round(end)) };
+  const refined = { ...moment, start: round(start), end: Math.min(duration, round(end)) };
+  if (Number.isFinite(moment.sustained)) {
+    const trimmedPeak = moment.time < refined.start || moment.time >= refined.end;
+    const features = audioFeatures(levels, trimmedPeak ? { ...refined, sustained: refined.background } : refined);
+    refined.features = { ...moment.features, ...features };
+  }
+  return refined;
 }
