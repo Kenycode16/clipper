@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { openHlsFrameSampler } from "./hls-analysis.mjs";
 import { momentScore, rankMoments } from "./moments.mjs";
-import { analyzeSpeech, audioCandidates, fetchReplaySpikes, fuseCandidates, refineBounds, replayAnchors } from "./virality.mjs";
+import { analyzeSpeech, audioCandidates, fetchReplaySpikes, fuseCandidates, refineBounds, replayAnchors, sampleStreamHighlights } from "./virality.mjs";
 
 const audio = [
   { time: 40, start: 28, end: 58, features: { spike: 0.8, sustain: 0.2 } },
@@ -84,4 +85,51 @@ test("uses authenticated, bounded requests and rejects invalid spike values", as
     return Response.json({ available: true, spikes: [valid, { ...valid, end: 0 }, { ...valid, strength: 2 }] });
   } });
   assert.deepEqual(data, { available: true, spikes: [valid] });
+});
+
+test("tries the dedicated rendition first, falls back on failure, and leaves frame sampling on preview", async () => {
+  const signal = new AbortController().signal;
+  const calls = [];
+  const playlistUrl = "https://cdn.example/preview.m3u8";
+  const scanPlaylistUrl = "https://cdn.example/audio.m3u8";
+  const source = { playlistUrl, scanPlaylistUrl, fetcher: async url => {
+    calls.push(String(url));
+    return new Response(null, { status: 404 });
+  } };
+
+  const result = await sampleStreamHighlights(source, 20, 20, async () => null, undefined, signal);
+  assert.deepEqual(calls, [scanPlaylistUrl, playlistUrl]);
+  assert.ok(result.audioError);
+  assert.deepEqual(result.levels, []);
+
+  await assert.rejects(openHlsFrameSampler(source, 20, signal));
+  assert.deepEqual(calls, [scanPlaylistUrl, playlistUrl, playlistUrl]);
+});
+
+test("reads only preview audio when there is no separate rendition", async () => {
+  const signal = new AbortController().signal;
+  const calls = [];
+  const playlistUrl = "https://cdn.example/preview.m3u8";
+  const source = { playlistUrl, fetcher: async url => {
+    calls.push(String(url));
+    return new Response(null, { status: 404 });
+  } };
+
+  const result = await sampleStreamHighlights(source, 20, 20, async () => null, undefined, signal);
+  assert.deepEqual(calls, [playlistUrl]);
+  assert.ok(result.audioError);
+});
+
+test("does not start a preview fallback after an audio scan is canceled", async () => {
+  const controller = new AbortController();
+  const calls = [];
+  const scanPlaylistUrl = "https://cdn.example/audio.m3u8";
+  const source = { playlistUrl: "https://cdn.example/preview.m3u8", scanPlaylistUrl, fetcher: async url => {
+    calls.push(String(url));
+    controller.abort();
+    return new Response(null, { status: 404 });
+  } };
+
+  await assert.rejects(sampleStreamHighlights(source, 20, 20, async () => null, undefined, controller.signal), { name: "AbortError" });
+  assert.deepEqual(calls, [scanPlaylistUrl]);
 });

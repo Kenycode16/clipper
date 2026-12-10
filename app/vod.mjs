@@ -116,6 +116,10 @@ export async function openVodStream(vod, api, key, { signal, fetcher = fetch, im
   }
   const direct = await probe(preview.direct, { fetcher, signal });
   signal.throwIfAborted();
+  const scanDirect = hlsUrl(data?.scan?.url, api);
+  const scanProxy = hlsUrl(data?.scan?.proxy, api);
+  const scanPlaylistUrl = scanDirect === preview.direct ? undefined
+    : (direct && scanDirect) || (scanProxy?.startsWith(`${api}/v1/hls/`) ? scanProxy : undefined);
   return {
     ...source,
     id: data.id,
@@ -127,6 +131,7 @@ export async function openVodStream(vod, api, key, { signal, fetcher = fetch, im
     usage: data.usage,
     playlistUrl: direct ? preview.direct : preview.proxy,
     proxyUrl: preview.proxy,
+    scanPlaylistUrl,
   };
 }
 

@@ -23,10 +23,17 @@ export function replayAnchors(moments, duration) {
 export async function sampleStreamHighlights(source, duration, length, getReplay, onProgress, signal) {
   const { hlsAudioWindows, scanHlsAudio } = await import("./hls-analysis.mjs");
   const replay = await getReplay(replayAnchors([], duration));
+  const windows = hlsAudioWindows(replay?.spikes ?? [], duration);
   let levels = [];
   let audioError;
   try {
-    levels = await scanHlsAudio(source, hlsAudioWindows(replay?.spikes ?? [], duration), onProgress, signal);
+    if (source.scanPlaylistUrl && source.scanPlaylistUrl !== source.playlistUrl) {
+      levels = await scanHlsAudio({ ...source, playlistUrl: source.scanPlaylistUrl }, windows, onProgress, signal).catch(() => {
+        signal.throwIfAborted();
+        return [];
+      });
+    }
+    if (!levels.length) levels = await scanHlsAudio(source, windows, onProgress, signal);
   } catch (error) {
     signal.throwIfAborted();
     audioError = error;
