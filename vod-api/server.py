@@ -26,7 +26,7 @@ from auth import (
     build_return_url,
     is_allowed_return_to,
 )
-from channels import ChannelWatcher, discover_channel, parse_channel
+from channels import ChannelNotFound, ChannelWatcher, discover_channel, parse_channel
 from chat_replay import MAX_ANCHORS, MAX_OFFSET, fetch_chat_replay
 from transcription import LANGUAGES, MAX_SECONDS, MAX_WAV_BYTES, WhisperASR, model_settings, read_wav, timed_segments
 
@@ -179,6 +179,7 @@ class ImportJob:
     delivery_wait_until: float = 0
     stream: "MediaStream | None" = None
     automatic: bool = False
+    shared: bool = False
 
     def report_bytes(self, size):
         self.peak_bytes = max(self.peak_bytes, size)
@@ -269,8 +270,29 @@ class ImportQueue:
             window_seconds=self.usage_window,
         )
 
-    def start(self, owner_id, url, filename, *, archive_id=None):
+    def start(self, owner_id, url, filename, *, archive_id=None, reuse=False):
         with self.lock:
+            if reuse or archive_id is not None:
+                existing = next((job for job in self.jobs.values()
+                                 if job.owner_id == owner_id and job.filename == filename
+                                 and job.state in ("ready", "fetching") and not job.canceled.is_set()), None)
+                if archive_id is not None:
+                    job_id = self.store.reuse_archive_import(
+                        archive_id, owner_id, filename, existing.id if existing else None,
+                    )
+                    if existing and not existing.automatic:
+                        existing.automatic = True
+                        existing.shared = True
+                        if existing.expiry:
+                            existing.expiry.cancel()
+                            self._schedule_expiry_locked(existing, self.auto_retention)
+                    if job_id:
+                        return job_id, None
+                elif existing:
+                    existing.shared = True
+                    if existing.state == "ready":
+                        existing.delivery_wait_until = time.monotonic() + self.retention
+                    return existing.id, None
             active_user = self._active_count_locked(owner_id)
             if active_user >= self.max_user_concurrent:
                 return None, (
@@ -408,6 +430,8 @@ class ImportQueue:
             job = self.jobs.get(job_id)
             if not job or job.owner_id != owner_id:
                 return False
+            if job.shared:
+                return True
             if job.state == "fetching":
                 job.canceled.set()
                 self.store.record_import_update(job.id, "canceled")
@@ -442,13 +466,18 @@ class ImportQueue:
             if not path.is_file():
                 return None
             stream = None
-            if not head and (job.stream is None or job.stream.file.closed):
-                if len(self.deliveries) >= MAX_ACTIVE_DELIVERIES:
-                    job.delivery_wait_until = time.monotonic() + self.retention
-                    raise DeliveryBusy
-                stream = job.stream = MediaStream(path.open("rb"))
-                self.deliveries.add(stream)
-                job.delivery_wait_until = 0
+            if not head:
+                if job.stream is not None and not job.stream.file.closed:
+                    if job.shared:
+                        job.delivery_wait_until = time.monotonic() + self.retention
+                else:
+                    if len(self.deliveries) >= MAX_ACTIVE_DELIVERIES:
+                        job.delivery_wait_until = time.monotonic() + self.retention
+                        raise DeliveryBusy
+                    stream = job.stream = MediaStream(path.open("rb"))
+                    self.deliveries.add(stream)
+                    if not job.shared:
+                        job.delivery_wait_until = 0
             return stream, job.filename, path.stat().st_size
 
     def release_delivery(self, stream):
@@ -511,8 +540,8 @@ def _extract_bearer_token(header_value):
     return token or None
 
 
-def create_app(config=None, downloader=None, oauth_client=None, clock=time.time, asr=None, channel_discovery=None,
-               chat_replay=fetch_chat_replay):
+def create_app(config=None, downloader=None, oauth_client=None, clock=time.time, asr=None,
+               channel_discovery=None, chat_replay=fetch_chat_replay, channel_catalog=None):
     app = Flask(__name__)
     app.config.from_mapping(
         MAX_CONTENT_LENGTH=4096,
@@ -550,6 +579,8 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
     speech = asr if asr is not None else WhisperASR(str(work_dir / "asr-models"))
     speech_slot = Lock()
     speech_limiter = RateLimiter(limit=6, window_seconds=60, clock=clock)
+    catalog_limiter = RateLimiter(limit=30, window_seconds=60, clock=clock)
+    catalog_slot = Lock()
     chat_slot = Lock()
     chat_limiter = RateLimiter(limit=3, window_seconds=60, clock=clock)
     store = AccountStore(
@@ -792,6 +823,46 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
     def list_channels():
         return {"channels": store.list_channels(g.user["id"])}
 
+    @app.get("/v1/channels/<channel_id>/vods")
+    def channel_vods(channel_id):
+        owner = g.user["id"]
+        channel = store.get_channel(owner, channel_id)
+        if not channel:
+            return {"error": "This channel is not linked to your account."}, 404
+        platform = channel["platform"]
+        cursor = request.args.get("cursor")
+        if cursor is not None and not re.fullmatch(
+            r"[0-9]{1,6}" if platform == "kick" else r"[A-Za-z0-9=+/_:|.-]{1,512}", cursor,
+        ):
+            return {"error": "Invalid VOD page."}, 400
+        if not catalog_limiter.allow(owner) or not catalog_slot.acquire(blocking=False):
+            return {"error": "Too many VOD list requests. Try again shortly."}, 429
+        try:
+            page = (channel_catalog or discover_channel)(platform, channel["handle"], catalog=True, cursor=cursor)
+        except ChannelNotFound:
+            return {"error": "Channel not found on the streaming platform."}, 404
+        except Exception:
+            LOG.warning("Could not list %s channel archives", platform)
+            return {"error": "Couldn’t load this channel’s VODs. Try again shortly."}, 502
+        finally:
+            catalog_slot.release()
+        states = store.vod_states(owner, platform, [vod.id for vod in page.archives])
+        return {"vods": [{
+            "id": vod.id, "url": vod.url, "title": vod.title[:250], "date": vod.started_at,
+            "duration": vod.duration, "thumbnail": vod.thumbnail, "status": states[vod.id],
+        } for vod in page.archives], "next_cursor": page.next_cursor}
+
+    @app.post("/v1/vod-completion")
+    def vod_completion():
+        body = request.get_json(silent=True)
+        vod = parse_vod_url(body.get("url")) if isinstance(body, dict) else None
+        if not vod or not isinstance(body.get("done"), bool):
+            return {"error": "Provide a public Twitch or Kick VOD and a Done status."}, 400
+        platform, vod_id = vod[1].removesuffix(".mp4").split("-", 1)
+        owner = g.user["id"]
+        store.set_vod_done(owner, platform, vod_id, body["done"])
+        return {"status": store.vod_states(owner, platform, [vod_id])[vod_id]}
+
     @app.post("/v1/channels")
     def link_channel():
         if app.config["VOD_CHANNEL_POLL_INTERVAL"] <= 0:
@@ -818,7 +889,7 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
         vod = parse_vod_url(body.get("url")) if isinstance(body, dict) else None
         if not vod:
             return {"error": "Paste a public Twitch or Kick VOD link, not a channel, clip, or live stream."}, 400
-        job_id, err = queue.start(g.user["id"], *vod)
+        job_id, err = queue.start(g.user["id"], *vod, reuse=body.get("reuse") is True)
         if err:
             message, code = err
             payload = {"error": message}
@@ -863,7 +934,7 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
             return {"error": "This VOD is not ready or has expired."}, 404
         stream, filename, size = media
         if not head and stream is None:
-            return {"error": "This VOD is already being downloaded."}, 409
+            return {"code": "recording_busy", "error": "This VOD is already being downloaded."}, 409
         response = Response(stream, mimetype="video/mp4")
         if stream is not None:
             response.call_on_close(lambda: queue.release_delivery(stream))

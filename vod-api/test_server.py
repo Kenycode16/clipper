@@ -435,6 +435,7 @@ class ImportTests(unittest.TestCase):
             downloader=self.download,
             oauth_client=FakeGoogleOAuth(),
             clock=lambda: self.now,
+            channel_catalog=lambda *args, **kwargs: self.channel_catalog(*args, **kwargs),
             chat_replay=lambda url, anchors: {"available": url == TWITCH_URL and anchors == [60], "spikes": []},
         )
         self.client = self.app.test_client()
@@ -509,6 +510,79 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(self.client.delete(f"/v1/channels/{channel_id}", headers=self.bob_headers).status_code, 404)
         self.assertEqual(self.client.delete(f"/v1/channels/{channel_id}", headers=self.alice_headers).status_code, 204)
 
+    def test_channel_vods_paginate_and_done_survives_expiry_without_leaking_to_other_accounts(self):
+        first = Archive("12345", "old", self.now, "First VOD", TWITCH_URL, 42, "https://static-cdn.jtvnw.net/v.jpg")
+        second = Archive("54321", "new", self.now, "Second VOD", "https://www.twitch.tv/videos/54321")
+        seen = []
+        cursor_token = "2942368039|179904|2026-11-27T17:06:16Z|23200"
+
+        def discover(platform, handle, *, catalog, cursor):
+            seen.append((platform, handle, catalog, cursor))
+            return Snapshot(None, [second] if cursor else [first], None if cursor else cursor_token)
+
+        with patch.object(self, "channel_catalog", discover, create=True):
+            def link(headers):
+                return self.client.post("/v1/channels", headers=headers, json={"channel": "https://twitch.tv/test"}).json["id"]
+
+            path = f"/v1/channels/{link(self.alice_headers)}/vods"
+            self.assertEqual(self.client.get(path).status_code, 401)
+            self.assertEqual(self.client.get(path, headers=self.bob_headers).status_code, 404)
+            self.assertEqual(self.client.get(path, query_string={"cursor": "bad cursor"}, headers=self.alice_headers).status_code, 400)
+            page = self.client.get(path, headers=self.alice_headers).json
+            self.assertEqual(page["vods"], [{
+                "id": first.id, "title": first.title, "url": first.url, "date": first.started_at,
+                "duration": 42, "thumbnail": first.thumbnail, "status": "new",
+            }])
+            self.assertEqual(page["next_cursor"], cursor_token)
+            completion = self.client.post("/v1/vod-completion", headers=self.alice_headers, json={
+                "url": second.url, "done": True,
+            })
+            self.assertEqual(completion.json["status"], "done")
+            next_page = self.client.get(path, query_string={"cursor": cursor_token}, headers=self.alice_headers).json
+            self.assertEqual(next_page["vods"][0]["id"], second.id)
+            self.assertEqual(next_page["vods"][0]["status"], "done")
+            self.assertIsNone(next_page["next_cursor"])
+            self.assertEqual(seen, [("twitch", "test", True, None), ("twitch", "test", True, cursor_token)])
+            job, _ = self.start()
+            self.allowed_to_download.set()
+            self.expect(lambda: self.client.get(job, headers=self.alice_headers).json["state"] == "ready")
+            self.assertEqual(self.client.get(path, headers=self.alice_headers).json["vods"][0]["status"], "imported")
+            canonical = "http://twitch.tv/videos/12345/?t=1h"
+            completion = self.client.post("/v1/vod-completion", headers=self.alice_headers, json={"url": canonical, "done": True})
+            self.assertEqual(completion.json["status"], "done")
+            self.app.extensions["import_queue"]._expire(job.rsplit("/", 1)[1])
+            self.assertEqual(self.client.get(job, headers=self.alice_headers).status_code, 404)
+            self.assertEqual(self.client.get(path, headers=self.alice_headers).json["vods"][0]["status"], "done")
+            bob_path = f"/v1/channels/{link(self.bob_headers)}/vods"
+            self.assertEqual(self.client.get(bob_path, headers=self.bob_headers).json["vods"][0]["status"], "new")
+            completion = self.client.post("/v1/vod-completion", headers=self.alice_headers, json={"url": canonical, "done": False})
+            self.assertEqual(completion.json["status"], "imported")
+            self.assertEqual(self.client.get(path, headers=self.alice_headers).json["vods"][0]["status"], "imported")
+
+    def test_vod_completion_rejects_invalid_requests(self):
+        for body in ([], {}, {"url": TWITCH_URL, "done": 1}, {"url": "https://example.com", "done": True}):
+            with self.subTest(body=body):
+                self.assertEqual(self.client.post("/v1/vod-completion", headers=self.alice_headers, json=body).status_code, 400)
+        self.assertEqual(self.client.post("/v1/vod-completion", json={"url": TWITCH_URL, "done": True}).status_code, 401)
+        self.assertEqual(self.client.post("/v1/imports", headers=self.alice_headers, json=[]).status_code, 400)
+
+    def test_catalog_import_reuses_owner_job_before_quotas_without_crossing_accounts(self):
+        path, job_id = self.start()
+        payload = {"url": TWITCH_URL, "reuse": True}
+        response = self.client.post("/v1/imports", headers=self.alice_headers, json=payload)
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json["id"], job_id)
+        self.assertEqual(response.json["usage"]["daily_imports_used"], 1)
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        self.assertEqual(self.client.post("/v1/imports", headers=self.alice_headers, json=payload).json["id"], job_id)
+        response = self.client.post("/v1/imports", headers=self.bob_headers, json=payload)
+        self.assertEqual(response.status_code, 202)
+        self.assertNotEqual(response.json["id"], job_id)
+        bob_path = f"/v1/imports/{response.json['id']}"
+        self.addCleanup(self.client.delete, bob_path, headers=self.bob_headers)
+        self.expect(lambda: self.client.get(bob_path, headers=self.bob_headers).json["state"] == "ready")
+
     def test_automatic_import_baseline_delayed_archive_deduplication_and_playback(self):
         watcher = self.app.extensions["channel_watcher"]
         start = self.now
@@ -559,6 +633,60 @@ class ImportTests(unittest.TestCase):
         video.close()
         self.assertEqual(restored.delete(path.removesuffix("/video"), headers=self.alice_headers).status_code, 204)
 
+    def test_pasted_import_cleanup_keeps_a_job_shared_with_the_catalog(self):
+        path, job = self.start()
+        body = {"url": TWITCH_URL, "reuse": True}
+        self.assertEqual(self.client.post("/v1/imports", json=body, headers=self.alice_headers).json["id"], job)
+        self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).json["state"], "fetching")
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        with self.client.get(f"{path}/video", headers=self.alice_headers, buffered=False) as reading:
+            self.assertEqual(reading.status_code, 200)
+            busy = self.client.get(f"{path}/video", headers=self.alice_headers)
+            self.assertEqual((busy.status_code, busy.json["code"]), (409, "recording_busy"))
+            self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
+            self.assertEqual(reading.data, self.recording)
+        self.assertEqual(self.client.get(f"{path}/video", headers=self.alice_headers).data, self.recording)
+        self.assertEqual(self.client.post("/v1/imports", json=body, headers=self.alice_headers).json["id"], job)
+
+    def test_shared_catalog_open_survives_original_expiry_and_a_busy_reader(self):
+        path, job_id = self.start()
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        queue = self.app.extensions["import_queue"]
+        job = queue.jobs[job_id]
+        first_expiry = time.monotonic() + queue.retention
+        with patch("server.time.monotonic", return_value=first_expiry - 1):
+            receipt = self.client.post("/v1/imports", json={"url": TWITCH_URL, "reuse": True}, headers=self.alice_headers)
+        self.assertEqual(receipt.json["id"], job_id)
+        self.assertEqual(receipt.json["usage"]["daily_imports_used"], 1)
+        video = f"{path}/video"
+        with self.client.get(video, headers=self.alice_headers) as first_tab:
+            self.assertEqual(first_tab.data, self.recording)
+        self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
+        job.expiry.cancel()
+        with patch("server.time.monotonic", return_value=first_expiry):
+            queue._expire(job_id)
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).status_code, 200)
+
+        join_expiry = first_expiry - 1 + queue.retention
+        with self.client.get(video, headers=self.alice_headers, buffered=False) as first_tab:
+            self.assertEqual(first_tab.status_code, 200)
+            with patch("server.time.monotonic", return_value=join_expiry - 1):
+                busy = self.client.get(video, headers=self.alice_headers)
+            self.assertEqual((busy.status_code, busy.json["code"]), (409, "recording_busy"))
+        job.expiry.cancel()
+        with patch("server.time.monotonic", return_value=join_expiry):
+            queue._expire(job_id)
+        with self.client.get(video, headers=self.alice_headers) as catalog_tab:
+            self.assertEqual((catalog_tab.status_code, catalog_tab.data), (200, self.recording))
+
+        job.expiry.cancel()
+        with patch("server.time.monotonic", return_value=join_expiry + queue.retention):
+            queue._expire(job_id)
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).status_code, 404)
+
     def test_first_successful_check_imports_archives_started_after_linking(self):
         watcher = self.app.extensions["channel_watcher"]
         linked_at = self.now
@@ -579,6 +707,34 @@ class ImportTests(unittest.TestCase):
         path = f"/v1/imports/{jobs[0]['id']}"
         self.addCleanup(self.client.delete, path, headers=self.alice_headers)
         self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+
+    def test_watcher_reuses_catalog_job_before_and_after_expiry(self):
+        watcher = self.app.extensions["channel_watcher"]
+        queue = self.app.extensions["import_queue"]
+        for headers in (self.alice_headers, self.bob_headers):
+            response = self.client.post("/v1/channels", headers=headers, json={"channel": "https://twitch.tv/test"})
+            self.assertEqual(response.status_code, 201)
+        archive = Archive("12345", "new", self.now + 1, "New stream", TWITCH_URL)
+        self.now += 2
+        jobs = []
+        for headers in (self.alice_headers, self.bob_headers):
+            result = self.client.post("/v1/imports", headers=headers, json={"url": TWITCH_URL, "reuse": True})
+            self.assertEqual(result.status_code, 202)
+            jobs.append(result.json["id"])
+        self.allowed_to_download.set()
+        for headers, job in zip((self.alice_headers, self.bob_headers), jobs):
+            self.expect(lambda: self.client.get(f"/v1/imports/{job}", headers=headers).json["state"] == "ready")
+        queue._expire(jobs[1])
+        watcher.discover = lambda *_: Snapshot(None, [archive])
+        watcher.tick()
+        watcher.tick()
+        for headers, job, status in zip((self.alice_headers, self.bob_headers), jobs, ("ready", "completed")):
+            history = self.client.get("/v1/imports?automatic=1", headers=headers).json["imports"]
+            self.assertEqual([(row["id"], row["status"], row["auto_title"]) for row in history],
+                             [(job, status, "New stream")])
+            all_jobs = self.client.get("/v1/imports", headers=headers).json["imports"]
+            self.assertEqual([row["id"] for row in all_jobs], [job])
+        self.assertTrue(queue.jobs[jobs[0]].automatic)
 
     def test_automatic_history_filters_manual_imports_before_the_limit(self):
         store = self.app.extensions["account_store"]

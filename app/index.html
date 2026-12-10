@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src https: http://localhost:* http://127.0.0.1:*; media-src blob:; worker-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https://static-cdn.jtvnw.net https://web.kick.com; font-src 'self'; connect-src https: http://localhost:* http://127.0.0.1:*; media-src blob:; worker-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Find highlights in your stream recordings and export vertical clips without uploading your footage.">
@@ -108,6 +108,16 @@
               </div>
             </form>
             <ul id="channel-list" class="vod-list"></ul>
+            <section id="channel-vods" aria-labelledby="channel-vods-title" hidden>
+              <h3 id="channel-vods-title">Channel VODs</h3>
+              <label for="vod-channel-picker">BROWSE A LINKED CHANNEL</label>
+              <select id="vod-channel-picker"></select>
+              <p class="feedback">Opening a VOD for clipping marks it Done. You can undo that here.</p>
+              <p id="channel-vods-status" class="feedback" role="status"></p>
+              <button type="button" id="channel-vods-cancel" class="button small" hidden>Stop waiting</button>
+              <ul id="channel-vod-list" class="vod-list"></ul>
+              <button type="button" id="channel-vods-more" class="button small" hidden>Load more VODs</button>
+            </section>
             <div class="vod-library-heading">
               <h3>Automatic VOD imports</h3>
               <button id="vod-refresh" class="button small" type="button">Refresh</button>

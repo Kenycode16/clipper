@@ -88,6 +88,12 @@ h2 { font: 700 24px/1 'Barlow Condensed', Impact, sans-serif; letter-spacing: .0
 .vod-list li .button { flex-shrink: 0; }
 .vod-list small { display: block; color: var(--muted); }
 .vod-list a { color: var(--accent); }
+#channel-vods { margin-top: 14px; }
+#channel-vods label, #channel-vods-more, #channel-vods-cancel { margin-top: 8px; }
+.channel-vod-info { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.channel-vod-thumb { width: 64px; aspect-ratio: 16 / 9; object-fit: cover; background: var(--line); flex-shrink: 0; }
+.channel-vod-actions { display: grid; gap: 4px; flex-shrink: 0; }
+.vod-list [data-vod-status="done"] { color: var(--accent); }
 .scan-row { display: grid; grid-template-columns: .8fr 1.25fr; align-items: end; gap: 11px; margin-top: 19px; }
 label { display: block; color: #b1bba8; font-size: 9px; font-weight: 500; letter-spacing: .08em; }
 #speech-hooks-option { display: flex; align-items: baseline; gap: 6px; }
