@@ -9,7 +9,7 @@ function random(seed) {
   return () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32;
 }
 
-function frame(index, { cam, bars = 0, action = [0, W] } = {}) {
+function frame(index, { cam, hud, bars = 0, action = [0, W] } = {}) {
   const rand = random(index + 1);
   const pixels = new Uint8ClampedArray(W * H * 4);
   const blocks = Array.from({ length: (W / 8 + 1) * (H / 8 + 1) }, () => [rand() * 200, rand() * 200, rand() * 200]);
@@ -19,6 +19,10 @@ function frame(index, { cam, bars = 0, action = [0, W] } = {}) {
       const p = (y * W + x) * 4;
       let color = x >= action[0] && x < action[1] ? blocks[((y + oy) >> 3) * (W / 8 + 1) + ((x + ox) >> 3)] : [60, 70, 80];
       if (y < bars || y >= H - bars) color = [0, 0, 0];
+      if (hud && x >= hud.x && x < hud.x + hud.width && y >= hud.y && y < hud.y + hud.height) {
+        const border = x < hud.x + 3 || x >= hud.x + hud.width - 3 || y < hud.y + 3 || y >= hud.y + hud.height - 3;
+        color = border ? [255, 255, 255] : [20, 20, 30];
+      }
       if (cam && x >= cam.x && x < cam.x + cam.width && y >= cam.y && y < cam.y + cam.height) {
         const border = x < cam.x + 2 || x >= cam.x + cam.width - 2 || y < cam.y + 2 || y >= cam.y + cam.height - 2;
         const head = Math.hypot(x - (cam.x + cam.width / 2 + (index % 5) * 2 - 4), y - (cam.y + cam.height / 2)) < cam.height / 3;
@@ -49,6 +53,24 @@ test("finds a facecam in the bottom-left and ignores letterbox bars", () => {
   const analysis = analyzeFrames(frames({ cam, bars: 10 }), W, H);
   assert.ok(Math.abs(analysis.bounds.y * H - 10) <= 1 && Math.abs(analysis.bounds.height * H - 124) <= 1);
   assert.equal(describeCorner(analysis.facecam.rect), "bottom-left");
+});
+
+test("skips a static bordered HUD panel and finds the live facecam", () => {
+  const hud = { x: 200, y: 6, width: 44, height: 34 };
+  const cam = { x: 8, y: 86, width: 62, height: 46 };
+  const { facecam } = analyzeFrames(frames({ cam, hud }), W, H);
+  assert.equal(facecam.method, "border");
+  assert.equal(describeCorner(facecam.rect), "bottom-left");
+});
+
+test("fitRegion keeps a small facecam crop inside the camera", () => {
+  const pane = { width: 1080, height: 640 };
+  const rect = { x: 1700, y: 40, width: 150, height: 110 };
+  const region = fitRegion(rect, 1920, 1080, pane);
+  const [{ source: [sx, sy, sw, sh] }] = splitFrame({ width: 1080, height: 1920 }, 1920, 1080,
+    { facecam: region, gameplay: { zoom: 100, x: 50, y: 50 } });
+  assert.ok(sx >= rect.x - 1 && sx + sw <= rect.x + rect.width + 1);
+  assert.ok(sy >= rect.y - 1 && sy + sh <= rect.y + rect.height + 1);
 });
 
 test("reports no facecam for plain gameplay", () => {

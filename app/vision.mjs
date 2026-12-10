@@ -262,11 +262,13 @@ export function bestWindow(weights, from, to, size) {
 }
 
 // Smallest split-pane zoom whose crop fits inside `rect` (source pixels), positioned around the focus point.
+export const MAX_ZOOM = 1600;
+
 export function fitRegion(rect, sourceWidth, sourceHeight, pane, focus = {}) {
   const aspect = pane.width / pane.height;
   const base = Math.max(pane.width / sourceWidth, pane.height / sourceHeight);
   const wanted = Math.min(rect.width, rect.height * aspect);
-  const zoom = clamp(Math.ceil(100 * pane.width / (base * wanted) / 5 - 1e-9) * 5, 100, 800);
+  const zoom = clamp(Math.ceil(100 * pane.width / (base * wanted) / 5 - 1e-9) * 5, 100, MAX_ZOOM);
   const scale = base * zoom / 100;
   const w = Math.min(sourceWidth, pane.width / scale);
   const h = Math.min(sourceHeight, pane.height / scale);
