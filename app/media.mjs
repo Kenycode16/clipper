@@ -74,13 +74,37 @@ function scaledSize({ width, height }, sourceWidth, sourceHeight, zoom) {
 export function panRegion(pane, sourceWidth, sourceHeight, region, dx, dy) {
   const [w, h] = scaledSize(pane, sourceWidth, sourceHeight, region.zoom);
   const pan = (position, delta, overflow) => overflow > 1e-6
-    ? clamp(Math.round(position - delta * 100 / overflow), 0, 100)
+    ? clamp(position - delta * 100 / overflow, 0, 100)
     : position;
   return {
     ...region,
     x: pan(region.x, dx, w - pane.width),
     y: pan(region.y, dy, h - pane.height),
   };
+}
+
+export function zoomRegion(pane, sourceWidth, sourceHeight, region, requestedZoom, maxZoom, anchor) {
+  const zoom = clamp(requestedZoom, 100, maxZoom);
+  if (zoom === region.zoom) return region;
+  const [w, h] = scaledSize(pane, sourceWidth, sourceHeight, region.zoom);
+  const ratio = zoom / region.zoom;
+  const place = (position, point, size, viewport) => {
+    const overflow = size * ratio - viewport;
+    if (overflow <= 1e-6) return position;
+    const offset = Math.max(0, size - viewport) * position / 100;
+    return clamp(((offset + point) * ratio - point) * 100 / overflow, 0, 100);
+  };
+  return {
+    zoom,
+    x: place(region.x, anchor.x, w, pane.width),
+    y: place(region.y, anchor.y, h, pane.height),
+  };
+}
+
+export function cornerZoom(pane, zoom, corner, dx, dy) {
+  const x = pane.width / 2 * (corner.endsWith("e") ? 1 : -1);
+  const y = pane.height / 2 * (corner.startsWith("s") ? 1 : -1);
+  return zoom * (1 + (x * dx + y * dy) / (x * x + y * y));
 }
 
 function coverFrame({ width, height }, sourceWidth, sourceHeight, { zoom, x, y }) {

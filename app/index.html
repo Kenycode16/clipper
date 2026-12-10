@@ -42,6 +42,7 @@
   </header>
 
   <main class="shell">
+    <div id="studio-view">
     <section class="intro">
       <div class="intro-copy">
         <p class="eyebrow"><span></span> BIG PLAYS DESERVE A REPLAY</p>
@@ -122,8 +123,8 @@
           <div class="preview-column">
             <div class="stage">
               <div class="stage-label"><span>LIVE PREVIEW</span><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="4.5"/><path d="M8 0v5m0 6v5M0 8h5m6 0h5"/></svg></div>
-              <div class="portrait">
-                <canvas id="preview" width="1080" height="1920" aria-label="Vertical clip preview" aria-describedby="preview-edit-help" hidden></canvas>
+              <div id="review-portrait" class="portrait">
+                <canvas id="preview" width="1080" height="1920" aria-label="Vertical clip preview" hidden></canvas>
                 <div id="empty-preview" class="empty-preview">
                   <div class="frame-corner corner-tl" aria-hidden="true"></div><div class="frame-corner corner-tr" aria-hidden="true"></div><div class="frame-corner corner-bl" aria-hidden="true"></div><div class="frame-corner corner-br" aria-hidden="true"></div>
                   <div class="preview-reticle" aria-hidden="true"><span>↗</span></div>
@@ -133,7 +134,7 @@
                 </div>
               </div>
               <div id="playback" class="playback" hidden><button type="button" id="play" class="button small">▶ Play</button><input type="range" id="scrub" step="0.01" aria-label="Preview position"><span id="position" aria-hidden="true">0:00.00</span></div>
-              <p id="preview-edit-help" class="feedback" hidden>Drag the video to reframe it, or drag the caption to move it. Use the sliders to zoom or fine-tune positions.</p>
+              <button id="open-framing" class="button small" type="button" disabled hidden>Open framing editor ↗</button>
               <div class="stage-bottom"><span>PORTRAIT CANVAS</span><span>1080 × 1920</span></div>
             </div>
             <div class="preview-note"><span aria-hidden="true">↳</span> Made for shorts. Ready for the feed.</div>
@@ -155,45 +156,8 @@
                 <p id="caption-status" class="feedback" role="status"></p>
               </div>
               <label>CAPTION STYLE<select id="caption-style"><option value="outline">Outlined text</option><option value="box">Solid background</option></select></label>
-              <fieldset class="framing framing-control position-controls">
-                <legend>CAPTION POSITION</legend>
-                <label for="caption-x">Left ↔ right <span class="framing-value" id="caption-x-value" aria-hidden="true"></span></label>
-                <input type="range" id="caption-x" min="0" max="100">
-                <label for="caption-y">Top ↕ bottom <span class="framing-value" id="caption-y-value" aria-hidden="true"></span></label>
-                <input type="range" id="caption-y" min="0" max="100">
-              </fieldset>
               <label>VERTICAL LAYOUT<select id="layout"><option value="single">Single crop</option><option value="split">Facecam + gameplay</option></select></label>
               <div class="auto-frame"><button type="button" id="auto-frame" class="button small"><span aria-hidden="true">⌖</span> Detect facecam &amp; gameplay</button><p id="frame-status" class="feedback" role="status"></p></div>
-              <fieldset id="framing" class="framing framing-control position-controls" hidden>
-                <legend>SINGLE CROP</legend>
-                <label for="single-zoom">Zoom <span class="framing-value" id="single-zoom-value" aria-hidden="true"></span></label>
-                <input type="range" id="single-zoom" min="100" max="400" step="5">
-                <label for="single-x">Left ↔ right <span class="framing-value" id="single-x-value" aria-hidden="true"></span></label>
-                <input type="range" id="single-x" min="0" max="100">
-                <label for="single-y">Top ↕ bottom <span class="framing-value" id="single-y-value" aria-hidden="true"></span></label>
-                <input type="range" id="single-y" min="0" max="100">
-              </fieldset>
-              <div id="split-framing" class="split-framing" hidden>
-                <p class="feedback">Zoom in to isolate each region, then move the crop around the recording.</p>
-                <fieldset class="framing framing-control">
-                  <legend>FACECAM · TOP</legend>
-                  <label for="facecam-zoom">Zoom <span class="framing-value" id="facecam-zoom-value" aria-hidden="true"></span></label>
-                  <input type="range" id="facecam-zoom" min="100" max="1600" step="5">
-                  <label for="facecam-x">Left ↔ right <span class="framing-value" id="facecam-x-value" aria-hidden="true"></span></label>
-                  <input type="range" id="facecam-x" min="0" max="100">
-                  <label for="facecam-y">Top ↕ bottom <span class="framing-value" id="facecam-y-value" aria-hidden="true"></span></label>
-                  <input type="range" id="facecam-y" min="0" max="100">
-                </fieldset>
-                <fieldset class="framing framing-control">
-                  <legend>GAMEPLAY · BOTTOM</legend>
-                  <label for="gameplay-zoom">Zoom <span class="framing-value" id="gameplay-zoom-value" aria-hidden="true"></span></label>
-                  <input type="range" id="gameplay-zoom" min="100" max="1600" step="5">
-                  <label for="gameplay-x">Left ↔ right <span class="framing-value" id="gameplay-x-value" aria-hidden="true"></span></label>
-                  <input type="range" id="gameplay-x" min="0" max="100">
-                  <label for="gameplay-y">Top ↕ bottom <span class="framing-value" id="gameplay-y-value" aria-hidden="true"></span></label>
-                  <input type="range" id="gameplay-y" min="0" max="100">
-                </fieldset>
-              </div>
               <p id="trim-status" class="feedback" role="status"></p>
               <p id="export-hint" class="feedback">Preparing the download takes about as long as the clip. Keep this tab visible.</p>
             </fieldset>
@@ -207,6 +171,45 @@
       </section>
     </div>
     <footer><span><span class="footer-logo" aria-hidden="true">ϟ</span> LESS EDITING. MORE LEGENDARY.</span><div><span>CLIPPER STUDIO</span><a href="../terms.html">Terms</a><a href="../privacy.html">Privacy</a></div></footer>
+    </div>
+
+    <section id="framing-editor" class="framing-editor" aria-labelledby="framing-title" hidden>
+      <header class="framing-header">
+        <div>
+          <p class="eyebrow"><span></span> CLIP WORKSPACE</p>
+          <h2 id="framing-title" tabindex="-1">Framing editor</h2>
+          <p id="framing-clip-name"></p>
+        </div>
+        <button id="close-framing" class="button primary" type="button">Done · Back to clip</button>
+      </header>
+      <div class="framing-workspace">
+        <div class="stage framing-stage">
+          <div class="stage-label"><span>LIVE PREVIEW</span><span>9:16</span></div>
+          <div id="framing-portrait" class="portrait framing-portrait"></div>
+          <div id="framing-playback" class="framing-playback"></div>
+          <p id="framing-status" class="feedback" role="status"></p>
+        </div>
+        <aside class="framing-help" aria-labelledby="framing-help">
+          <h3 id="framing-help">Arrange your clip</h3>
+          <dl>
+            <dt>Pan</dt><dd>Drag the video to move it within the frame.</dd>
+            <dt>Zoom</dt><dd>Scroll over the video or drag a corner outward to zoom in, inward to zoom out.</dd>
+            <dt>Move captions</dt><dd>Drag the caption text. Scrub to a spoken line to move auto-captions.</dd>
+          </dl>
+          <p id="framing-keyboard" class="feedback">With a pane focused: arrow keys move the video, + and − zoom, and Shift + arrows move the visible caption.</p>
+          <p class="feedback">Changes apply to this clip and its download as you edit.</p>
+        </aside>
+      </div>
+      <template id="framing-guide">
+        <div class="framing-guide" role="group" tabindex="0" aria-describedby="framing-keyboard">
+          <span class="framing-guide-label" aria-hidden="true"></span>
+          <span class="framing-corner" data-corner="nw" aria-hidden="true"></span>
+          <span class="framing-corner" data-corner="ne" aria-hidden="true"></span>
+          <span class="framing-corner" data-corner="sw" aria-hidden="true"></span>
+          <span class="framing-corner" data-corner="se" aria-hidden="true"></span>
+        </div>
+      </template>
+    </section>
   </main>
 </body>
 </html>

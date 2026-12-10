@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { dragCaptionPosition, drawCaption, drawFrame, framingAxis, panRegion, resolveVideoDuration, splitFrame, splitPanes } from "./media.mjs";
+import { cornerZoom, dragCaptionPosition, drawCaption, drawFrame, framingAxis, panRegion, resolveVideoDuration, splitFrame, splitPanes, zoomRegion } from "./media.mjs";
 
 function render(sourceWidth, sourceHeight, clip, currentTime = 0) {
   const calls = [];
@@ -44,6 +44,37 @@ test("dragging the facecam uses that pane's overflow rather than the full portra
   const [top, bottom] = splitFrame(canvas, 1080, 640, { facecam, gameplay });
   assert.deepEqual(top.source, [135, 240, 540, 320]);
   assert.deepEqual(bottom, splitFrame(canvas, 1080, 640, { facecam: gameplay, gameplay })[1]);
+});
+
+test("wheel zoom preserves the source point under the pointer, with per-pane limits", () => {
+  const pane = { width: 720, height: 1280 };
+  const base = { zoom: 100, x: 50, y: 50 };
+  const anchor = { x: 180, y: 960 };
+  const single = zoomRegion(pane, 360, 640, base, 200, 400, anchor);
+  assert.deepEqual(single, { zoom: 200, x: 25, y: 75 });
+  assert.deepEqual(render(360, 640, { single }), [["image", -180, -960, 1440, 2560]]);
+  assert.equal(zoomRegion(pane, 360, 640, single, 800, 400, anchor).zoom, 400);
+  assert.equal(zoomRegion(pane, 360, 640, single, 50, 400, anchor).zoom, 100);
+  const { facecam } = splitPanes({ width: 1080, height: 1920 });
+  assert.deepEqual(
+    zoomRegion(facecam, 1080, 640, base, 2000, 1600, { x: 810, y: 320 }),
+    { zoom: 1600, x: 75, y: 50 },
+  );
+});
+
+test("corner resize follows the outward diagonal in that pane and preserves its aspect ratio", () => {
+  const canvas = { width: 1080, height: 1920 };
+  const { facecam: pane } = splitPanes(canvas);
+  const initial = { zoom: 200, x: 50, y: 50 };
+  assert.equal(cornerZoom(pane, 200, "nw", -270, -160), 300);
+  assert.equal(cornerZoom(pane, 200, "ne", 270, -160), 300);
+  assert.equal(cornerZoom(pane, 200, "sw", 270, -160), 100);
+  assert.equal(cornerZoom(pane, 200, "se", -270, -160), 100);
+  const facecam = zoomRegion(pane, 1080, 640, initial, cornerZoom(pane, 200, "se", 270, 160), 1600, { x: 540, y: 320 });
+  const gameplay = { zoom: 100, x: 50, y: 50 };
+  const [top, bottom] = splitFrame(canvas, 1080, 640, { facecam, gameplay });
+  assert.ok(Math.abs(top.source[2] / top.source[3] - pane.width / pane.height) < 1e-12);
+  assert.deepEqual(bottom, splitFrame(canvas, 1080, 640, { facecam: initial, gameplay })[1]);
 });
 
 test("caption wraps words and keeps boxed or outlined text inside the crop", () => {
