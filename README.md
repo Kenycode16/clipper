@@ -15,6 +15,48 @@ Open [http://localhost:8000/app/](http://localhost:8000/app/) in a current deskt
 Choose a recording and a target length, then find suggestions ranked by audio spikes relative to nearby sound, or create a manual clip. Adjust the trim, crop, title, caption style and burned-in caption. Export creates a 1080 × 1920, 30 fps MP4 with H.264 video and AAC-LC audio. Encoding runs locally in a background worker and uses the browser's video encoder when supported. For other browsers and recordings, export loads the bundled compatibility encoder (about 31 MiB).
 
 Files and edits stay in the browser and are not saved by the app across reloads. Playback and audio decoding depend on browser codec support. The scanner reads the primary audio track incrementally in a background worker using WebCodecs, without loading the whole recording into memory. For formats the worker cannot decode, files up to 256 MiB and 30 minutes can still use the browser's in-memory decoder. Manual editing is available for any playable file. The studio does not sign in to or post to social platforms.
+
+## Import a Twitch or Kick VOD
+
+In **Choose a recording**, paste a public, finished VOD link and select **Import VOD**. Use the URL for the recording itself: `https://www.twitch.tv/videos/<id>` or `https://kick.com/<channel>/videos/<uuid>`. Channel pages, clips, live streams and private or subscriber-only videos are not supported. Only import recordings you have permission to use.
+
+In **VOD server settings**, enter the HTTPS URL of your deployed import server and its access key. The browser remembers the server URL after you start an import; it does not save the key. Local file imports work without a server.
+
+The server fetches the entire recording with yt-dlp and returns an MP4, preferring up to 720p when available to keep full-stream downloads smaller. Once downloaded, it works like a local file: scanning, editing and export run in the browser. The server accepts one import at a time, removes completed files when the browser releases them (or after 30 minutes), and clears canceled downloads. Leave the tab open until the import finishes or use **Cancel import**. Long broadcasts may require substantial storage, browser capacity, and host bandwidth.
+
+### Deploy the VOD server
+
+Use the included Docker image on either host; GitHub Pages continues to serve only the static editor. Keep the API key secret and use one server instance/worker so polling and downloads reach the same job. The default allowed browser origin is `https://kenycode16.github.io`. To permit another frontend, set `VOD_ALLOWED_ORIGINS` to comma-separated exact origins (scheme, hostname and port if any, without paths).
+
+**Fly.io:** From the repository root, create an app with an available name and a volume in the configured region. Generate a long random key and store it securely so you can also enter it in the editor.
+
+```sh
+fly apps create YOUR_APP_NAME
+fly volumes create vod_data --app YOUR_APP_NAME --region iad --size 30
+fly secrets set --app YOUR_APP_NAME VOD_API_KEY="$VOD_API_KEY"
+fly deploy --app YOUR_APP_NAME --ha=false
+```
+
+Use `https://YOUR_APP_NAME.fly.dev` in the editor. Keep the single machine running during imports.
+
+**Render:** Create a Blueprint from this repository. The included `render.yaml` creates a Docker web service, a generated `VOD_API_KEY`, and a 30 GB persistent disk on a paid plan. Use the web service's HTTPS URL and copy the generated key from its environment settings.
+
+Both hosts can check `/healthz` without the key. The scratch directory is set via `VOD_WORK_DIR`. The default disk budget (`VOD_MAX_BYTES`) is 24 GiB, including temporary and remuxed files; the fetch timeout (`VOD_TIMEOUT`) is 10,800 seconds; and completed jobs expire after `VOD_RETENTION` seconds (1,800 by default). Set the disk budget below available space. Update the pinned yt-dlp release and rebuild if upstream site changes break extraction.
+
+### Run and test the VOD server locally
+
+With Docker and the static editor served as above:
+
+```sh
+docker build -f vod-api/Dockerfile -t clipper-vod .
+docker run --rm -p 127.0.0.1:8080:8080 \
+  -e VOD_API_KEY=local-dev-only \
+  -e VOD_ALLOWED_ORIGINS=http://localhost:8000 \
+  clipper-vod
+```
+
+Use `http://127.0.0.1:8080` and `local-dev-only` in the editor. For backend unit tests, use Python 3.11+ and run `python3 -m pip install -r vod-api/requirements.txt` in a virtual environment, then `python3 -m unittest discover -s vod-api` from the repository root. Run the browser logic tests with `node --test`.
+
 ## Interface
 
 The neon studio uses a locally bundled GSAP 3.13.0 runtime for entrance and

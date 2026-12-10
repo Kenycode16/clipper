@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: clipper-vod-api
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./vod-api/Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    disk:
+      name: vod-data
+      mountPath: /var/lib/clipper-vod
+      sizeGB: 30
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: VOD_API_KEY
+        generateValue: true
+      - key: VOD_WORK_DIR
+        value: /var/lib/clipper-vod

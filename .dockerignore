@@ -1,0 +1,5 @@
+*
+!vod-api/
+!vod-api/Dockerfile
+!vod-api/requirements.txt
+!vod-api/server.py

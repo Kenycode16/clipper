@@ -59,6 +59,13 @@ h2 { font: 700 24px/1 'Barlow Condensed', Impact, sans-serif; letter-spacing: .0
 .upload-action { color: var(--accent); font-size: 10px; }.upload-action span { margin-left: 3px; }
 .upload small { color: #8b9a7e; font-size: 9px; margin-top: 5px; overflow-wrap: anywhere; }
 .upload-corner { position: absolute; width: 13px; height: 13px; border-bottom: 2px solid var(--accent); border-right: 2px solid var(--accent); bottom: -1px; right: -1px; }
+.vod-import { margin-top: 16px; padding: 14px 0; border-block: 1px solid var(--line); }
+.vod-row { display: flex; align-items: stretch; gap: 8px; margin-top: 7px; }
+.vod-row input:not([type="file"], [type="range"]) { margin-top: 0; }
+.vod-row .button { flex: none; }
+.vod-settings { margin-top: 7px; font-size: 11px; color: var(--muted); }
+.vod-settings summary { cursor: pointer; }
+.vod-settings label, #vod-cancel { margin-top: 10px; }
 .scan-row { display: grid; grid-template-columns: .8fr 1.25fr; align-items: end; gap: 11px; margin-top: 19px; }
 label { display: block; color: #b1bba8; font-size: 9px; font-weight: 500; letter-spacing: .08em; }
 button, input, select, textarea { font: inherit; }
