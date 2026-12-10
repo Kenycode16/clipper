@@ -466,19 +466,13 @@ class AccountStore:
                     "UPDATE channel_archives SET status = 'started', job_id = ? WHERE id = ?", (job_id, archive_id),
                 )
 
-    def record_vod_update(self, job_id, status, bytes_size=None, error=None):
+    def record_vod_update(self, job_id, status):
         now = self._now()
         with self.lock, self._connect() as conn:
-            if bytes_size is None:
-                conn.execute(
-                    "UPDATE vod_library SET status = ?, updated_at = ? WHERE id = ?",
-                    (status, now, job_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE vod_library SET status = ?, bytes_size = ?, updated_at = ?, error = ? WHERE id = ?",
-                    (status, int(bytes_size), now, error, job_id),
-                )
+            conn.execute(
+                "UPDATE vod_library SET status = ?, updated_at = ? WHERE id = ?",
+                (status, now, job_id),
+            )
 
     def reuse_archive_vod(self, archive_id, user_id, filename, active_job_id):
         with self.lock, self._connect() as conn:
