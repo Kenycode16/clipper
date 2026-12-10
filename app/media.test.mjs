@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { drawFrame, framingAxis, resolveVideoDuration } from "./media.mjs";
+import { drawFrame, framingAxis, resolveVideoDuration, splitFrame } from "./media.mjs";
 
 function render(sourceWidth, sourceHeight, clip) {
   const calls = [];
@@ -37,6 +37,34 @@ test("caption wraps words and keeps boxed or outlined text inside the crop", () 
   const [, x, y, boxWidth, boxHeight] = boxed.find(([type]) => type === "box");
   assert.ok(x > 720 * 0.08 && x + boxWidth < 720 * 0.92);
   assert.ok(y > 1280 * 0.1 && y + boxHeight < 1280 * 0.8);
+});
+
+const split = {
+  layout: "split",
+  facecam: { zoom: 300, x: 100, y: 0 },
+  gameplay: { zoom: 200, x: 0, y: 100 },
+};
+
+test("split covers 1080 × 1920 with independently positioned, aspect-preserving crops", () => {
+  assert.deepEqual(splitFrame({ width: 1080, height: 1920 }, 1920, 1080, split), [
+    { source: [1312.5, 0, 607.5, 360], destination: [0, 0, 1080, 640] },
+    { source: [0, 540, 455.625, 540], destination: [0, 640, 1080, 1280] },
+  ]);
+});
+
+test("portrait source can frame opposite edges without gaps in split preview", () => {
+  const calls = render(720, 1280, {
+    layout: "split",
+    facecam: { zoom: 100, x: 100, y: 0 },
+    gameplay: { zoom: 100, x: 0, y: 100 },
+    caption: "One clip",
+  });
+  assert.deepEqual(calls.slice(0, 3).map(([type, ...args]) => type === "image" ? [type, ...args.map(Math.round)] : [type]), [
+    ["image", 0, 0, 720, 427, 0, 0, 720, 427],
+    ["image", 0, 427, 720, 853, 0, 427, 720, 853],
+    ["stroke"],
+  ]);
+  assert.equal(calls.at(-1)[1], "One clip");
 });
 
 test("excessive line breaks reflow rather than placing captions above the video", () => {

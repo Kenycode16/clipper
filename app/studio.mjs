@@ -118,7 +118,7 @@ function selectClip(clip) {
   $("title").value = clip.title;
   $("caption").value = clip.caption;
   $("caption-style").value = clip.captionStyle;
-  syncCrop();
+  syncFraming();
   showTrimError(false, false);
   $("empty-preview").hidden = true;
   $("playback").hidden = false;
@@ -200,11 +200,6 @@ video.addEventListener("loadedmetadata", async () => {
   const openingUrl = sourceUrl;
   const duration = await resolveVideoDuration(video).catch(() => NaN);
   if (sourceUrl !== openingUrl || video.error) return;
-  const axis = framingAxis(video.videoWidth, video.videoHeight, canvas.width, canvas.height);
-  $("framing").hidden = !axis;
-  $("crop-axis").textContent = axis === "vertical" ? "Shift the frame up or down" : "Shift the frame left or right";
-  $("crop-min").textContent = axis === "vertical" ? "Top" : "Left";
-  $("crop-max").textContent = axis === "vertical" ? "Bottom" : "Right";
   const supported = Number.isFinite(duration) && duration > 0 && video.videoWidth > 0;
   $("start").max = supported ? duration : "";
   $("end").max = supported ? duration : "";
@@ -249,7 +244,7 @@ $("scan").addEventListener("click", async () => {
       $("scan-status").textContent = "No loud moments found. Choose Make my own to set the clip’s start and end.";
       return;
     }
-    const found = highlights.map((clip, i) => ({ ...clip, title: `Highlight ${i + 1}`, crop: 50, caption: "", captionStyle: "outline", kind: "suggested" }));
+    const found = highlights.map((clip, i) => ({ ...clip, ...defaultFraming(), title: `Highlight ${i + 1}`, caption: "", captionStyle: "outline", kind: "suggested" }));
     clips.splice(0, clips.length, ...found, ...clips.filter(clip => clip.kind === "manual" || clip.edited));
     $("scan-status").textContent = `Found ${highlights.length} highlight${highlights.length === 1 ? "" : "s"}. Pick one to preview and edit.`;
     selectClip(found[0]);
@@ -273,7 +268,7 @@ $("cancel-scan").addEventListener("click", () => scanController?.abort());
 $("manual").addEventListener("click", () => {
   const length = Math.min(video.duration, Number($("length").value));
   const start = Math.min(video.currentTime, video.duration - length);
-  const clip = { start, end: start + length, title: `Manual clip ${clips.filter(item => item.kind === "manual").length + 1}`, caption: "", captionStyle: "outline", crop: 50, kind: "manual" };
+  const clip = { start, end: start + length, ...defaultFraming(), title: `Manual clip ${clips.filter(item => item.kind === "manual").length + 1}`, caption: "", captionStyle: "outline", kind: "manual" };
   clips.push(clip);
   selectClip(clip);
 });
@@ -341,19 +336,58 @@ for (const [id, property] of [["caption", "caption"], ["caption-style", "caption
   });
 }
 
-function syncCrop() {
-  $("crop").value = selected.crop;
-  $("crop").setAttribute("aria-valuetext", `${selected.crop} percent`);
-  $("crop-value").textContent = `${selected.crop}%`;
+function defaultFraming() {
+  return {
+    layout: "single",
+    crop: 50,
+    facecam: { zoom: 300, x: 100, y: 0 },
+    gameplay: { zoom: 100, x: 50, y: 50 },
+  };
 }
 
-$("crop").addEventListener("input", () => {
-  selected.crop = Number($("crop").value);
+const splitControls = ["facecam", "gameplay"].flatMap(region =>
+  ["zoom", "x", "y"].map(property => ({ region, property, id: `${region}-${property}` })));
+
+function syncRange(id, value) {
+  $(id).value = value;
+  $(id).setAttribute("aria-valuetext", `${value} percent`);
+  $(`${id}-value`).textContent = `${value}%`;
+}
+
+function syncFraming() {
+  const split = selected.layout === "split";
+  const axis = framingAxis(video.videoWidth, video.videoHeight, canvas.width, canvas.height);
+  $("layout").value = selected.layout;
+  $("split-framing").hidden = !split;
+  $("framing").hidden = split || !axis;
+  $("crop-axis").textContent = axis === "vertical" ? "Shift the frame up or down" : "Shift the frame left or right";
+  $("crop-min").textContent = axis === "vertical" ? "Top" : "Left";
+  $("crop-max").textContent = axis === "vertical" ? "Bottom" : "Right";
+  syncRange("crop", selected.crop);
+  for (const { region, property, id } of splitControls) syncRange(id, selected[region][property]);
+}
+
+function framingEdited() {
   selected.edited = true;
   clearDownload(true);
-  syncCrop();
+  syncFraming();
   paint();
+}
+
+$("layout").addEventListener("input", event => {
+  selected.layout = event.target.value;
+  framingEdited();
 });
+$("crop").addEventListener("input", event => {
+  selected.crop = event.target.valueAsNumber;
+  framingEdited();
+});
+for (const { region, property, id } of splitControls) {
+  $(id).addEventListener("input", event => {
+    selected[region][property] = event.target.valueAsNumber;
+    framingEdited();
+  });
+}
 $("scrub").addEventListener("input", () => {
   describeScrubPosition();
   video.pause();
@@ -381,7 +415,8 @@ $("export").addEventListener("click", async () => {
   $("export-status").textContent = "Preparing your clip… Keep this tab visible.";
   let previousPercent = -1;
   try {
-    const blob = await exportClip(file, selected, progress => {
+    const sourceSize = { width: video.videoWidth, height: video.videoHeight };
+    const blob = await exportClip(file, selected, sourceSize, progress => {
       const percent = Math.floor(progress * 100);
       if (percent === previousPercent) return;
       previousPercent = percent;

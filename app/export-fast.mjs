@@ -1,5 +1,5 @@
 import { width, height } from "./export.mjs";
-import { coverFrame } from "./media.mjs";
+import { drawLayout } from "./media.mjs";
 import {
   ALL_FORMATS, BlobSource, BufferSource, BufferTarget, Conversion, Input, MP4, Mp4OutputFormat, Output,
   VideoSample, canEncodeVideo,
@@ -53,7 +53,7 @@ export async function encodeWithWebCodecs(file, clip, caption, onProgress) {
         processedWidth: width,
         processedHeight: height,
         process(sample) {
-          sample.draw(context, ...coverFrame(canvas, sample.displayWidth, sample.displayHeight, clip.crop));
+          drawLayout(canvas, sample.displayWidth, sample.displayHeight, clip, (...rect) => sample.draw(context, ...rect));
           if (bitmap) context.drawImage(bitmap, 0, 0);
           const timing = { timestamp: sample.microsecondTimestamp, duration: sample.microsecondDuration };
           if (directCanvasFrame) {
