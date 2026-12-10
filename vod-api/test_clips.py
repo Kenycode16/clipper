@@ -139,6 +139,39 @@ class ClipFetchTests(unittest.TestCase):
         self.assertIn("window.m3u8", seen["files"])
         self.assertEqual(left, ["clip.mp4"])
 
+    def test_short_segment_reads_fail_the_export(self):
+        playlist = "#EXTM3U\n#EXTINF:10,\nhttps://vod.twitch.tv/x/0.ts\n"
+
+        def short(*args, **kwargs):
+            response = io.BytesIO(b"x" * 1000)
+            response.headers = {"Content-Length": "2000"}
+            return response
+
+        with tempfile.TemporaryDirectory() as work, patch.object(clips, "safe_open", side_effect=short), \
+                self.assertRaises(ClipFailure):
+            clips.download_window(playlist, Path(work), Event(), max_bytes=1 << 20, deadline=time.monotonic() + 5)
+
+    def test_segments_get_half_the_scratch_budget(self):
+        seen = {}
+
+        def fake_download(playlist, folder, canceled, **kwargs):
+            seen["download"] = kwargs["max_bytes"]
+            return playlist
+
+        def fake_run(command, folder, canceled, **kwargs):
+            seen["remux"] = kwargs["max_bytes"]
+            (folder / "clip.mp4").write_bytes(b"video")
+            return True
+
+        with tempfile.TemporaryDirectory() as work, \
+                patch.object(clips, "resolve_stream", return_value={"url": "https://vod.twitch.tv/x/index.m3u8"}), \
+                patch.object(clips, "fetch_playlist", return_value=(TWITCH_PLAYLIST, "https://vod.twitch.tv/x/index.m3u8")), \
+                patch.object(clips, "download_window", side_effect=fake_download), \
+                patch.object(clips, "run_limited", side_effect=fake_run), \
+                patch.object(clips, "probe_video", return_value={"width": 1920, "height": 1080, "fps": 60.0, "start_time": 0}):
+            clips.fetch_clip(TWITCH_URL, 12.5, 27, Path(work), Event(), max_bytes=1000, timeout=5)
+        self.assertEqual(seen, {"download": 500, "remux": 1000})
+
     def test_segment_downloads_respect_the_storage_cap_and_cancel(self):
         playlist = "#EXTM3U\n#EXTINF:10,\nhttps://vod.twitch.tv/x/0.ts\n#EXTINF:10,\nhttps://vod.twitch.tv/x/1.ts\n"
         with tempfile.TemporaryDirectory() as work, \
@@ -209,10 +242,16 @@ class ClipApiTests(unittest.TestCase):
         self.assertEqual(video.status_code, 200)
         self.assertEqual(video.mimetype, "video/mp4")
         self.assertEqual(video.data, b"native clip")
+        video.close()
         imports = self.client.get("/v1/imports", headers=self.alice).json
         self.assertEqual(imports["imports"], [])
         self.assertEqual(imports["usage"]["daily_imports_used"], 0)
         self.assertEqual(imports["usage"]["daily_bytes_used"], len(b"native clip"))
+        again = self.client.get(f"{path}/video", headers=self.alice)
+        self.assertEqual(again.data, b"native clip")
+        again.close()
+        usage = self.client.get("/v1/imports", headers=self.alice).json["usage"]
+        self.assertEqual(usage["daily_bytes_used"], 2 * len(b"native clip"))
         self.assertEqual(self.client.delete(path, headers=self.alice).status_code, 204)
         self.assertEqual(self.client.get(path, headers=self.alice).status_code, 404)
 
@@ -235,6 +274,23 @@ class ClipApiTests(unittest.TestCase):
             self.assertIn("outside", status["error"])
         limited = self.client.post("/v1/clips", json={"url": TWITCH_URL, "start": 0, "end": 5}, headers=self.alice)
         self.assertEqual(limited.status_code, 429)
+
+    def test_clip_delivery_shares_the_stream_budget_and_failures_cost_nothing(self):
+        self.release.set()
+        failed = self.client.post("/v1/clips", json={"url": TWITCH_URL, "start": 1000, "end": 1005}, headers=self.alice)
+        self.wait_for(f"/v1/clips/{failed.json['id']}", self.alice, "failed")
+        self.assertEqual(self.client.get("/v1/auth/me", headers=self.alice).json["usage"]["daily_bytes_used"], 0)
+        response = self.client.post("/v1/clips", json={"url": TWITCH_URL, "start": 0, "end": 5}, headers=self.alice)
+        path = f"/v1/clips/{response.json['id']}"
+        self.wait_for(path, self.alice, "ready")
+        store = self.app.extensions["account_store"]
+        owner = store.authenticate_session(self.alice["Authorization"].split()[1])["id"]
+        budget = self.app.extensions["transfer_budget"]
+        held = budget.reserve(owner, 256 * 1024 - 4)
+        self.assertEqual(self.client.get(f"{path}/video", headers=self.alice).status_code, 429)
+        budget.settle(owner, held, 0)
+        self.assertEqual(self.app.extensions["delivery_gate"].active, {})
+        self.assertEqual(self.client.get(f"{path}/video", headers=self.alice).data, b"native clip")
 
     def test_canceled_clip_disappears(self):
         response = self.client.post("/v1/clips", json={"url": TWITCH_URL, "start": 0, "end": 5}, headers=self.alice)

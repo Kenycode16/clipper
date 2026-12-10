@@ -1,6 +1,8 @@
 import tempfile
 import unittest
+from unittest.mock import patch
 import http.client
+import sqlite3
 import urllib.error
 import urllib.parse
 from email.message import Message
@@ -346,6 +348,7 @@ class FakeUpstream:
         self.offset = 0
         self.closed = False
         self.truncated = truncated
+        self.close_fails = False
 
     def read(self, size=-1):
         if self.truncated:
@@ -360,6 +363,8 @@ class FakeUpstream:
 
     def close(self):
         self.closed = True
+        if self.close_fails:
+            raise OSError("close failed")
 
 
 PREVIEW = "https://cdn.example/vod/480p30/index-dvr.m3u8"
@@ -380,6 +385,7 @@ class StreamTests(unittest.TestCase):
         self.fetched = []
         self.unsized = set()
         self.truncated = set()
+        self.close_fails = set()
         self.resolve_hook = None
         self.channel_catalog = None
         self.upstream = {
@@ -427,7 +433,9 @@ class StreamTests(unittest.TestCase):
         self.fetched.append((url, byte_range))
         if url not in self.upstream:
             raise urllib.error.HTTPError(url, 403, "Forbidden", Message(), None)
-        return FakeUpstream(url, *self.upstream[url], sized=url not in self.unsized, truncated=url in self.truncated)
+        upstream = FakeUpstream(url, *self.upstream[url], sized=url not in self.unsized, truncated=url in self.truncated)
+        upstream.close_fails = url in self.close_fails
+        return upstream
 
     def post(self, url=TWITCH_URL, headers=None):
         return self.open(url, headers)
@@ -487,7 +495,8 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(self.fetched[-1], ("https://other.example/seg/1.mp4", None))
 
         usage = self.client.get("/v1/auth/me", headers=self.alice_headers).json["usage"]
-        self.assertEqual(usage["daily_bytes_used"], len(PLAYLIST) + 1200 + len(b"segment-one"))
+        self.assertGreater(len(playlist.data), len(PLAYLIST))
+        self.assertEqual(usage["daily_bytes_used"], len(playlist.data) + 1200 + len(b"segment-one"))
         self.assertEqual({path.name.split("-")[0] for path in self.work_dir.iterdir() if path.is_file()},
                          {"clipper.db", "stream"})
         self.assertFalse((self.work_dir / "jobs").exists() and any((self.work_dir / "jobs").iterdir()))
@@ -496,6 +505,7 @@ class StreamTests(unittest.TestCase):
         playlist = self.client.get(proxy, headers=headers or {})
         self.assertEqual(playlist.status_code, 200, playlist.data)
         lines = playlist.get_data(as_text=True).splitlines()
+        self.playlist_bytes = len(playlist.data)
         return ["/v1/hls/" + line[3:] for line in lines if not line.startswith("#")], lines
 
     def test_proxy_grants_are_exact_session_bound_and_inherit_expiry(self):
@@ -554,16 +564,16 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(len(segment.data), 1200)
         segment.close()
         usage = self.client.get("/v1/auth/me", headers=self.alice_headers).json["usage"]
-        self.assertEqual(usage["daily_bytes_used"], len(PLAYLIST) + 1200)
+        self.assertEqual(usage["daily_bytes_used"], self.playlist_bytes + 1200)
         self.upstream["https://cdn.example/vod/480p30/0.mp4"] = ("video/mp4", b"x" * 300 * 1024)
         over = self.client.get(segments[0])
         self.assertEqual(over.status_code, 429)
         self.assertEqual(self.client.get("/v1/auth/me", headers=self.alice_headers).json["usage"]["daily_bytes_used"],
-                         len(PLAYLIST) + 1200)
+                         self.playlist_bytes + 1200)
         self.unsized.add("https://cdn.example/vod/480p30/0.mp4")
         capped = self.client.get(segments[0])
         self.assertEqual(capped.status_code, 200)
-        self.assertEqual(len(capped.data), 256 * 1024 - len(PLAYLIST) - 1200)
+        self.assertEqual(len(capped.data), 256 * 1024 - self.playlist_bytes - 1200)
         capped.close()
         self.assertEqual(self.client.get("/v1/auth/me", headers=self.alice_headers).json["usage"]["daily_bytes_used"],
                          256 * 1024)
@@ -571,6 +581,65 @@ class StreamTests(unittest.TestCase):
         reopened = self.open(import_id=first)
         self.assertEqual(reopened.status_code, 429)
         self.assertIn("streaming limit", reopened.json["error"])
+
+    def test_done_writes_are_rate_limited(self):
+        for _ in range(60):
+            self.client.post("/v1/vod-completion", headers=self.alice_headers, json={"url": TWITCH_URL, "done": False})
+        limited = self.client.post("/v1/vod-completion", headers=self.alice_headers, json={"url": TWITCH_URL, "done": False})
+        self.assertEqual(limited.status_code, 429)
+        bob = self.client.post("/v1/vod-completion", headers=self.bob_headers, json={"url": TWITCH_URL, "done": False})
+        self.assertEqual(bob.status_code, 200)
+
+    def test_open_racing_the_channel_watcher_reuses_its_row(self):
+        store = self.app.extensions["account_store"]
+        owner = store.authenticate_session(self.alice_token)["id"]
+        resolve = self.resolve
+
+        def watcher_registers_first(url):
+            store.record_import_start("f" * 32, owner, url, "twitch-12345.mp4", None)
+            store.record_import_update("f" * 32, "ready")
+            return resolve(url)
+
+        self.resolve_hook = watcher_registers_first
+        opened = self.open()
+        self.assertEqual(opened.status_code, 201)
+        self.assertEqual((opened.json["id"], opened.json["usage"]["daily_imports_used"]), ("f" * 32, 1))
+
+    def test_encoded_playlist_size_must_fit_the_allowance(self):
+        proxy = self.open().json["preview"]["proxy"]
+        store = self.app.extensions["account_store"]
+        owner = store.authenticate_session(self.alice_token)["id"]
+        store.add_transfer_bytes(owner, 256 * 1024 - len(PLAYLIST) - 1)
+        self.assertEqual(self.client.get(proxy).status_code, 429)
+        self.assertEqual(self.client.get("/v1/auth/me", headers=self.alice_headers).json["usage"]["daily_bytes_used"],
+                         256 * 1024 - len(PLAYLIST) - 1)
+
+    def assert_released(self):
+        self.assertEqual(self.app.extensions["transfer_budget"].reserved, {})
+        self.assertEqual(self.app.extensions["delivery_gate"].active, {})
+
+    def test_settlement_failure_still_releases_the_reservation_and_slot(self):
+        segments, _ = self.segment_paths(self.open().json["preview"]["proxy"])
+        store = self.app.extensions["account_store"]
+        with patch.object(store, "add_transfer_bytes", side_effect=sqlite3.OperationalError("database is locked")):
+            response = self.client.get(segments[0])
+            self.assertEqual(len(response.data), 1200)
+            with self.assertRaises(sqlite3.OperationalError):
+                response.close()
+        self.assert_released()
+        self.assertEqual(self.client.get(segments[0]).status_code, 200)
+
+    def test_upstream_close_failure_still_releases_the_reservation_and_slot(self):
+        proxy = self.open().json["preview"]["proxy"]
+        segments, _ = self.segment_paths(proxy)
+        self.close_fails = {"https://cdn.example/vod/480p30/0.mp4", PREVIEW}
+        response = self.client.get(segments[0])
+        with self.assertRaises(OSError):
+            response.close()
+        self.assert_released()
+        with self.assertRaises(OSError):
+            self.client.get(proxy)
+        self.assert_released()
 
     def test_busy_slots_are_bounded_per_account_and_released_on_truncated_playlists(self):
         proxy = self.open().json["preview"]["proxy"]
@@ -646,6 +715,9 @@ class StreamTests(unittest.TestCase):
             "duration": 42, "thumbnail": first.thumbnail, "status": "new",
         }])
         self.assertEqual(page["next_cursor"], cursor_token)
+        unopened = self.client.post("/v1/vod-completion", headers=self.alice_headers, json={"url": second.url, "done": True})
+        self.assertEqual(unopened.status_code, 404)
+        self.assertEqual(self.open(second.url).status_code, 201)
         completion = self.client.post("/v1/vod-completion", headers=self.alice_headers, json={"url": second.url, "done": True})
         self.assertEqual(completion.json["status"], "done")
         next_page = self.client.get(path, query_string={"cursor": cursor_token}, headers=self.alice_headers).json

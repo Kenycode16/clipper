@@ -405,7 +405,7 @@ const automaticStatuses = {
   pending: "Waiting for an import slot",
   fetching: "Importing…",
   ready: "Ready to open",
-  completed: "Server copy expired",
+  completed: "Opened",
   failed: "Import failed",
   canceled: "Canceled",
 };
@@ -567,7 +567,7 @@ function renderVodLibrary(channels, imports, preferred) {
   const importRows = imports.map(item => {
     const label = item.auto_title || item.filename;
     const status = [automaticStatuses[item.status], item.error].filter(Boolean).join(" · ");
-    const action = item.status === "ready"
+    const action = ["ready", "completed"].includes(item.status)
       ? () => void loadPrivateVod(item, true, $("auto-vod-status")) : null;
     return vodLibraryRow(label, status, "Open VOD", action).row;
   });

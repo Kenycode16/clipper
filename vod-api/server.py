@@ -28,7 +28,6 @@ from auth import (
 from clips import MAX_CLIP_SECONDS, ClipQueue, fetch_clip, parse_clip_range
 from channels import ChannelNotFound, ChannelWatcher, discover_channel, parse_channel
 from chat_replay import MAX_ANCHORS, MAX_OFFSET, fetch_chat_replay
-from clips import MAX_PLAYLIST_BYTES
 from streams import (
     BYTE_RANGE,
     GRANT_TTL,
@@ -52,6 +51,7 @@ from streams import (
 from transcription import LANGUAGES, MAX_SECONDS, MAX_WAV_BYTES, WhisperASR, model_settings, read_wav, timed_segments
 
 GIB = 1024 ** 3
+CLIP_DELIVERY_DEADLINE = 60 * 60
 LOG = logging.getLogger(__name__)
 VOD_URL = re.compile(
     r"https?://(?:www\.)?(?:twitch\.tv/videos/([0-9]{1,20})"
@@ -122,6 +122,10 @@ class VodRegistry:
                 job_id = self.store.reuse_archive_import(archive_id, owner_id, filename, None)
                 if job_id:
                     return job_id, None
+            else:
+                job_id = self.store.latest_user_import(owner_id, filename)
+                if job_id:
+                    return job_id, None
             error = self.limit_error(owner_id)
             if error:
                 return None, error
@@ -132,7 +136,7 @@ class VodRegistry:
 
 
 class TransferBudget:
-    """Reserves daily bytes before a proxied transfer and settles what was actually sent."""
+    """One daily byte budget for proxy and clip delivery: reserve before sending, settle what was sent."""
 
     def __init__(self, store, registry):
         self.store = store
@@ -148,15 +152,30 @@ class TransferBudget:
                 self.reserved[owner_id] = self.reserved.get(owner_id, 0) + granted
             return granted
 
-    def settle(self, owner_id, granted, sent):
-        if sent:
-            self.store.add_transfer_bytes(owner_id, min(sent, granted))
+    def usage(self, owner_id):
         with self.lock:
-            left = self.reserved.get(owner_id, 0) - granted
-            if left > 0:
-                self.reserved[owner_id] = left
-            else:
-                self.reserved.pop(owner_id, None)
+            usage = dict(self.registry.usage_for(owner_id))
+            usage["daily_bytes_used"] += self.reserved.get(owner_id, 0)
+            return usage
+
+    def settle(self, owner_id, granted, sent):
+        try:
+            if sent:
+                self.store.add_transfer_bytes(owner_id, min(sent, granted))
+        finally:
+            with self.lock:
+                left = self.reserved.get(owner_id, 0) - granted
+                if left > 0:
+                    self.reserved[owner_id] = left
+                else:
+                    self.reserved.pop(owner_id, None)
+
+    def charge(self, owner_id, size):
+        """Meters a small response all at once; False when it doesn't fit the remaining allowance."""
+        granted = self.reserve(owner_id, size)
+        fits = granted == size
+        self.settle(owner_id, granted, size if fits else 0)
+        return fits
 
 
 class RateLimiter:
@@ -262,10 +281,9 @@ def create_app(
     speech_limiter = RateLimiter(limit=6, window_seconds=60, clock=clock)
     catalog_limiter = RateLimiter(limit=30, window_seconds=60, clock=clock)
     catalog_slot = Lock()
+    completion_limiter = RateLimiter(limit=60, window_seconds=60, clock=clock)
     chat_slot = Lock()
     chat_limiter = RateLimiter(limit=3, window_seconds=60, clock=clock)
-    catalog_limiter = RateLimiter(limit=30, window_seconds=60, clock=clock)
-    catalog_slot = Lock()
     store = AccountStore(
         work_dir / "clipper.db",
         clock=clock,
@@ -308,7 +326,7 @@ def create_app(
         work_dir,
         clip_fetcher or fetch_window,
         store,
-        registry.usage_for,
+        budget.usage,
         retention=app.config["VOD_RETENTION"],
         max_bytes=app.config["VOD_CLIP_MAX_BYTES"],
         daily_bytes_limit=app.config["VOD_USER_DAILY_BYTES"],
@@ -319,6 +337,8 @@ def create_app(
     app.extensions["account_store"] = store
     app.extensions["clip_queue"] = clips
     app.extensions["vod_registry"] = registry
+    app.extensions["transfer_budget"] = budget
+    app.extensions["delivery_gate"] = deliveries
     watcher = ChannelWatcher(
         store, registry, work_dir, poll_interval=app.config["VOD_CHANNEL_POLL_INTERVAL"],
         discover=channel_discovery or discover_channel,
@@ -555,6 +575,10 @@ def create_app(
             return {"error": "Provide a public Twitch or Kick VOD and a Done status."}, 400
         platform, vod_id = vod[1].removesuffix(".mp4").split("-", 1)
         owner = g.user["id"]
+        if not completion_limiter.allow(owner):
+            return {"error": "Too many Done updates. Try again shortly."}, 429
+        if body["done"] and not store.latest_user_import(owner, vod[1]):
+            return {"error": "Open this VOD before marking it Done."}, 404
         store.set_vod_done(owner, platform, vod_id, body["done"])
         return {"status": store.vod_states(owner, platform, [vod_id])[vod_id]}
 
@@ -669,22 +693,18 @@ def create_app(
                 return {"error": "Couldn’t reach Twitch or Kick for this stream."}, 502
 
             if grant["kind"] == PLAYLIST:
-                granted = budget.reserve(owner_id, MAX_PLAYLIST_BYTES)
-                if not granted:
-                    return daily_limit_reached()
-                sent = 0
                 try:
-                    text, sent = read_playlist(upstream, granted)
+                    text, _ = read_playlist(upstream)
                     playlist = rewrite_playlist(
                         text, upstream.geturl(),
                         lambda url, kind: "../" + proxy_path(
                             signer, url, kind, owner_id, grant["session"], grant["expires"],
                         ),
-                    )
+                    ).encode()
                 except StreamFailure as exc:
                     return {"error": str(exc)}, 502
-                finally:
-                    budget.settle(owner_id, granted, sent)
+                if not budget.charge(owner_id, len(playlist)):
+                    return daily_limit_reached()
                 return Response(playlist, mimetype=PLAYLIST_TYPE)
 
             length = upstream.headers.get("Content-Length")
@@ -697,8 +717,10 @@ def create_app(
                 return daily_limit_reached()
 
             def finish(sent):
-                budget.settle(owner_id, granted, sent)
-                deliveries.release(owner_id)
+                try:
+                    budget.settle(owner_id, granted, sent)
+                finally:
+                    deliveries.release(owner_id)
 
             body = UpstreamBody(upstream, finish, limit=granted)
             response = Response(body, status=upstream.status, mimetype=media_type(upstream), direct_passthrough=True)
@@ -713,9 +735,11 @@ def create_app(
                 if body is not None:
                     body.close()
                 else:
-                    if upstream is not None:
-                        upstream.close()
-                    deliveries.release(owner_id)
+                    try:
+                        if upstream is not None:
+                            upstream.close()
+                    finally:
+                        deliveries.release(owner_id)
 
     @app.post("/v1/clips")
     def start_clip():
@@ -767,12 +791,30 @@ def create_app(
         if media is False:
             return {"error": "This clip is already being downloaded."}, 409
         owner_id = g.user["id"]
-        if not deliveries.acquire(owner_id):
-            media[0].close()
-            return {"code": "delivery_busy", "error": "The VOD server is busy delivering clips. Try again shortly."}, 503
         stream, size = media
-        response = Response(stream, mimetype="video/mp4")
-        response.call_on_close(lambda: deliveries.release(owner_id))
+        granted = budget.reserve(owner_id, size)
+        if granted < size:
+            try:
+                stream.close()
+            finally:
+                budget.settle(owner_id, granted, 0)
+            return daily_limit_reached()
+        if not deliveries.acquire(owner_id):
+            try:
+                stream.close()
+            finally:
+                budget.settle(owner_id, granted, 0)
+            return {"code": "delivery_busy", "error": "The VOD server is busy delivering clips. Try again shortly."}, 503
+
+        def finish(sent):
+            try:
+                budget.settle(owner_id, granted, sent)
+            finally:
+                deliveries.release(owner_id)
+
+        body = UpstreamBody(stream.file, finish, limit=size, deadline=CLIP_DELIVERY_DEADLINE)
+        response = Response(body, mimetype="video/mp4", direct_passthrough=True)
+        response.call_on_close(body.close)
         response.content_length = size
         return response
 

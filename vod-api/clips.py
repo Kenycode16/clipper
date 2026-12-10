@@ -177,7 +177,10 @@ def download_window(playlist, folder, canceled, *, max_bytes, deadline, report_b
         name = f"part{len(names):05d}{suffix[0] if suffix else '.ts'}"
         try:
             with safe_open(url, {"User-Agent": USER_AGENT}, 20) as response, (folder / name).open("wb") as out:
+                declared = getattr(response, "headers", {}).get("Content-Length")
+                received = 0
                 while chunk := response.read(DOWNLOAD_CHUNK):
+                    received += len(chunk)
                     total += len(chunk)
                     if total > max_bytes or shutil.disk_usage(folder).free < MIN_FREE_BYTES:
                         raise ClipFailure("This clip exceeds the available storage limit. Try a shorter clip.")
@@ -186,6 +189,8 @@ def download_window(playlist, folder, canceled, *, max_bytes, deadline, report_b
                     if canceled.is_set():
                         return None
                     out.write(chunk)
+                if declared and declared.isdigit() and received != int(declared):
+                    raise http.client.IncompleteRead(b"", int(declared) - received)
         except (OSError, http.client.HTTPException) as exc:
             raise ClipFailure("Couldn't fetch this clip from Twitch or Kick. Try exporting again.") from exc
         if report_bytes is not None:
@@ -215,7 +220,7 @@ def folder_size(folder):
     return total
 
 
-def run_limited(command, folder, canceled, *, max_bytes, timeout, report_bytes=None, baseline=0):
+def run_limited(command, folder, canceled, *, max_bytes, timeout, report_bytes=None):
     deadline = time.monotonic() + timeout
     with subprocess.Popen(
         limit_output_size(command, max_bytes), cwd=folder, env=child_env(),
@@ -233,7 +238,7 @@ def run_limited(command, folder, canceled, *, max_bytes, timeout, report_bytes=N
                     report_bytes(used)
                 if canceled.is_set():
                     return None
-                if used - baseline > max_bytes or shutil.disk_usage(folder).free < MIN_FREE_BYTES:
+                if used > max_bytes or shutil.disk_usage(folder).free < MIN_FREE_BYTES:
                     raise ClipFailure("This clip exceeds the available storage limit. Try a shorter clip.")
                 if time.monotonic() >= deadline:
                     raise ClipFailure("The import server timed out while fetching this clip.")
@@ -282,7 +287,9 @@ def fetch_clip(vod_url, start, end, folder, canceled, *, max_bytes, timeout, rep
         return None
     text, playlist_url = fetch_playlist(stream["url"])
     playlist, segment_start = window_playlist(text, playlist_url, start, end)
-    local = download_window(playlist, folder, canceled, max_bytes=max_bytes, deadline=deadline, report_bytes=report_bytes)
+    # Segments get half the scratch budget so the remuxed copy fits beside them.
+    local = download_window(playlist, folder, canceled, max_bytes=max_bytes // 2, deadline=deadline,
+                            report_bytes=report_bytes)
     if local is None:
         return None
     (folder / "window.m3u8").write_text(local, encoding="utf-8")
@@ -291,10 +298,8 @@ def fetch_clip(vod_url, start, end, folder, canceled, *, max_bytes, timeout, rep
         "-i", "window.m3u8", "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
         "-movflags", "+faststart", "-f", "mp4", "clip.mp4",
     ]
-    downloaded = folder_size(folder)
     remaining = max(1, deadline - time.monotonic())
-    if not run_limited(command, folder, canceled, max_bytes=max_bytes, timeout=remaining,
-                       report_bytes=report_bytes, baseline=downloaded):
+    if not run_limited(command, folder, canceled, max_bytes=max_bytes, timeout=remaining, report_bytes=report_bytes):
         return None
     for path in folder.iterdir():
         if path.name != "clip.mp4":
@@ -391,8 +396,9 @@ class ClipQueue:
             LOG.exception("Unexpected clip fetch error")
             error = "The import server couldn’t fetch this clip."
         with self.lock:
+            # Clip bytes are metered when delivered (shared with the stream proxy), not when fetched.
             if job.canceled.is_set():
-                self.store.record_import_update(job.id, "canceled", bytes_size=job.peak_bytes)
+                self.store.record_import_update(job.id, "canceled")
                 self._remove_locked(job.id)
                 return
             if error is None and not size:
@@ -402,9 +408,7 @@ class ClipQueue:
             job.state = "failed" if error else "ready"
             job.error = error
             job.meta = None if error else meta
-            self.store.record_import_update(
-                job.id, job.state, bytes_size=max(size, job.peak_bytes) if error else size, error=error,
-            )
+            self.store.record_import_update(job.id, job.state, error=error)
             if error:
                 shutil.rmtree(job.folder, ignore_errors=True)
             job.expiry = Timer(self.retention, self._expire, args=(job.id,))
