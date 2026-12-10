@@ -5,6 +5,8 @@ import wave
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from flask import Request
+
 from server import create_app
 from transcription import LANGUAGES, MAX_WAV_BYTES, model_settings
 
@@ -78,3 +80,18 @@ class TranscriptionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertIn("faster-whisper", response.json["error"])
         self.asr.transcribe.assert_not_called()
+
+    def test_slow_upload_does_not_claim_transcription_slot(self):
+        get_data = Request.get_data
+        responses = []
+
+        def while_uploading(request, *args, **kwargs):
+            if not responses:
+                responses.append(None)
+                responses[0] = self.post().status_code
+            return get_data(request, *args, **kwargs)
+
+        self.asr.transcribe.return_value = ([], "ar")
+        with unittest.mock.patch.object(Request, "get_data", while_uploading):
+            self.assertEqual(self.post().status_code, 200)
+        self.assertEqual(responses, [200])

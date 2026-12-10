@@ -572,18 +572,18 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
             return {"error": "Choose a supported caption language."}, 400
         if request.mimetype != "audio/wav":
             return {"error": "Upload clip audio as audio/wav."}, 415
+        if not speech_limiter.allow(g.user["id"]):
+            return {"error": "Too many caption requests. Try again in a minute."}, 429
+        request.max_content_length = MAX_WAV_BYTES
+        try:
+            pcm, duration = read_wav(request.get_data(cache=False))
+        except RequestEntityTooLarge:
+            return {"error": f"Auto-captions support up to {MAX_SECONDS} seconds of audio."}, 413
+        except ValueError as exc:
+            return {"error": str(exc)}, 400
         if not speech_slot.acquire(blocking=False):
             return {"error": "The caption server is busy. Try again in a moment."}, 429
         try:
-            if not speech_limiter.allow(g.user["id"]):
-                return {"error": "Too many caption requests. Try again in a minute."}, 429
-            request.max_content_length = MAX_WAV_BYTES
-            try:
-                pcm, duration = read_wav(request.get_data(cache=False))
-            except RequestEntityTooLarge:
-                return {"error": f"Auto-captions support up to {MAX_SECONDS} seconds of audio."}, 413
-            except ValueError as exc:
-                return {"error": str(exc)}, 400
             try:
                 segments, language = speech.transcribe(pcm, *model_settings(code, app.config))
                 return {"segments": timed_segments(segments, duration), "language": language}
