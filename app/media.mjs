@@ -51,9 +51,18 @@ export function coverFrame({ width, height }, sourceWidth, sourceHeight, crop) {
   ];
 }
 
-export function splitFrame({ width, height }, sourceWidth, sourceHeight, { facecam, gameplay }) {
+export function splitPanes({ width, height }) {
   const boundary = Math.round(height / 3);
-  return [[0, boundary, facecam], [boundary, height - boundary, gameplay]].map(([top, paneHeight, region]) => {
+  return {
+    facecam: { width, height: boundary, top: 0 },
+    gameplay: { width, height: height - boundary, top: boundary },
+  };
+}
+
+export function splitFrame(canvas, sourceWidth, sourceHeight, { facecam, gameplay }) {
+  const { width } = canvas;
+  const panes = splitPanes(canvas);
+  return [[panes.facecam, facecam], [panes.gameplay, gameplay]].map(([{ top, height: paneHeight }, region]) => {
     const scale = Math.max(width / sourceWidth, paneHeight / sourceHeight) * region.zoom / 100;
     const w = Math.min(sourceWidth, width / scale);
     const h = Math.min(sourceHeight, paneHeight / scale);

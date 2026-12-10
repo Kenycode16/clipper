@@ -49,6 +49,10 @@ export function createLevelMeter(windowSeconds = 0.5) {
 }
 
 export function findHighlights(levels, duration, clipLength, limit = 5) {
+  return findMoments(levels, duration, clipLength, limit).map(({ start, end }) => ({ start, end }));
+}
+
+export function findMoments(levels, duration, clipLength, limit = 5) {
   const length = Math.min(duration, clipLength);
   if (length <= 0 || limit <= 0) return [];
   const timeline = [...levels].sort((a, b) => a.time - b.time);
@@ -68,14 +72,14 @@ export function findHighlights(levels, duration, clipLength, limit = 5) {
     const sustained = energy / count;
     const backgroundCount = last - first - count;
     const background = backgroundCount >= 8 ? (sum - energy) / backgroundCount : 0;
-    return { time, score: sustained - background };
+    return { time, sustained, background, score: sustained - background };
   }).filter(({ score }) => score >= 0.01).sort((a, b) => b.score - a.score);
   const clips = [];
-  for (const { time } of ranked) {
+  for (const { time, sustained, background } of ranked) {
     const start = Math.max(0, Math.min(time - length * 0.4, duration - length));
     const end = start + length;
     if (clips.some(clip => start < clip.end - 1e-6 && end > clip.start + 1e-6)) continue;
-    clips.push({ start, end });
+    clips.push({ start, end, time, sustained, background });
     if (clips.length === limit) break;
   }
   return clips;

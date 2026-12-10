@@ -7,10 +7,10 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
-from yt_dlp import YoutubeDL
+from yt_dlp import YoutubeDL, parse_options
 
-from auth import GoogleOAuthClient, OAuthError
-from server import ImportFailure, create_app, download_vod, parse_vod_url, vod_format
+from auth import GoogleOAuthClient, OAuthError, is_allowed_return_to
+from server import ImportFailure, RateLimiter, create_app, download_vod, parse_vod_url, vod_download_args
 
 ORIGIN = "https://kenycode16.github.io"
 RETURN_TO = f"{ORIGIN}/clipper/app/"
@@ -44,24 +44,49 @@ class FakeGoogleOAuth(GoogleOAuthClient):
 
 
 class DownloaderTests(unittest.TestCase):
-    def test_selects_lower_quality_when_hls_estimate_exceeds_budget(self):
-        formats = [{
-            "format_id": str(height), "height": height, "ext": "mp4",
-            "vcodec": "h264", "acodec": "aac", "filesize_approx": estimate,
-        } for height, estimate in ((360, 400), (480, 850), (720, 1900))]
-        with YoutubeDL({"quiet": True}) as ydl:
-            selector = ydl.build_format_selector(vod_format(2000))
-            selected, = list(selector({"formats": formats}))
-        self.assertEqual(selected["format_id"], "480")
+    def test_highest_quality_is_selected_or_rejected_without_downgrade(self):
+        for budget, accepted in ((5000, 1), (2000, 0)):
+            with self.subTest(budget=budget):
+                formats = [{
+                    "format_id": fmt, "url": f"https://example.com/{fmt}.mp4",
+                    "height": height, "fps": fps, "ext": "mp4",
+                    "vcodec": "h264", "acodec": "aac", "filesize_approx": estimate,
+                } for fmt, height, fps, estimate in (
+                    ("480p", 480, 30, 850), ("1080p30", 1080, 30, 900),
+                    ("1080p60", 1080, 60, 1900),
+                )]
+                args, _ = vod_download_args(budget)
+                options = parse_options(["--ignore-config", "--skip-download", "--quiet", *args]).ydl_opts
+                with YoutubeDL(options) as ydl:
+                    result = ydl.process_video_result({
+                        "id": "vod", "title": "VOD", "formats": formats, "is_live": False,
+                    })
+                    self.assertEqual(result["format_id"], "1080p60")
+                    self.assertEqual(ydl._num_downloads, accepted)
 
-    def test_no_quality_fits_reports_limit(self):
+    def test_highest_quality_rejection_reports_limit(self):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
             (folder / "yt_dlp.py").write_text(
-                "raise SystemExit('ERROR: Requested format is not available.')\n",
+                "import sys\n"
+                "size_filter = sys.argv[sys.argv.index('--match-filters') + 1]\n"
+                "print(f'[download] VOD does not pass filter ({size_filter}), skipping ..')\n",
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(ImportFailure, "No available quality fits"):
+            with self.assertRaisesRegex(ImportFailure, "at its highest quality exceeds"):
+                download_vod(TWITCH_URL, folder, Event(), max_bytes=128 * 1024, timeout=5)
+
+    def test_verbose_diagnostics_do_not_use_scratch_or_trigger_file_limit(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            (folder / "yt_dlp.py").write_text(
+                "import sys\n"
+                "sys.stderr.write('x' * (512 * 1024))\n"
+                "size_filter = sys.argv[sys.argv.index('--match-filters') + 1]\n"
+                "print(f'\\n[download] VOD does not pass filter ({size_filter}), skipping ..')\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ImportFailure, "at its highest quality exceeds"):
                 download_vod(TWITCH_URL, folder, Event(), max_bytes=128 * 1024, timeout=5)
 
     def test_stalled_downloader_reports_failure(self):
@@ -165,6 +190,12 @@ class AuthTests(unittest.TestCase):
             f"{ORIGIN}/other-repo/",
             f"{ORIGIN}/clipper-evil/",
             f"{ORIGIN}/clipper/../other/",
+            f"{ORIGIN}/clipper/%2e./other/",
+            f"{ORIGIN}/clipper/..%2fother/",
+            f"{ORIGIN}/clipper/..\\other/",
+            f"{ORIGIN}/clipper",
+            f"{ORIGIN}/clipper/?{'x' * 2048}",
+            "https://[malformed/clipper/",
         ):
             resp = self.client.get(
                 f"/v1/auth/google/start?return_to={urllib.parse.quote(bad, safe='')}&nonce=browser-nonce-1234567890"
@@ -174,6 +205,11 @@ class AuthTests(unittest.TestCase):
             self.client.get(f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}").status_code,
             400,
         )
+
+    def test_return_paths_are_clipper_only_on_local_origins_too(self):
+        origin = "http://localhost:8000"
+        self.assertFalse(is_allowed_return_to(f"{origin}/app/", {origin}))
+        self.assertTrue(is_allowed_return_to(f"{origin}/clipper/app/?theme=dark", {origin}))
 
     def test_google_start_rate_limit_and_oauth_state_cap(self):
         with tempfile.TemporaryDirectory() as work:
@@ -186,6 +222,7 @@ class AuthTests(unittest.TestCase):
                     "VOD_AUTH_START_RATE_LIMIT": 2,
                     "VOD_AUTH_START_RATE_WINDOW": 60,
                     "VOD_MAX_OAUTH_STATES": 3,
+                    "VOD_TRUST_FLY_PROXY": True,
                 },
                 oauth_client=self.oauth,
                 clock=lambda: now[0],
@@ -202,6 +239,51 @@ class AuthTests(unittest.TestCase):
             # After TTL expires, new sign-in succeeds again
             now[0] += 601
             self.assertEqual(client.get(url, headers={"Fly-Client-IP": "1.1.1.1"}).status_code, 302)
+
+    def test_oauth_start_ignores_untrusted_forwarding_headers(self):
+        with tempfile.TemporaryDirectory() as work:
+            app = create_app({
+                "TESTING": True,
+                "VOD_WORK_DIR": work,
+                "VOD_TRUST_FLY_PROXY": False,
+                "VOD_AUTH_START_RATE_LIMIT": 1,
+            }, oauth_client=self.oauth)
+            client = app.test_client()
+            query = {"return_to": RETURN_TO, "nonce": "browser-nonce-1234567890"}
+            for address, expected in (("1.1.1.1", 302), ("2.2.2.2", 429)):
+                resp = client.get("/v1/auth/google/start", query_string=query, headers={
+                    "Fly-Client-IP": address,
+                    "X-Forwarded-For": address,
+                })
+                self.assertEqual(resp.status_code, expected)
+
+    def test_oauth_start_groups_ipv6_addresses_by_network(self):
+        with tempfile.TemporaryDirectory() as work:
+            app = create_app({
+                "TESTING": True,
+                "VOD_WORK_DIR": work,
+                "VOD_TRUST_FLY_PROXY": True,
+                "VOD_AUTH_START_RATE_LIMIT": 1,
+            }, oauth_client=self.oauth)
+            client = app.test_client()
+            query = {"return_to": RETURN_TO, "nonce": "browser-nonce-1234567890"}
+            for address, expected in (("2001:db8:0:1::1", 302), ("2001:db8:0:1::2", 429), ("2001:db8:0:2::1", 302)):
+                resp = client.get("/v1/auth/google/start", query_string=query, headers={"Fly-Client-IP": address})
+                self.assertEqual(resp.status_code, expected)
+
+    def test_rate_limiter_does_not_evict_live_keys(self):
+        limiter = RateLimiter(limit=1, max_keys=1, clock=lambda: self.now)
+        self.assertTrue(limiter.allow("first"))
+        self.assertFalse(limiter.allow("second"))
+        self.assertFalse(limiter.allow("first"))
+        self.now += 60
+        self.assertTrue(limiter.allow("second"))
+
+    def test_callback_rejects_return_path_from_legacy_state(self):
+        store = self.app.extensions["account_store"]
+        state, _ = store.create_oauth_state("google", f"{ORIGIN}/clipper/%2e%2e/other", "browser-nonce-1234567890")
+        resp = self.client.get("/v1/auth/google/callback", query_string={"state": state, "code": "alice-code"})
+        self.assertEqual(resp.status_code, 400)
 
     def test_handoff_rejects_mismatched_browser_nonce(self):
         start = self.client.get(
@@ -450,6 +532,53 @@ class ImportTests(unittest.TestCase):
         self.allowed_to_download.set()
         self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
 
+    def test_only_fetching_jobs_count_against_the_global_limit(self):
+        queue = self.app.extensions["import_queue"]
+        queue.max_concurrent = 1
+        failed_path, _ = self.start("https://www.twitch.tv/videos/99")
+        blocked = self.post(headers=self.bob_headers)
+        self.assertEqual(blocked.status_code, 409)
+        self.assertIn("server is busy", blocked.json["error"])
+
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(failed_path, headers=self.alice_headers).json["state"] == "failed")
+        bob_path, _ = self.start(headers=self.bob_headers)
+        self.expect(lambda: self.client.get(bob_path, headers=self.bob_headers).json["state"] == "ready")
+        self.assertEqual(self.client.get("/v1/auth/me", headers=self.bob_headers).json["usage"]["active_imports"], 0)
+        path, _ = self.start()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        self.assertEqual(self.client.head(f"{bob_path}/video", headers=self.bob_headers).status_code, 200)
+
+    def test_retained_recordings_reduce_the_next_imports_scratch_budget(self):
+        queue = self.app.extensions["import_queue"]
+        queue.max_concurrent = 1
+        path, _ = self.start()
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        with patch("server.shutil.disk_usage") as disk_usage:
+            disk_usage.return_value.free = 256 * 1024 ** 2
+            self.assertEqual(self.post(headers=self.bob_headers).status_code, 503)
+            disk_usage.return_value.free += 1024
+            bob_path, bob_job = self.start(headers=self.bob_headers)
+            self.assertEqual(queue.jobs[bob_job].max_bytes, 1024)
+            self.expect(lambda: self.client.get(bob_path, headers=self.bob_headers).json["state"] == "ready")
+
+    def test_scratch_reservation_only_subtracts_unwritten_bytes_from_active_fetches(self):
+        queue = self.app.extensions["import_queue"]
+        path, job_id = self.start()
+        first = queue.jobs[job_id]
+        written_bytes = 256 * 1024
+        (first.folder / "recording.mp4.part").write_bytes(b"x" * written_bytes)
+        remaining_bytes = first.max_bytes - written_bytes
+        second_budget = 300 * 1024
+        with patch("server.shutil.disk_usage") as disk_usage:
+            disk_usage.return_value.free = 256 * 1024 ** 2 + remaining_bytes + second_budget
+            bob_path, bob_job = self.start(headers=self.bob_headers)
+            self.assertEqual(queue.jobs[bob_job].max_bytes, second_budget)
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        self.expect(lambda: self.client.get(bob_path, headers=self.bob_headers).json["state"] == "ready")
+
     def test_per_user_concurrent_and_daily_import_limits(self):
         path1, _ = self.start(headers=self.alice_headers)
         # Same user cannot start a second concurrent import
@@ -586,6 +715,33 @@ class ImportTests(unittest.TestCase):
             self.assertEqual(usage["daily_bytes_used"], 256 * 1024)
             self.assertEqual(client.post("/v1/imports", json={"url": TWITCH_URL}, headers=hdrs).status_code, 429)
 
+    def test_failed_import_counts_bytes_even_if_downloader_removed_partial_file(self):
+        def download(url, folder, canceled, *, max_bytes, timeout, report_bytes):
+            partial_file = folder / "recording.mp4.part"
+            partial_file.write_bytes(b"x" * (256 * 1024))
+            report_bytes(partial_file.stat().st_size)
+            partial_file.unlink()
+            raise ImportFailure("Download failed.")
+
+        with patch("server.download_vod", side_effect=download):
+            app = create_app({
+                "TESTING": True,
+                "VOD_WORK_DIR": self.work_dir / "partial-cleanup",
+                "VOD_USER_DAILY_BYTES": 256 * 1024,
+            })
+            store = app.extensions["account_store"]
+            user = store.upsert_oauth_user("google", "sub-p", "Partial")
+            token, _ = store.create_session(user["id"])
+            headers = {"Authorization": f"Bearer {token}"}
+            client = app.test_client()
+            start = client.post("/v1/imports", json={"url": TWITCH_URL}, headers=headers)
+            self.assertEqual(start.status_code, 202)
+            path = f"/v1/imports/{start.json['id']}"
+            self.expect(lambda: client.get(path, headers=headers).json["state"] == "failed")
+            self.assertEqual(client.delete(path, headers=headers).status_code, 204)
+            self.assertEqual(client.get("/v1/auth/me", headers=headers).json["usage"]["daily_bytes_used"], 256 * 1024)
+            self.assertEqual(client.post("/v1/imports", json={"url": TWITCH_URL}, headers=headers).status_code, 429)
+
     def test_restart_marks_interrupted_fetching_imports_failed(self):
         with tempfile.TemporaryDirectory() as work:
             app1 = create_app(
@@ -595,6 +751,9 @@ class ImportTests(unittest.TestCase):
             store1 = app1.extensions["account_store"]
             user = store1.upsert_oauth_user("google", "sub-r", "Restart", "restart@example.com")
             store1.record_import_start("interrupted-job", user["id"], TWITCH_URL, "twitch-12345.mp4")
+            folder = Path(work) / "jobs" / "interrupted-job"
+            folder.mkdir()
+            (folder / "recording.mp4.part").write_bytes(b"x" * 1024)
             token, _ = store1.create_session(user["id"])
 
             # Simulate server restart on the same work_dir
@@ -607,6 +766,8 @@ class ImportTests(unittest.TestCase):
             me = client2.get("/v1/auth/me", headers=hdrs)
             self.assertEqual(me.status_code, 200)
             self.assertEqual(me.json["usage"]["daily_imports_used"], 0)
+            self.assertEqual(me.json["usage"]["daily_bytes_used"], 1024)
+            self.assertFalse(folder.exists())
             imports = client2.get("/v1/imports", headers=hdrs).json["imports"]
             self.assertEqual(imports[0]["status"], "failed")
 
@@ -615,6 +776,34 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
         self.assertEqual(self.client.get(path, headers=self.alice_headers).status_code, 404)
         self.expect(lambda: not (self.work_dir / "jobs" / job_id).exists())
+
+    def test_canceled_import_holds_user_slot_until_bytes_are_charged(self):
+        release = Event()
+
+        def download(url, folder, canceled):
+            (folder / "recording.mp4.part").write_bytes(b"x" * (256 * 1024))
+            release.wait(5)
+
+        app = create_app({
+            "TESTING": True,
+            "VOD_WORK_DIR": self.work_dir / "cancel-quota",
+            "VOD_USER_DAILY_BYTES": 256 * 1024,
+        }, downloader=download)
+        store = app.extensions["account_store"]
+        user = store.upsert_oauth_user("google", "sub-c", "Canceled")
+        token, _ = store.create_session(user["id"])
+        headers = {"Authorization": f"Bearer {token}"}
+        client = app.test_client()
+        try:
+            start = client.post("/v1/imports", json={"url": TWITCH_URL}, headers=headers)
+            self.assertEqual(start.status_code, 202)
+            path = f"/v1/imports/{start.json['id']}"
+            self.assertEqual(client.delete(path, headers=headers).status_code, 204)
+            self.assertEqual(client.post("/v1/imports", json={"url": TWITCH_URL}, headers=headers).status_code, 409)
+        finally:
+            release.set()
+        self.expect(lambda: client.get("/v1/auth/me", headers=headers).json["usage"]["daily_bytes_used"] == 256 * 1024)
+        self.assertEqual(client.post("/v1/imports", json={"url": TWITCH_URL}, headers=headers).status_code, 429)
 
     def test_only_one_video_reader_and_cancel_closes_it(self):
         self.recording = b"x" * (128 * 1024)
@@ -638,3 +827,68 @@ class ImportTests(unittest.TestCase):
             self.assertEqual(list(response.response), [])
             next_path, _ = self.start()
             self.expect(lambda: self.client.get(next_path, headers=self.alice_headers).json["state"] == "ready")
+
+    def test_retention_defers_cleanup_until_video_transfer_closes(self):
+        self.recording = b"x" * (128 * 1024)
+        path, job_id = self.start()
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        queue = self.app.extensions["import_queue"]
+        job = queue.jobs[job_id]
+        with self.client.get(f"{path}/video", headers=self.alice_headers, buffered=False) as response:
+            self.assertEqual(response.status_code, 200)
+            expiry = job.expiry
+            expiry.cancel()
+            queue._expire(job_id)
+            self.assertIsNot(job.expiry, expiry)
+            self.assertEqual(response.get_data(), self.recording)
+
+        job.expiry.cancel()
+        queue._expire(job_id)
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).status_code, 404)
+        self.assertFalse(job.folder.exists())
+
+    def test_delivery_limit_keeps_control_requests_and_ready_recordings_available(self):
+        self.allowed_to_download.set()
+        a, _ = self.start()
+        self.expect(lambda: self.client.get(a, headers=self.alice_headers).json["state"] == "ready")
+        b, _ = self.start()
+        self.expect(lambda: self.client.get(b, headers=self.alice_headers).json["state"] == "ready")
+        c, waiting_job_id = self.start(headers=self.bob_headers)
+        self.expect(lambda: self.client.get(c, headers=self.bob_headers).json["state"] == "ready")
+        queue = self.app.extensions["import_queue"]
+        waiting_job = queue.jobs[waiting_job_id]
+
+        with (
+            self.client.get(f"{a}/video", headers=self.alice_headers, buffered=False) as first,
+            self.client.get(f"{b}/video", headers=self.alice_headers, buffered=False) as second,
+        ):
+            self.assertEqual((first.status_code, second.status_code), (200, 200))
+            busy = self.client.get(f"{c}/video", headers=self.bob_headers)
+            self.assertEqual((busy.status_code, busy.json["code"]), (503, "delivery_busy"))
+            expiry = waiting_job.expiry
+            expiry.cancel()
+            queue._expire(waiting_job_id)
+            self.assertIsNot(waiting_job.expiry, expiry)
+            self.assertTrue(waiting_job.folder.exists())
+            self.assertEqual(self.client.get("/healthz").status_code, 200)
+            self.assertEqual(self.client.head(f"{c}/video", headers=self.bob_headers).status_code, 200)
+            self.assertEqual(self.client.delete(a, headers=self.alice_headers).status_code, 204)
+            self.assertEqual(self.client.get(f"{c}/video", headers=self.bob_headers).status_code, 503)
+
+        with self.client.get(f"{c}/video", headers=self.bob_headers) as available:
+            self.assertEqual((available.status_code, available.data), (200, self.recording))
+
+    def test_waiting_recording_expires_after_browser_stops_retrying(self):
+        path, job_id = self.start()
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        queue = self.app.extensions["import_queue"]
+        job = queue.jobs[job_id]
+        with patch("server.MAX_ACTIVE_DELIVERIES", 0):
+            self.assertEqual(self.client.get(f"{path}/video", headers=self.alice_headers).status_code, 503)
+        job.expiry.cancel()
+        with patch("server.time.monotonic", return_value=job.delivery_wait_until + 1):
+            queue._expire(job_id)
+        self.assertFalse(job.folder.exists())
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).status_code, 404)

@@ -91,6 +91,30 @@ test("surfaces a server failure and cleans it up without requesting video", asyn
   assert.deepEqual(calls, [[imports, "POST"], [job, undefined], [job, "DELETE"]]);
 });
 
+test("waits for a server delivery slot without releasing the recording", async () => {
+  const calls = [];
+  const stages = [];
+  const responses = [
+    Response.json({ id }, { status: 202 }), Response.json({ state: "ready" }),
+    Response.json({ code: "delivery_busy" }, { status: 503 }),
+    new Response("whole mp4", { headers: { "Content-Type": "video/mp4" } }),
+    new Response(null, { status: 204 }),
+  ];
+  const file = await importVod(parseVodLink(twitch), api, "test-key", {
+    signal: new AbortController().signal,
+    onStage: stage => stages.push(stage),
+    pollInterval: 0,
+    fetcher: async (url, options) => {
+      calls.push([url, options.method || "GET"]);
+      return responses.shift();
+    },
+  });
+  assert.deepEqual(calls, [[imports, "POST"], [job, "GET"], [`${job}/video`, "GET"],
+    [`${job}/video`, "GET"], [job, "DELETE"]]);
+  assert.deepEqual(stages, ["starting", "fetching", "waitingForDelivery", "downloading"]);
+  assert.equal(await file.text(), "whole mp4");
+});
+
 test("reports increasing server download progress and surfaces a stalled import", async () => {
   const stages = [];
   const responses = [
@@ -127,6 +151,41 @@ test("canceling a poll cancels the server job without reusing the aborted signal
     },
   }), { name: "AbortError" });
   assert.deepEqual(calls, [[imports, "POST"], [job, undefined], [job, "DELETE"]]);
+});
+
+test("polls faster for the first four seconds, then resumes the regular interval and can cancel the wait", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const controller = new AbortController();
+  const calls = [];
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const pending = importVod(parseVodLink(twitch), api, "test-key", {
+    signal: controller.signal,
+    onStage: () => {},
+    fetcher: async (url, options) => {
+      calls.push(options.method || "GET");
+      if (options.method === "POST") return Response.json({ id }, { status: 202 });
+      if (options.method === "DELETE") {
+        assert.equal(options.signal, undefined);
+        return new Response(null, { status: 204 });
+      }
+      assert.equal(url, job);
+      return Response.json({ state: "fetching" });
+    },
+  });
+  await settle();
+  assert.deepEqual(calls, ["POST", "GET"]);
+  for (const interval of [750, 750, 750, 750, 1000, 2000, 2000]) {
+    const before = calls.length;
+    t.mock.timers.tick(interval - 1);
+    await settle();
+    assert.equal(calls.length, before);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(calls.length, before + 1);
+  }
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.deepEqual(calls, ["POST", ...Array(8).fill("GET"), "DELETE"]);
 });
 
 test("canceling before the job receipt reports it immediately and still releases the server job", async () => {

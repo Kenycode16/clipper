@@ -1,4 +1,5 @@
 const vodPattern = /^https?:\/\/(?:www\.)?(?:twitch\.tv\/videos\/([0-9]{1,20})|kick\.com\/([a-z0-9_-]{1,64})\/videos\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))\/?(?:[?#][^\s]*)?$/i;
+const initialPollDelays = [750, 750, 750, 750, 1000];
 
 export function parseVodLink(value) {
   const match = vodPattern.exec(value.trim());
@@ -38,7 +39,7 @@ function waitToPoll(ms, signal) {
 }
 
 export async function importVod(vod, api, key, {
-  signal, onStage, fetcher = fetch, pollInterval = 2000,
+  signal, onStage, fetcher = fetch, pollInterval,
 }) {
   const imports = `${api}/v1/imports`;
   const headers = { Authorization: `Bearer ${key}` };
@@ -57,6 +58,7 @@ export async function importVod(vod, api, key, {
       const body = await response.json().catch(() => null);
       const error = new Error(body?.error || `The VOD import server returned an error (${response.status}).`);
       error.status = response.status;
+      if (body?.code) error.code = body.code;
       if (body?.usage) error.usage = body.usage;
       throw error;
     }
@@ -78,6 +80,7 @@ export async function importVod(vod, api, key, {
     signal.throwIfAborted();
     onStage("fetching");
     let received = 0;
+    let polls = 0;
     while (true) {
       const status = await (await request(job)).json();
       signal.throwIfAborted();
@@ -89,11 +92,21 @@ export async function importVod(vod, api, key, {
         received = receivedMiB;
         onStage("fetching", received);
       }
-      await waitToPoll(pollInterval, signal);
+      await waitToPoll(pollInterval ?? initialPollDelays[polls++] ?? 2000, signal);
     }
 
+    let response;
+    while (true) {
+      try {
+        response = await request(`${job}/video`);
+        break;
+      } catch (error) {
+        if (error.status !== 503 || error.code !== "delivery_busy") throw error;
+        onStage("waitingForDelivery");
+        await waitToPoll(pollInterval, signal);
+      }
+    }
     onStage("downloading");
-    const response = await request(`${job}/video`);
     if (response.headers.get("Content-Type") !== "video/mp4") {
       throw new Error("The import server didn’t return an MP4.");
     }
