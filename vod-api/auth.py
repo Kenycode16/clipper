@@ -472,12 +472,20 @@ class AccountStore:
                 (now, "The server restarted before this VOD finished importing."),
             )
 
-    def ready_auto_imports(self):
+    def add_import_bytes(self, job_id, size):
         with self.lock, self._connect() as conn:
-            return conn.execute(
-                "SELECT id, user_id, vod_url, filename, updated_at FROM import_usage "
-                "WHERE status = 'ready' AND auto_title IS NOT NULL",
-            ).fetchall()
+            conn.execute(
+                "UPDATE import_usage SET bytes_size = bytes_size + ?, updated_at = ? WHERE id = ?",
+                (int(size), self._now(), job_id),
+            )
+
+    def get_user_import(self, user_id, job_id):
+        with self.lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, vod_url, filename, auto_title FROM import_usage WHERE id = ? AND user_id = ? AND kind = 'import'",
+                (job_id, user_id),
+            ).fetchone()
+        return dict(row) if row else None
 
     def get_usage(
         self,

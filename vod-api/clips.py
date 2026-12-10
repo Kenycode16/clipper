@@ -16,7 +16,7 @@ from threading import Event, Lock, Thread, Timer
 from uuid import uuid4
 
 LOG = logging.getLogger(__name__)
-MAX_CLIP_SECONDS = 600
+MAX_CLIP_SECONDS = 30 * 60
 MAX_VOD_SECONDS = 72 * 60 * 60
 CLIP_HEIGHT = 1080
 MAX_PLAYLIST_BYTES = 8 * 1024 ** 2
@@ -46,7 +46,7 @@ def child_env():
 
 def clip_format_args():
     # Muxed HLS renditions only; prefer the native 1080p (60 fps when offered) rendition, never a larger one.
-    return ["--format", f"b[height<={CLIP_HEIGHT}]/b", "--format-sort-force", "--format-sort", f"res:{CLIP_HEIGHT},fps"]
+    return ["--format", f"b[height<={CLIP_HEIGHT}]", "--format-sort-force", "--format-sort", f"res:{CLIP_HEIGHT},fps"]
 
 
 def parse_clip_range(start, end):
@@ -55,7 +55,7 @@ def parse_clip_range(start, end):
     start, end = float(start), float(end)
     if not (math.isfinite(start) and math.isfinite(end)) or start < 0 or end > MAX_VOD_SECONDS:
         return None
-    if end - start < 0.25 or end - start > MAX_CLIP_SECONDS:
+    if end - start < 0.25 - 1e-6 or end - start > MAX_CLIP_SECONDS + 1e-6:
         return None
     return start, end
 
