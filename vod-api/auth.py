@@ -213,6 +213,11 @@ class AccountStore:
                     ON import_usage (user_id, created_at);
                 """
             )
+            for table in ("oauth_states", "auth_handoffs"):
+                cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                if "client_nonce_hash" not in cols:
+                    conn.execute(f"DELETE FROM {table}")
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN client_nonce_hash TEXT NOT NULL DEFAULT ''")
 
     def _now(self):
         return int(self.clock())

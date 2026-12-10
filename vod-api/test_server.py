@@ -205,6 +205,44 @@ class AuthTests(unittest.TestCase):
             auth_query = urllib.parse.parse_qs(urllib.parse.urlsplit(start.headers["Location"]).query)
             self.assertEqual(auth_query["redirect_uri"], ["https://custom-clipper.fly.dev/v1/auth/google/callback"])
 
+    def test_upgrades_existing_db_missing_client_nonce_hash(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as work:
+            db_path = Path(work) / "clipper.db"
+            with sqlite3.connect(db_path) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE oauth_states (
+                        state TEXT PRIMARY KEY,
+                        provider TEXT NOT NULL,
+                        code_verifier TEXT NOT NULL,
+                        return_to TEXT NOT NULL,
+                        expires_at INTEGER NOT NULL
+                    );
+                    CREATE TABLE auth_handoffs (
+                        code_hash TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        expires_at INTEGER NOT NULL
+                    );
+                    """
+                )
+            app = create_app(
+                {"TESTING": True, "VOD_WORK_DIR": work, "VOD_ALLOWED_ORIGINS": ORIGIN},
+                oauth_client=self.oauth,
+            )
+            client = app.test_client()
+            nonce = "upgrade-nonce-1234567890"
+            start = client.get(
+                f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}&nonce={nonce}"
+            )
+            self.assertEqual(start.status_code, 302)
+            state = urllib.parse.parse_qs(urllib.parse.urlsplit(start.headers["Location"]).query)["state"][0]
+            cb = client.get(f"/v1/auth/google/callback?state={state}&code=alice-code")
+            handoff = urllib.parse.parse_qs(urllib.parse.urlsplit(cb.headers["Location"]).fragment)["auth"][0]
+            ex = client.post("/v1/auth/exchange", json={"code": handoff, "nonce": nonce}, headers={"Origin": ORIGIN})
+            self.assertEqual(ex.status_code, 200)
+
     def test_oauth_cancel_and_exchange_error(self):
         start = self.client.get(
             f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}&nonce=browser-nonce-1234567890"
