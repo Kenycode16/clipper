@@ -432,6 +432,30 @@ class ImportTests(unittest.TestCase):
             usage = client.get("/v1/auth/me", headers=hdrs).json["usage"]
             self.assertLessEqual(usage["daily_bytes_used"], 256 * 1024)
 
+    def test_restart_marks_interrupted_fetching_imports_failed(self):
+        with tempfile.TemporaryDirectory() as work:
+            app1 = create_app(
+                {"TESTING": True, "VOD_WORK_DIR": work, "VOD_ALLOWED_ORIGINS": ORIGIN},
+                oauth_client=FakeGoogleOAuth(),
+            )
+            store1 = app1.extensions["account_store"]
+            user = store1.upsert_oauth_user("google", "sub-r", "Restart", "restart@example.com")
+            store1.record_import_start("interrupted-job", user["id"], TWITCH_URL, "twitch-12345.mp4")
+            token, _ = store1.create_session(user["id"])
+
+            # Simulate server restart on the same work_dir
+            app2 = create_app(
+                {"TESTING": True, "VOD_WORK_DIR": work, "VOD_ALLOWED_ORIGINS": ORIGIN},
+                oauth_client=FakeGoogleOAuth(),
+            )
+            client2 = app2.test_client()
+            hdrs = {"Authorization": f"Bearer {token}", "Origin": ORIGIN}
+            me = client2.get("/v1/auth/me", headers=hdrs)
+            self.assertEqual(me.status_code, 200)
+            self.assertEqual(me.json["usage"]["daily_imports_used"], 0)
+            imports = client2.get("/v1/imports", headers=hdrs).json["imports"]
+            self.assertEqual(imports[0]["status"], "failed")
+
     def test_cancel_active_download(self):
         path, job_id = self.start()
         self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)

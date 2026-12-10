@@ -177,6 +177,7 @@ class ImportQueue:
         if self.jobs_root.exists():
             shutil.rmtree(self.jobs_root)
         self.jobs_root.mkdir(parents=True, exist_ok=True)
+        self.store.fail_interrupted_imports()
 
     def _active_count_locked(self, owner_id):
         return sum(1 for job in self.jobs.values() if job.owner_id == owner_id and not job.canceled.is_set())

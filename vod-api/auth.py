@@ -402,6 +402,14 @@ class AccountStore:
                     (status, int(bytes_size), now, job_id),
                 )
 
+    def fail_interrupted_imports(self):
+        now = self._now()
+        with self.lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE import_usage SET status = 'failed', updated_at = ? WHERE status = 'fetching'",
+                (now,),
+            )
+
     def get_usage(
         self,
         user_id,
