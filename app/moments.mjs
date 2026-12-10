@@ -44,9 +44,15 @@ export function momentScore(features) {
 }
 
 export function rankMoments(moments, limit = 5) {
-  return moments
+  const ranked = moments
     .map((moment, index) => ({ moment, index }))
-    .sort((a, b) => b.moment.score - a.moment.score || a.index - b.index)
-    .slice(0, limit)
-    .map(({ moment }) => moment);
+    .sort((a, b) => b.moment.score - a.moment.score || a.index - b.index);
+  const selected = [];
+  for (const { moment } of ranked) {
+    if (selected.length >= limit) break;
+    if (!selected.some(clip => moment.start < clip.end - 1e-6 && moment.end > clip.start + 1e-6)) {
+      selected.push(moment);
+    }
+  }
+  return selected;
 }

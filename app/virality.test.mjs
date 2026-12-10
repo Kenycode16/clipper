@@ -46,6 +46,16 @@ test("uses only cues near the peak and tightens to onset and decay within clip l
   );
 });
 
+test("the final list keeps the highest-ranked non-overlapping refined clips", () => {
+  const candidates = fuseCandidates(audio, [{ time: 51, end: 52, strength: 1 }], 120, 30)
+    .map(candidate => {
+      const trimmed = refineBounds(candidate, [], 120, 30);
+      return { ...trimmed, ...momentScore(trimmed.features) };
+    });
+  assert.deepEqual(candidates.find(({ time }) => time === 51)?.start, 49.5);
+  assert.deepEqual(rankMoments(candidates).map(({ time }) => time), [90, 40]);
+});
+
 test("trimmed suggestions don't score sustained loudness outside their new bounds", () => {
   const levels = Array.from({ length: 240 }, (_, i) => {
     const time = i / 2 + 0.25;
