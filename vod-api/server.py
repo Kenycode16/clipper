@@ -12,7 +12,8 @@ from pathlib import Path
 from threading import Event, Lock, Thread, Timer
 from uuid import uuid4
 
-from flask import Flask, request, send_file
+from flask import Flask, Response, request
+from werkzeug.wsgi import FileWrapper
 
 GIB = 1024 ** 3
 LOG = logging.getLogger(__name__)
@@ -48,6 +49,16 @@ def workspace_size(folder):
     return total
 
 
+def limit_output_size(command, max_bytes):
+    return [
+        sys.executable, "-c",
+        "import os, resource, sys; limit = int(sys.argv[1]); "
+        "resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit)); "
+        "os.execv(sys.argv[2], sys.argv[2:])",
+        str(max_bytes), *command,
+    ]
+
+
 def download_vod(url, folder, canceled, *, max_bytes, timeout):
     command = [
         sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
@@ -57,15 +68,19 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout):
         "--remux-video", "mp4", "--output", "recording.%(ext)s", "--", url,
     ]
     deadline = time.monotonic() + timeout
+    env = os.environ.copy()
+    env.pop("VOD_API_KEY", None)
     with subprocess.Popen(
-        command, cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        limit_output_size(command, max_bytes), cwd=folder, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
     ) as process:
         try:
             while True:
                 if canceled.is_set():
                     return
                 result = process.poll()
-                if workspace_size(folder) > max_bytes or (
+                used_bytes = workspace_size(folder)
+                if used_bytes > max_bytes or (result not in (None, 0) and used_bytes == max_bytes) or (
                     shutil.disk_usage(folder).free < 256 * 1024 ** 2
                 ):
                     raise ImportFailure("This VOD exceeds the import server’s available storage.")
@@ -97,6 +112,22 @@ class ImportJob:
     expiry: Timer | None = None
 
 
+class MediaStream(FileWrapper):
+    def __init__(self, file):
+        super().__init__(file, buffer_size=64 * 1024)
+        self.lock = Lock()
+
+    def __next__(self):
+        with self.lock:
+            if self.file.closed:
+                raise StopIteration
+            return super().__next__()
+
+    def close(self):
+        with self.lock:
+            super().close()
+
+
 class ImportQueue:
     def __init__(self, work_dir, downloader, retention):
         self.folder = work_dir / "active-vod"
@@ -104,6 +135,7 @@ class ImportQueue:
         self.retention = retention
         self.lock = Lock()
         self.job = None
+        self.stream = None
         if self.folder.exists():
             shutil.rmtree(self.folder)
 
@@ -140,6 +172,9 @@ class ImportQueue:
     def remove(self):
         if self.job.expiry:
             self.job.expiry.cancel()
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
         if self.folder.exists():
             shutil.rmtree(self.folder)
         self.job = None
@@ -158,11 +193,15 @@ class ImportQueue:
                 return None
             return {"state": self.job.state, "error": self.job.error}
 
-    def open_media(self, job_id):
+    def open_media(self, job_id, *, head):
         with self.lock:
             if not self.job or self.job.id != job_id or self.job.state != "ready":
                 return None
-            return (self.folder / "recording.mp4").open("rb"), self.job.filename
+            path = self.folder / "recording.mp4"
+            stream = None
+            if not head and (self.stream is None or self.stream.file.closed):
+                stream = self.stream = MediaStream(path.open("rb"))
+            return stream, self.job.filename, path.stat().st_size
 
 
 def create_app(config=None, downloader=None):
@@ -238,12 +277,16 @@ def create_app(config=None, downloader=None):
 
     @app.get("/v1/imports/<job_id>/video")
     def video(job_id):
-        media = queue.open_media(job_id)
+        head = request.method == "HEAD"
+        media = queue.open_media(job_id, head=head)
         if not media:
             return {"error": "This VOD is not ready or has expired."}, 404
-        stream, filename = media
-        response = send_file(stream, mimetype="video/mp4", as_attachment=True, download_name=filename)
-        response.content_length = os.fstat(stream.fileno()).st_size
+        stream, filename, size = media
+        if not head and stream is None:
+            return {"error": "This VOD is already being downloaded."}, 409
+        response = Response(stream, mimetype="video/mp4")
+        response.headers.set("Content-Disposition", "attachment", filename=filename)
+        response.content_length = size
         return response
 
     return app

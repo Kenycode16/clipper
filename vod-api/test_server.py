@@ -1,15 +1,35 @@
+import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from threading import Event
+from unittest.mock import patch
 
-from server import ImportFailure, create_app, parse_vod_url
+from server import ImportFailure, create_app, download_vod, parse_vod_url
 
 ORIGIN = "https://kenycode16.github.io"
 HEADERS = {"Authorization": "Bearer test-key", "Origin": ORIGIN}
 TWITCH_URL = "https://www.twitch.tv/videos/12345"
 KICK_ID = "ccc6eadf-b085-439b-8a69-9897830a348d"
+
+
+class DownloaderTests(unittest.TestCase):
+    def test_child_file_size_limit_and_no_api_key(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work) / "output"
+            folder.mkdir()
+            (Path(work) / "yt_dlp.py").write_text(
+                "import os\n"
+                "assert 'VOD_API_KEY' not in os.environ\n"
+                "with open('recording.mp4', 'wb') as output:\n"
+                "    output.write(b'x' * 8192)\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"PYTHONPATH": work, "VOD_API_KEY": "test-key"}):
+                with self.assertRaisesRegex(ImportFailure, "available storage"):
+                    download_vod(TWITCH_URL, folder, Event(), max_bytes=4096, timeout=5)
+            self.assertEqual((folder / "recording.mp4").stat().st_size, 4096)
 
 
 class ImportTests(unittest.TestCase):
@@ -23,6 +43,7 @@ class ImportTests(unittest.TestCase):
         }, downloader=self.download)
         self.client = self.app.test_client()
         self.folder = Path(work.name) / "active-vod"
+        self.recording = b"mp4 fixture"
 
     def download(self, url, folder, canceled):
         while not self.allowed_to_download.wait(0.01):
@@ -30,7 +51,7 @@ class ImportTests(unittest.TestCase):
                 return
         if url.endswith("/99"):
             raise ImportFailure("This VOD was unavailable.")
-        (folder / "recording.mp4").write_bytes(b"mp4 fixture")
+        (folder / "recording.mp4").write_bytes(self.recording)
 
     def post(self, url=TWITCH_URL):
         return self.client.post("/v1/imports", json={"url": url}, headers=HEADERS)
@@ -97,6 +118,29 @@ class ImportTests(unittest.TestCase):
         self.client.delete(path, headers=HEADERS)
         self.assertEqual(self.client.get(path, headers=HEADERS).status_code, 404)
         self.expect(lambda: not self.folder.exists())
+
+    def test_only_one_video_reader_and_cancel_closes_it(self):
+        self.recording = b"x" * (128 * 1024)
+        path = self.start()
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=HEADERS).json["state"] == "ready")
+        url = f"{path}/video"
+        with self.client.get(url, headers=HEADERS, buffered=False) as response:
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.client.get(url, headers=HEADERS).status_code, 409)
+            with self.client.head(url, headers=HEADERS) as head:
+                self.assertEqual(head.status_code, 200)
+                self.assertEqual(head.content_length, len(self.recording))
+                self.assertEqual(head.data, b"")
+            self.assertLess(len(next(response.response)), len(self.recording))
+        with self.client.get(url, headers=HEADERS, buffered=False) as response:
+            self.assertEqual(response.status_code, 200)
+            self.assertLess(len(next(response.response)), len(self.recording))
+            self.assertEqual(self.client.delete(path, headers=HEADERS).status_code, 204)
+            self.assertFalse(self.folder.exists())
+            self.assertEqual(list(response.response), [])
+            next_path = self.start()
+            self.expect(lambda: self.client.get(next_path, headers=HEADERS).json["state"] == "ready")
 
     def test_download_failure_is_reported(self):
         path = self.start("https://www.twitch.tv/videos/99")
