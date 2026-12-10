@@ -17,12 +17,17 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 
 OAUTH_STATE_TTL = 10 * 60
+MAX_OAUTH_STATES = 500
 HANDOFF_TTL = 60
 SESSION_TTL = 30 * 24 * 60 * 60
 USAGE_WINDOW_SECONDS = 24 * 60 * 60
 
 
 class OAuthError(Exception):
+    pass
+
+
+class OAuthStateLimitError(OAuthError):
     pass
 
 
@@ -44,7 +49,14 @@ def is_allowed_return_to(url, allowed_origins):
     if parsed.username or parsed.password or parsed.fragment:
         return False
     origin = f"{parsed.scheme}://{parsed.netloc}"
-    return origin in allowed_origins
+    if origin not in allowed_origins:
+        return False
+    path = parsed.path or "/"
+    if ".." in path.split("/"):
+        return False
+    if parsed.hostname in ("localhost", "127.0.0.1"):
+        return path in ("/app", "/clipper") or path.startswith(("/app/", "/clipper/"))
+    return path == "/clipper" or path.startswith("/clipper/")
 
 
 def build_return_url(return_to, params):
@@ -145,10 +157,11 @@ class GoogleOAuthClient:
 
 
 class AccountStore:
-    def __init__(self, db_path, *, clock=time.time):
+    def __init__(self, db_path, *, clock=time.time, max_oauth_states=MAX_OAUTH_STATES):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.clock = clock
+        self.max_oauth_states = max_oauth_states
         self.lock = Lock()
         self._init_db()
 
@@ -229,6 +242,9 @@ class AccountStore:
         nonce_hash = hash_secret(client_nonce)
         with self.lock, self._connect() as conn:
             conn.execute("DELETE FROM oauth_states WHERE expires_at <= ?", (now,))
+            active_count = conn.execute("SELECT COUNT(*) AS count FROM oauth_states").fetchone()["count"]
+            if active_count >= self.max_oauth_states:
+                raise OAuthStateLimitError("Too many sign-in attempts in progress. Try again shortly.")
             conn.execute(
                 "INSERT INTO oauth_states (state, provider, code_verifier, return_to, client_nonce_hash, expires_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -431,11 +447,11 @@ class AccountStore:
             row = conn.execute(
                 """
                 SELECT
-                    COUNT(*) AS imports_used,
+                    COALESCE(SUM(CASE WHEN status != 'failed' THEN 1 ELSE 0 END), 0) AS imports_used,
                     COALESCE(SUM(bytes_size), 0) AS bytes_used,
-                    MIN(created_at) AS oldest_created_at
+                    MIN(CASE WHEN status != 'failed' OR bytes_size > 0 THEN created_at END) AS oldest_created_at
                 FROM import_usage
-                WHERE user_id = ? AND created_at > ? AND status != 'failed'
+                WHERE user_id = ? AND created_at > ?
                 """,
                 (user_id, since),
             ).fetchone()

@@ -15,17 +15,19 @@ from flask import Flask, Response, g, redirect, request
 from werkzeug.wsgi import FileWrapper
 
 from auth import (
+    MAX_OAUTH_STATES,
     USAGE_WINDOW_SECONDS,
     AccountStore,
     GoogleOAuthClient,
     OAuthError,
+    OAuthStateLimitError,
     build_return_url,
     is_allowed_return_to,
 )
 
 GIB = 1024 ** 3
 LOG = logging.getLogger(__name__)
-SENSITIVE_ENV_PREFIXES = ("VOD_", "GOOGLE_", "DISCORD_", "AUTH_", "FLY_")
+YT_DLP_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "TMPDIR", "SSL_CERT_FILE")
 VOD_URL = re.compile(
     r"https?://(?:www\.)?(?:twitch\.tv/videos/([0-9]{1,20})"
     r"|kick\.com/([a-z0-9_-]{1,64})/videos/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))"
@@ -80,7 +82,7 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout):
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith(SENSITIVE_ENV_PREFIXES)
+        if key in YT_DLP_ENV_ALLOWLIST
     }
     with subprocess.Popen(
         limit_output_size(command, max_bytes), cwd=folder, env=env,
@@ -256,9 +258,12 @@ class ImportQueue:
             error = "The import server couldn’t finish the download."
         with self.lock:
             if job.canceled.is_set():
-                self.store.record_import_update(job.id, "canceled")
+                canceled_bytes = workspace_size(job.folder) if job.folder.exists() else 0
+                self.store.record_import_update(job.id, "canceled", bytes_size=canceled_bytes)
                 self._remove_locked(job.id)
                 return
+            if error is not None and media_size == 0 and job.folder.exists():
+                media_size = workspace_size(job.folder)
             if error is None and media_size > 0:
                 usage = self.store.get_usage(
                     job.owner_id,
@@ -271,7 +276,6 @@ class ImportQueue:
                 if usage["daily_bytes_used"] + media_size > self.daily_bytes_limit:
                     limit_gib = self.daily_bytes_limit / GIB
                     error = f"This VOD exceeds your remaining daily download limit ({limit_gib:.1f} GiB)."
-                    media_size = 0
             job.state = "failed" if error else "ready"
             job.error = error
             self.store.record_import_update(job.id, job.state, bytes_size=media_size)
@@ -340,6 +344,45 @@ class ImportQueue:
             return stream, job.filename, path.stat().st_size
 
 
+class RateLimiter:
+    def __init__(self, *, limit=20, window_seconds=60, max_keys=1024, clock=time.time):
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self.max_keys = max_keys
+        self.clock = clock
+        self.lock = Lock()
+        self.hits = {}
+
+    def allow(self, key):
+        now = self.clock()
+        cutoff = now - self.window_seconds
+        with self.lock:
+            if len(self.hits) >= self.max_keys and key not in self.hits:
+                stale = [k for k, stamps in self.hits.items() if not stamps or stamps[-1] <= cutoff]
+                for k in stale:
+                    del self.hits[k]
+                if len(self.hits) >= self.max_keys:
+                    oldest_key = min(self.hits, key=lambda k: self.hits[k][-1])
+                    del self.hits[oldest_key]
+            recent = [stamp for stamp in self.hits.get(key, ()) if stamp > cutoff]
+            if len(recent) >= self.limit:
+                self.hits[key] = recent
+                return False
+            recent.append(now)
+            self.hits[key] = recent
+            return True
+
+
+def _client_ip():
+    fly_ip = (request.headers.get("Fly-Client-IP") or "").strip()
+    if fly_ip:
+        return fly_ip
+    forwarded = (request.headers.get("X-Forwarded-For") or "").strip()
+    if forwarded:
+        return forwarded.split(",", 1)[0].strip()
+    return request.remote_addr or "unknown"
+
+
 def _extract_bearer_token(header_value):
     if not isinstance(header_value, str):
         return None
@@ -364,6 +407,9 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
         VOD_USER_DAILY_IMPORTS=int(os.environ.get("VOD_USER_DAILY_IMPORTS", 5)),
         VOD_USER_DAILY_BYTES=int(os.environ.get("VOD_USER_DAILY_BYTES", 2 * GIB)),
         VOD_USAGE_WINDOW=int(os.environ.get("VOD_USAGE_WINDOW", USAGE_WINDOW_SECONDS)),
+        VOD_MAX_OAUTH_STATES=int(os.environ.get("VOD_MAX_OAUTH_STATES", MAX_OAUTH_STATES)),
+        VOD_AUTH_START_RATE_LIMIT=int(os.environ.get("VOD_AUTH_START_RATE_LIMIT", 20)),
+        VOD_AUTH_START_RATE_WINDOW=int(os.environ.get("VOD_AUTH_START_RATE_WINDOW", 60)),
         VOD_PUBLIC_BASE_URL=os.environ.get("VOD_PUBLIC_BASE_URL", ""),
         GOOGLE_CLIENT_ID=os.environ.get("GOOGLE_CLIENT_ID", ""),
         GOOGLE_CLIENT_SECRET=os.environ.get("GOOGLE_CLIENT_SECRET", ""),
@@ -377,7 +423,16 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
     origins = {origin.strip() for origin in app.config["VOD_ALLOWED_ORIGINS"].split(",") if origin.strip()}
     work_dir = Path(app.config["VOD_WORK_DIR"])
     work_dir.mkdir(parents=True, exist_ok=True)
-    store = AccountStore(work_dir / "clipper.db", clock=clock)
+    store = AccountStore(
+        work_dir / "clipper.db",
+        clock=clock,
+        max_oauth_states=int(app.config["VOD_MAX_OAUTH_STATES"]),
+    )
+    auth_start_limiter = RateLimiter(
+        limit=int(app.config["VOD_AUTH_START_RATE_LIMIT"]),
+        window_seconds=int(app.config["VOD_AUTH_START_RATE_WINDOW"]),
+        clock=clock,
+    )
     google = oauth_client or GoogleOAuthClient(
         app.config["GOOGLE_CLIENT_ID"],
         app.config["GOOGLE_CLIENT_SECRET"],
@@ -463,6 +518,8 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
 
     @app.get("/v1/auth/google/start")
     def google_start():
+        if not auth_start_limiter.allow(_client_ip()):
+            return {"error": "Too many sign-in attempts. Wait a minute and try again."}, 429
         return_to = (request.args.get("return_to") or "").strip()
         if not is_allowed_return_to(return_to, origins):
             return {"error": "Invalid return URL for sign-in."}, 400
@@ -471,7 +528,10 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
             return {"error": "Invalid sign-in nonce."}, 400
         if not google.configured:
             return redirect(build_return_url(return_to, {"auth_error": "not_configured"}), code=302)
-        state, code_verifier = store.create_oauth_state("google", return_to, client_nonce)
+        try:
+            state, code_verifier = store.create_oauth_state("google", return_to, client_nonce)
+        except OAuthStateLimitError as exc:
+            return {"error": str(exc)}, 429
         auth_url = google.authorization_url(
             redirect_uri=callback_uri("google"),
             state=state,

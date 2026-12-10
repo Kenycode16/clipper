@@ -42,20 +42,23 @@ class FakeGoogleOAuth(GoogleOAuthClient):
 
 
 class DownloaderTests(unittest.TestCase):
-    def test_child_file_size_limit_and_no_secrets(self):
+    def test_child_file_size_limit_and_env_allowlist(self):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work) / "output"
             folder.mkdir()
-            (Path(work) / "yt_dlp.py").write_text(
+            (folder / "yt_dlp.py").write_text(
                 "import os\n"
-                "for name in ('VOD_API_KEY', 'GOOGLE_CLIENT_SECRET', 'FLY_API_TOKEN'):\n"
-                "    assert name not in os.environ, name\n"
+                "allowed = {'PATH', 'HOME', 'LANG', 'TMPDIR', 'SSL_CERT_FILE'}\n"
+                "assert set(os.environ).issubset(allowed), sorted(set(os.environ) - allowed)\n"
+                "assert os.environ.get('TMPDIR') == '/tmp/clipper-test-tmp'\n"
                 "with open('recording.mp4', 'wb') as output:\n"
                 "    output.write(b'x' * 8192)\n",
                 encoding="utf-8",
             )
             with patch.dict(os.environ, {
+                "TMPDIR": "/tmp/clipper-test-tmp",
                 "PYTHONPATH": work,
+                "AWS_SECRET_ACCESS_KEY": "aws-secret",
                 "VOD_API_KEY": "test-key",
                 "GOOGLE_CLIENT_SECRET": "top-secret",
                 "FLY_API_TOKEN": "fly-secret",
@@ -124,7 +127,16 @@ class AuthTests(unittest.TestCase):
             self.assertEqual(start.headers["Location"], f"{RETURN_TO}#auth_error=not_configured")
 
     def test_rejects_disallowed_return_to_and_missing_nonce(self):
-        for bad in ("", "https://evil.example/app/", "javascript:alert(1)", f"{ORIGIN}/app/#frag"):
+        for bad in (
+            "",
+            "https://evil.example/app/",
+            "javascript:alert(1)",
+            f"{ORIGIN}/app/#frag",
+            f"{ORIGIN}/",
+            f"{ORIGIN}/other-repo/",
+            f"{ORIGIN}/clipper-evil/",
+            f"{ORIGIN}/clipper/../other/",
+        ):
             resp = self.client.get(
                 f"/v1/auth/google/start?return_to={urllib.parse.quote(bad, safe='')}&nonce=browser-nonce-1234567890"
             )
@@ -133,6 +145,34 @@ class AuthTests(unittest.TestCase):
             self.client.get(f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}").status_code,
             400,
         )
+
+    def test_google_start_rate_limit_and_oauth_state_cap(self):
+        with tempfile.TemporaryDirectory() as work:
+            now = [1_700_000_000]
+            app = create_app(
+                {
+                    "TESTING": True,
+                    "VOD_WORK_DIR": work,
+                    "VOD_ALLOWED_ORIGINS": ORIGIN,
+                    "VOD_AUTH_START_RATE_LIMIT": 2,
+                    "VOD_AUTH_START_RATE_WINDOW": 60,
+                    "VOD_MAX_OAUTH_STATES": 3,
+                },
+                oauth_client=self.oauth,
+                clock=lambda: now[0],
+            )
+            client = app.test_client()
+            url = f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}&nonce=browser-nonce-1234567890"
+            # Per-IP rate limit triggers on the 3rd request from IP 1.1.1.1
+            self.assertEqual(client.get(url, headers={"Fly-Client-IP": "1.1.1.1"}).status_code, 302)
+            self.assertEqual(client.get(url, headers={"Fly-Client-IP": "1.1.1.1"}).status_code, 302)
+            self.assertEqual(client.get(url, headers={"Fly-Client-IP": "1.1.1.1"}).status_code, 429)
+            # Different IP fills the 3rd global oauth_states slot; 4th hits global cap
+            self.assertEqual(client.get(url, headers={"Fly-Client-IP": "2.2.2.2"}).status_code, 302)
+            self.assertEqual(client.get(url, headers={"Fly-Client-IP": "2.2.2.2"}).status_code, 429)
+            # After TTL expires, new sign-in succeeds again
+            now[0] += 601
+            self.assertEqual(client.get(url, headers={"Fly-Client-IP": "1.1.1.1"}).status_code, 302)
 
     def test_handoff_rejects_mismatched_browser_nonce(self):
         start = self.client.get(
@@ -468,7 +508,46 @@ class ImportTests(unittest.TestCase):
             states = sorted([client.get(p1, headers=hdrs).json["state"], client.get(p2, headers=hdrs).json["state"]])
             self.assertEqual(states, ["failed", "ready"])
             usage = client.get("/v1/auth/me", headers=hdrs).json["usage"]
-            self.assertLessEqual(usage["daily_bytes_used"], 256 * 1024)
+            # Both downloaded payloads count against daily bytes, blocking further imports
+            self.assertEqual(usage["daily_imports_used"], 1)
+            self.assertEqual(usage["daily_bytes_used"], 320 * 1024)
+            self.assertEqual(client.delete(p1, headers=hdrs).status_code, 204)
+            self.assertEqual(client.delete(p2, headers=hdrs).status_code, 204)
+            self.assertEqual(client.post("/v1/imports", json={"url": TWITCH_URL}, headers=hdrs).status_code, 429)
+
+    def test_failed_oversized_import_counts_downloaded_bytes_against_daily_quota(self):
+        with tempfile.TemporaryDirectory() as work:
+            def oversized_dl(url, folder, canceled):
+                (folder / "recording.part").write_bytes(b"x" * (256 * 1024))
+                raise ImportFailure("This VOD exceeds the available storage limit.")
+
+            app = create_app(
+                {
+                    "TESTING": True,
+                    "VOD_WORK_DIR": work,
+                    "VOD_ALLOWED_ORIGINS": ORIGIN,
+                    "VOD_USER_DAILY_IMPORTS": 5,
+                    "VOD_USER_DAILY_BYTES": 256 * 1024,
+                },
+                downloader=oversized_dl,
+                oauth_client=FakeGoogleOAuth(),
+            )
+            store = app.extensions["account_store"]
+            user = store.upsert_oauth_user("google", "sub-o", "Over", "over@example.com")
+            token, _ = store.create_session(user["id"])
+            hdrs = {"Authorization": f"Bearer {token}", "Origin": ORIGIN}
+            client = app.test_client()
+
+            r = client.post("/v1/imports", json={"url": TWITCH_URL}, headers=hdrs)
+            self.assertEqual(r.status_code, 202)
+            path = f"/v1/imports/{r.json['id']}"
+            self.expect(lambda: client.get(path, headers=hdrs).json["state"] == "failed")
+            self.assertEqual(client.delete(path, headers=hdrs).status_code, 204)
+
+            usage = client.get("/v1/auth/me", headers=hdrs).json["usage"]
+            self.assertEqual(usage["daily_imports_used"], 0)
+            self.assertEqual(usage["daily_bytes_used"], 256 * 1024)
+            self.assertEqual(client.post("/v1/imports", json={"url": TWITCH_URL}, headers=hdrs).status_code, 429)
 
     def test_restart_marks_interrupted_fetching_imports_failed(self):
         with tempfile.TemporaryDirectory() as work:
