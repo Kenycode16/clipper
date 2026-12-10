@@ -27,7 +27,13 @@ export function createLevelMeter(windowSeconds = 0.5) {
         const next = Math.min(frameCount, Math.max(frame + 1,
           Math.ceil(((index + 1) * windowSeconds - timestamp) * sampleRate - 1e-6)));
         const window = windows[index] ??= { energy: 0, count: 0, end: 0 };
-        for (let i = frame * channels; i < next * channels; i++) window.energy += samples[i] ** 2;
+        let energy = window.energy;
+        const end = next * channels;
+        for (let i = frame * channels; i < end; i++) {
+          const sample = samples[i];
+          energy += sample * sample;
+        }
+        window.energy = energy;
         window.count += (next - frame) * channels;
         window.end = timestamp + next / sampleRate;
         frame = next;

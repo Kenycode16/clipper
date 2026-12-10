@@ -34,6 +34,13 @@ test("incremental windows preserve stereo energy, late timestamps and gaps", () 
   ]);
 });
 
+test("incremental energy keeps sample order across packet boundaries", () => {
+  const meter = createLevelMeter();
+  meter.add(0, 16, 1, 1, Float32Array.of(1));
+  meter.add(1 / 16, 16, 1, 7, new Float32Array(7).fill(2 ** -27));
+  assert.deepEqual(meter.levels(), [{ time: 0.25, rms: Math.sqrt(1 / 8) }]);
+});
+
 test("ranks sustained reactions above steady loud gameplay and short transients", () => {
   const levels = Array.from({ length: 480 }, (_, index) => {
     const time = index / 2 + 0.25;
