@@ -8,6 +8,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryFile
 from threading import Event, Lock, Thread, Timer
 from uuid import uuid4
 
@@ -70,23 +71,34 @@ def limit_output_size(command, max_bytes):
     ]
 
 
-def download_vod(url, folder, canceled, *, max_bytes, timeout):
+def vod_format(max_bytes):
+    # HLS fixup can briefly hold both the original and the remuxed MP4.
+    estimated_limit = max_bytes * 19 // 40
+    fits = f"[filesize<=?{estimated_limit}][filesize_approx<=?{estimated_limit}]"
+    return "/".join(f"{candidate}{fits}" for candidate in (
+        "b[height<=720][ext=mp4]", "b[height<=720]", "b[ext=mp4]", "b",
+    ))
+
+
+def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120):
     command = [
         sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
         "--no-progress", "--socket-timeout", "20", "--abort-on-unavailable-fragments",
         "--match-filters", "!is_live",
-        "--format", "b[height<=720][ext=mp4]/b[height<=720]/b[ext=mp4]/b",
+        "--compat-options", "manifest-filesize-approx", "--format", vod_format(max_bytes),
         "--remux-video", "mp4", "--output", "recording.%(ext)s", "--", url,
     ]
-    deadline = time.monotonic() + timeout
+    last_growth = time.monotonic()
+    deadline = last_growth + timeout
+    peak_bytes = 0
     env = {
         key: value
         for key, value in os.environ.items()
         if key in YT_DLP_ENV_ALLOWLIST
     }
-    with subprocess.Popen(
+    with TemporaryFile(dir=folder) as diagnostic, subprocess.Popen(
         limit_output_size(command, max_bytes), cwd=folder, env=env,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        stdout=subprocess.DEVNULL, stderr=diagnostic, start_new_session=True,
     ) as process:
         try:
             while True:
@@ -100,19 +112,28 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout):
                     raise ImportFailure("This VOD exceeds the available storage limit.")
                 if result is not None:
                     break
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if now >= deadline:
                     raise ImportFailure("The import server timed out while fetching this VOD.")
-                canceled.wait(1)
+                if used_bytes > peak_bytes:
+                    peak_bytes = used_bytes
+                    last_growth = now
+                if now - last_growth >= stall_timeout:
+                    raise ImportFailure("The VOD stopped downloading on the server. Try again later.")
+                canceled.wait(min(1, stall_timeout))
         finally:
             if process.poll() is None:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-    media = folder / "recording.mp4"
-    if result != 0 or not media.is_file() or media.stat().st_size == 0:
-        LOG.warning("VOD downloader did not produce an MP4 (exit status %s)", result)
-        raise ImportFailure("Couldn’t fetch this VOD. Check that it is public and still available.")
+        media = folder / "recording.mp4"
+        if result != 0 or not media.is_file() or media.stat().st_size == 0:
+            diagnostic.seek(max(0, diagnostic.seek(0, os.SEEK_END) - 4096))
+            if b"Requested format is not available" in diagnostic.read(4096):
+                raise ImportFailure("No available quality fits this import’s storage or remaining daily download limit. Try a shorter VOD.")
+            LOG.warning("VOD downloader did not produce an MP4 (exit status %s)", result)
+            raise ImportFailure("Couldn’t fetch this VOD. Check that it is public and still available.")
 
 
 @dataclass
@@ -328,7 +349,16 @@ class ImportQueue:
             job = self.jobs.get(job_id)
             if not job or job.owner_id != owner_id or job.canceled.is_set():
                 return None
-            return {"state": job.state, "error": job.error}
+            status = {"state": job.state, "error": job.error}
+            if job.state == "fetching":
+                received_bytes = 0
+                for name in ("recording.mp4.part", "recording.mp4"):
+                    try:
+                        received_bytes = max(received_bytes, (job.folder / name).stat().st_size)
+                    except FileNotFoundError:
+                        pass
+                status["received_bytes"] = received_bytes
+            return status
 
     def open_media(self, job_id, owner_id, *, head):
         with self.lock:

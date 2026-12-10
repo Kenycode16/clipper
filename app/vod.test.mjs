@@ -91,6 +91,24 @@ test("surfaces a server failure and cleans it up without requesting video", asyn
   assert.deepEqual(calls, [[imports, "POST"], [job, undefined], [job, "DELETE"]]);
 });
 
+test("reports increasing server download progress and surfaces a stalled import", async () => {
+  const stages = [];
+  const responses = [
+    Response.json({ id }, { status: 202 }),
+    Response.json({ state: "fetching", received_bytes: 2 * 1024 ** 2 + 12 }),
+    Response.json({ state: "fetching", received_bytes: 1024 ** 2 }),
+    Response.json({ state: "failed", error: "The VOD stopped downloading on the server." }),
+    new Response(null, { status: 204 }),
+  ];
+  await assert.rejects(importVod(parseVodLink(twitch), api, "test-key", {
+    signal: new AbortController().signal,
+    onStage: (...args) => stages.push(args),
+    pollInterval: 0,
+    fetcher: async () => responses.shift(),
+  }), /stopped downloading/);
+  assert.deepEqual(stages, [["starting"], ["fetching"], ["fetching", 2]]);
+});
+
 test("canceling a poll cancels the server job without reusing the aborted signal", async () => {
   const controller = new AbortController();
   const calls = [];

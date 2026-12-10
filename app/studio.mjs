@@ -457,7 +457,11 @@ $("vod-import").addEventListener("submit", async event => {
   try {
     recording = await importVod(vod, api, authToken, {
       signal: vodController.signal,
-      onStage: stage => { status.textContent = vodStages[stage]; },
+      onStage: (stage, receivedMiB) => {
+        status.textContent = stage === "fetching" && receivedMiB
+          ? `Fetching the full VOD on the server… ${receivedMiB} MiB downloaded.`
+          : vodStages[stage];
+      },
     });
   } catch (error) {
     if (error.status === 401) {
