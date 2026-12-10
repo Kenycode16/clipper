@@ -14,7 +14,7 @@ function isSkin(r, g, b) {
   const y = 0.299 * r + 0.587 * g + 0.114 * b;
   const cb = 128 - 0.1687 * r - 0.3313 * g + 0.5 * b;
   const cr = 128 + 0.5 * r - 0.4187 * g - 0.0813 * b;
-  return y > 35 && y < 240 && cb >= 77 && cb <= 127 && cr >= 137 && cr <= 173;
+  return y > 35 && cb >= 77 && cb <= 127 && cr >= 137 && cr <= 173;
 }
 
 // Letterbox and pillarbox bars stay near black in every sampled frame.
