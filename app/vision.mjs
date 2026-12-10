@@ -158,14 +158,24 @@ function findBorderedFacecam(frames, lumas, width, height, bounds, activity) {
       }
     }
   }
-  // Static HUD panels have borders too, so take the best-framed box whose inside changes.
+  // Static HUD panels have borders too, so take the best-framed box whose inside changes,
+  // skipping boxes that mostly contain a static panel already ruled out.
   found.sort((a, b) => b.score - a.score);
+  const ruledOut = [];
   for (const { score, rect } of found.slice(0, 8)) {
+    if (ruledOut.some(panel => overlap(panel, rect) > 0.5 * panel.width * panel.height)) continue;
     const inner = insetRect(rect, 1);
     const { skin, motion } = regionStats(inner, width, frames, activity);
     if (motion >= 0.5) return { rect: inner, confidence: clamp(score + Math.min(0.2, skin * 1.5), 0, 1), method: "border" };
+    ruledOut.push(rect);
   }
   return null;
+}
+
+function overlap(a, b) {
+  const w = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const h = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  return w > 0 && h > 0 ? w * h : 0;
 }
 
 function insetRect(rect, pixels) {
