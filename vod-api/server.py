@@ -27,6 +27,7 @@ from auth import (
 )
 
 GIB = 1024 ** 3
+MIN_FREE_BYTES = 256 * 1024 ** 2
 LOG = logging.getLogger(__name__)
 YT_DLP_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "TMPDIR", "SSL_CERT_FILE")
 VOD_URL = re.compile(
@@ -121,7 +122,7 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120
                 if canceled.is_set():
                     return
                 if used_bytes > max_bytes or (exited and exited.si_status and used_bytes == max_bytes) or (
-                    shutil.disk_usage(folder).free < 256 * 1024 ** 2
+                    shutil.disk_usage(folder).free < MIN_FREE_BYTES
                 ):
                     raise ImportFailure("This VOD exceeds the available storage limit.")
                 if exited:
@@ -229,7 +230,7 @@ class ImportQueue:
         self.jobs_root.mkdir(parents=True, exist_ok=True)
 
     def _active_count_locked(self, owner_id):
-        return sum(1 for job in self.jobs.values() if job.owner_id == owner_id)
+        return sum(1 for job in self.jobs.values() if job.owner_id == owner_id and job.state == "fetching")
 
     def usage_for(self, owner_id):
         with self.lock:
@@ -251,7 +252,8 @@ class ImportQueue:
                     "You already have a VOD import in progress. Wait for it to finish or cancel it first.",
                     409,
                 )
-            if len(self.jobs) >= self.max_concurrent:
+            fetching = [job for job in self.jobs.values() if job.state == "fetching"]
+            if len(fetching) >= self.max_concurrent:
                 return None, ("The import server is busy. Try again after a current VOD finishes.", 409)
             usage = self.store.get_usage(
                 owner_id,
@@ -273,6 +275,11 @@ class ImportQueue:
                     f"You’ve reached your daily VOD download limit ({limit_gib:.1f} GiB). Try again later.",
                     429,
                 )
+            # Finished files already reduce free space; fetching jobs can still grow.
+            free_bytes = shutil.disk_usage(self.jobs_root).free - MIN_FREE_BYTES
+            available_bytes = free_bytes - sum(job.max_bytes for job in fetching)
+            if available_bytes <= 0:
+                return None, ("The import server has no free scratch space. Try again after a recording is released.", 503)
             job_id = uuid4().hex
             folder = self.jobs_root / job_id
             folder.mkdir(parents=True, exist_ok=False)
@@ -281,7 +288,7 @@ class ImportQueue:
                 url=url,
                 filename=filename,
                 folder=folder,
-                max_bytes=min(self.max_bytes, remaining_bytes * 2),
+                max_bytes=min(self.max_bytes, remaining_bytes * 2, available_bytes),
                 id=job_id,
             )
             self.jobs[job.id] = job

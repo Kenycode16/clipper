@@ -531,6 +531,37 @@ class ImportTests(unittest.TestCase):
         self.allowed_to_download.set()
         self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
 
+    def test_only_fetching_jobs_count_against_the_global_limit(self):
+        queue = self.app.extensions["import_queue"]
+        queue.max_concurrent = 1
+        failed_path, _ = self.start("https://www.twitch.tv/videos/99")
+        blocked = self.post(headers=self.bob_headers)
+        self.assertEqual(blocked.status_code, 409)
+        self.assertIn("server is busy", blocked.json["error"])
+
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(failed_path, headers=self.alice_headers).json["state"] == "failed")
+        bob_path, _ = self.start(headers=self.bob_headers)
+        self.expect(lambda: self.client.get(bob_path, headers=self.bob_headers).json["state"] == "ready")
+        self.assertEqual(self.client.get("/v1/auth/me", headers=self.bob_headers).json["usage"]["active_imports"], 0)
+        path, _ = self.start()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        self.assertEqual(self.client.head(f"{bob_path}/video", headers=self.bob_headers).status_code, 200)
+
+    def test_retained_recordings_reduce_the_next_imports_scratch_budget(self):
+        queue = self.app.extensions["import_queue"]
+        queue.max_concurrent = 1
+        path, _ = self.start()
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        with patch("server.shutil.disk_usage") as disk_usage:
+            disk_usage.return_value.free = 256 * 1024 ** 2
+            self.assertEqual(self.post(headers=self.bob_headers).status_code, 503)
+            disk_usage.return_value.free += 1024
+            bob_path, bob_job = self.start(headers=self.bob_headers)
+            self.assertEqual(queue.jobs[bob_job].max_bytes, 1024)
+            self.expect(lambda: self.client.get(bob_path, headers=self.bob_headers).json["state"] == "ready")
+
     def test_per_user_concurrent_and_daily_import_limits(self):
         path1, _ = self.start(headers=self.alice_headers)
         # Same user cannot start a second concurrent import
