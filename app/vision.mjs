@@ -158,15 +158,15 @@ function findBorderedFacecam(frames, lumas, width, height, bounds, activity) {
       }
     }
   }
-  // Static HUD panels have borders too, so take the best-framed box whose inside changes,
-  // skipping boxes that mostly contain a static panel already ruled out.
+  // HUD panels and score counters have borders too, so take the best-framed box with
+  // changing content and some skin tones, skipping boxes that mostly contain a panel already ruled out.
   found.sort((a, b) => b.score - a.score);
   const ruledOut = [];
   for (const { score, rect } of found.slice(0, 8)) {
     if (ruledOut.some(panel => overlap(panel, rect) > 0.5 * panel.width * panel.height)) continue;
     const inner = insetRect(rect, 1);
     const { skin, motion } = regionStats(inner, width, frames, activity);
-    if (motion >= 0.5) return { rect: inner, confidence: clamp(score + Math.min(0.2, skin * 1.5), 0, 1), method: "border" };
+    if (motion >= 0.5 && skin >= MIN_CAM_SKIN) return { rect: inner, confidence: clamp(score + Math.min(0.2, skin * 1.5), 0, 1), method: "border" };
     ruledOut.push(rect);
   }
   return null;
@@ -273,6 +273,7 @@ export function bestWindow(weights, from, to, size) {
 
 // Smallest split-pane zoom whose crop fits inside `rect` (source pixels), positioned around the focus point.
 export const MAX_ZOOM = 1600;
+const MIN_CAM_SKIN = 0.02;
 
 export function fitRegion(rect, sourceWidth, sourceHeight, pane, focus = {}) {
   const aspect = pane.width / pane.height;

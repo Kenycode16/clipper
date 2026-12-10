@@ -63,6 +63,18 @@ test("skips a static bordered HUD panel and finds the live facecam", () => {
   assert.equal(describeCorner(facecam.rect), "bottom-left");
 });
 
+test("ignores a bordered box with changing content but no person", () => {
+  const hud = { x: 168, y: 92, width: 50, height: 22 };
+  const counter = Array.from({ length: 10 }, (_, i) => {
+    const pixels = frame(i, { hud });
+    for (let y = hud.y + 6; y < hud.y + hud.height - 6; y++) {
+      for (let x = hud.x + 6 + i * 3; x < hud.x + 14 + i * 3; x++) pixels.set([240, 240, 240, 255], (y * W + x) * 4);
+    }
+    return pixels;
+  });
+  assert.equal(analyzeFrames(counter, W, H).facecam, null);
+});
+
 test("fitRegion keeps a small facecam crop inside the camera", () => {
   const pane = { width: 1080, height: 640 };
   const rect = { x: 1700, y: 40, width: 150, height: 110 };
