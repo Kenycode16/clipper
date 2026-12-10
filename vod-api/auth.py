@@ -174,6 +174,11 @@ class AccountStore:
     def _init_db(self):
         with self.lock, self._connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL")
+            tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "import_usage" in tables and "vod_library" not in tables:
+                conn.execute("ALTER TABLE import_usage RENAME TO vod_library")
+            conn.execute("DROP INDEX IF EXISTS idx_vod_library_user_created")
+            conn.execute("DROP INDEX IF EXISTS idx_vod_library_user_filename")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS users (
@@ -212,7 +217,7 @@ class AccountStore:
                     expires_at INTEGER NOT NULL,
                     last_used_at INTEGER NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS import_usage (
+                CREATE TABLE IF NOT EXISTS vod_library (
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                     vod_url TEXT NOT NULL,
@@ -222,16 +227,16 @@ class AccountStore:
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_import_usage_user_created
-                    ON import_usage (user_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_vod_library_user_created
+                    ON vod_library (user_id, created_at);
                 CREATE TABLE IF NOT EXISTS transfer_usage (
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                     minute INTEGER NOT NULL,
                     bytes INTEGER NOT NULL,
                     PRIMARY KEY (user_id, minute)
                 );
-                CREATE INDEX IF NOT EXISTS idx_import_usage_user_filename
-                    ON import_usage (user_id, filename);
+                CREATE INDEX IF NOT EXISTS idx_vod_library_user_filename
+                    ON vod_library (user_id, filename);
                 CREATE TABLE IF NOT EXISTS vod_completion (
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                     platform TEXT NOT NULL,
@@ -258,7 +263,7 @@ class AccountStore:
                     vod_url TEXT NOT NULL,
                     title TEXT NOT NULL,
                     status TEXT NOT NULL,
-                    job_id TEXT REFERENCES import_usage(id),
+                    job_id TEXT REFERENCES vod_library(id),
                     error TEXT,
                     UNIQUE(channel_id, vod_id)
                 );
@@ -269,13 +274,14 @@ class AccountStore:
                 if "client_nonce_hash" not in cols:
                     conn.execute(f"DELETE FROM {table}")
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN client_nonce_hash TEXT NOT NULL DEFAULT ''")
-            cols = {row["name"] for row in conn.execute("PRAGMA table_info(import_usage)")}
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(vod_library)")}
             if "auto_title" not in cols:
-                conn.execute("ALTER TABLE import_usage ADD COLUMN auto_title TEXT")
+                conn.execute("ALTER TABLE vod_library ADD COLUMN auto_title TEXT")
             if "error" not in cols:
-                conn.execute("ALTER TABLE import_usage ADD COLUMN error TEXT")
+                conn.execute("ALTER TABLE vod_library ADD COLUMN error TEXT")
             if "kind" not in cols:
-                conn.execute("ALTER TABLE import_usage ADD COLUMN kind TEXT NOT NULL DEFAULT 'import'")
+                conn.execute("ALTER TABLE vod_library ADD COLUMN kind TEXT NOT NULL DEFAULT 'vod'")
+            conn.execute("UPDATE vod_library SET kind = 'vod' WHERE kind = 'import'")
 
     def _now(self):
         return int(self.clock())
@@ -443,13 +449,13 @@ class AccountStore:
             cursor = conn.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_secret(token),))
             return cursor.rowcount > 0
 
-    def record_import_start(self, job_id, user_id, vod_url, filename, archive_id=None, kind="import"):
+    def record_vod_start(self, job_id, user_id, vod_url, filename, archive_id=None, kind="vod"):
         now = self._now()
         with self.lock, self._connect() as conn:
             archive = conn.execute("SELECT title FROM channel_archives WHERE id = ?", (archive_id,)).fetchone()
             conn.execute(
                 """
-                INSERT INTO import_usage
+                INSERT INTO vod_library
                     (id, user_id, vod_url, filename, status, bytes_size, created_at, updated_at, auto_title, kind)
                 VALUES (?, ?, ?, ?, 'fetching', 0, ?, ?, ?, ?)
                 """,
@@ -460,53 +466,40 @@ class AccountStore:
                     "UPDATE channel_archives SET status = 'started', job_id = ? WHERE id = ?", (job_id, archive_id),
                 )
 
-    def record_import_update(self, job_id, status, bytes_size=None, error=None):
+    def record_vod_update(self, job_id, status, bytes_size=None, error=None):
         now = self._now()
         with self.lock, self._connect() as conn:
             if bytes_size is None:
                 conn.execute(
-                    "UPDATE import_usage SET status = ?, updated_at = ? WHERE id = ?",
+                    "UPDATE vod_library SET status = ?, updated_at = ? WHERE id = ?",
                     (status, now, job_id),
                 )
             else:
                 conn.execute(
-                    "UPDATE import_usage SET status = ?, bytes_size = ?, updated_at = ?, error = ? WHERE id = ?",
+                    "UPDATE vod_library SET status = ?, bytes_size = ?, updated_at = ?, error = ? WHERE id = ?",
                     (status, int(bytes_size), now, error, job_id),
                 )
 
-    def reuse_archive_import(self, archive_id, user_id, filename, active_job_id):
+    def reuse_archive_vod(self, archive_id, user_id, filename, active_job_id):
         with self.lock, self._connect() as conn:
             job_id = active_job_id
             if job_id is None:
                 prior = conn.execute(
-                    "SELECT id FROM import_usage WHERE user_id = ? AND filename = ? "
+                    "SELECT id FROM vod_library WHERE user_id = ? AND filename = ? "
                     "AND status IN ('ready', 'completed') ORDER BY updated_at DESC LIMIT 1",
                     (user_id, filename),
                 ).fetchone()
                 if not prior:
                     return None
                 job_id = prior["id"]
-                conn.execute("UPDATE import_usage SET status = 'completed' WHERE id = ?", (job_id,))
+                conn.execute("UPDATE vod_library SET status = 'completed' WHERE id = ?", (job_id,))
             conn.execute(
-                "UPDATE import_usage SET auto_title = COALESCE(auto_title, "
+                "UPDATE vod_library SET auto_title = COALESCE(auto_title, "
                 "(SELECT title FROM channel_archives WHERE id = ?)) WHERE id = ?",
                 (archive_id, job_id),
             )
             conn.execute("UPDATE channel_archives SET status = 'started', job_id = ? WHERE id = ?", (job_id, archive_id))
             return job_id
-
-    def fail_interrupted_imports(self, sizes):
-        now = self._now()
-        with self.lock, self._connect() as conn:
-            conn.executemany(
-                "UPDATE import_usage SET bytes_size = MAX(bytes_size, ?) "
-                "WHERE id = ? AND status IN ('fetching', 'canceled')",
-                ((size, job_id) for job_id, size in sizes.items()),
-            )
-            conn.execute(
-                "UPDATE import_usage SET status = 'failed', updated_at = ?, error = ? WHERE status = 'fetching'",
-                (now, "The server restarted before this VOD finished importing."),
-            )
 
     def add_transfer_bytes(self, user_id, size):
         """Meters proxied stream bytes by when they were sent, independent of library rows."""
@@ -527,10 +520,10 @@ class AccountStore:
             ).fetchone()
         return row is not None
 
-    def get_user_import(self, user_id, job_id):
+    def get_user_vod(self, user_id, job_id):
         with self.lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT id, vod_url, filename, auto_title FROM import_usage WHERE id = ? AND user_id = ? AND kind = 'import'",
+                "SELECT id, vod_url, filename, auto_title FROM vod_library WHERE id = ? AND user_id = ? AND kind = 'vod'",
                 (job_id, user_id),
             ).fetchone()
         return dict(row) if row else None
@@ -539,10 +532,8 @@ class AccountStore:
         self,
         user_id,
         *,
-        daily_imports_limit,
+        daily_vods_limit,
         daily_bytes_limit,
-        max_concurrent,
-        active_imports,
         window_seconds=USAGE_WINDOW_SECONDS,
     ):
         now = self._now()
@@ -551,10 +542,10 @@ class AccountStore:
             row = conn.execute(
                 """
                 SELECT
-                    COALESCE(SUM(CASE WHEN status != 'failed' AND kind = 'import' THEN 1 ELSE 0 END), 0) AS imports_used,
+                    COALESCE(SUM(CASE WHEN status != 'failed' AND kind = 'vod' THEN 1 ELSE 0 END), 0) AS vods_used,
                     COALESCE(SUM(bytes_size), 0) AS bytes_used,
                     MIN(CASE WHEN status != 'failed' OR bytes_size > 0 THEN created_at END) AS oldest_created_at
-                FROM import_usage
+                FROM vod_library
                 WHERE user_id = ? AND created_at > ?
                 """,
                 (user_id, since),
@@ -564,29 +555,27 @@ class AccountStore:
                 "WHERE user_id = ? AND minute > ?",
                 (user_id, since - 60),
             ).fetchone()
-        imports_used = int(row["imports_used"]) if row else 0
+        vods_used = int(row["vods_used"]) if row else 0
         bytes_used = (int(row["bytes_used"]) if row else 0) + int(transfers["bytes_used"])
         oldest = min((t for t in (row["oldest_created_at"] if row else None, transfers["oldest"]) if t is not None),
                      default=None)
         resets_at = int(oldest) + window_seconds if oldest is not None else None
         return {
-            "daily_imports_used": imports_used,
-            "daily_imports_limit": daily_imports_limit,
+            "daily_vods_used": vods_used,
+            "daily_vods_limit": daily_vods_limit,
             "daily_bytes_used": bytes_used,
             "daily_bytes_limit": daily_bytes_limit,
-            "active_imports": active_imports,
-            "max_concurrent_imports": max_concurrent,
             "window_hours": max(1, window_seconds // 3600),
             "resets_at": resets_at,
         }
 
-    def list_user_imports(self, user_id, limit=10, *, automatic_only=False):
+    def list_user_vods(self, user_id, limit=10, *, automatic_only=False):
         with self.lock, self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT id, vod_url, filename, status, bytes_size, created_at, updated_at, auto_title, error
-                FROM import_usage
-                WHERE user_id = ? AND kind = 'import' AND (NOT ? OR auto_title IS NOT NULL)
+                FROM vod_library
+                WHERE user_id = ? AND kind = 'vod' AND (NOT ? OR auto_title IS NOT NULL)
                 ORDER BY status = 'ready' AND auto_title IS NOT NULL DESC, created_at DESC
                 LIMIT ?
                 """,
@@ -594,10 +583,10 @@ class AccountStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def latest_user_import(self, user_id, filename):
+    def latest_user_vod(self, user_id, filename):
         with self.lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT id FROM import_usage WHERE user_id = ? AND filename = ? "
+                "SELECT id FROM vod_library WHERE user_id = ? AND filename = ? "
                 "AND status IN ('ready', 'completed') ORDER BY updated_at DESC LIMIT 1",
                 (user_id, filename),
             ).fetchone()
@@ -610,13 +599,13 @@ class AccountStore:
         names = [f"{platform}-{vod_id}.mp4" for vod_id in vod_ids]
         states = dict.fromkeys(vod_ids, "new")
         with self.lock, self._connect() as conn:
-            imports = conn.execute(
-                f"SELECT DISTINCT filename FROM import_usage WHERE user_id = ? AND filename IN ({markers}) "
+            opened = conn.execute(
+                f"SELECT DISTINCT filename FROM vod_library WHERE user_id = ? AND filename IN ({markers}) "
                 "AND status IN ('ready', 'completed')",
                 (user_id, *names),
             )
-            for row in imports:
-                states[row["filename"].removeprefix(f"{platform}-").removesuffix(".mp4")] = "imported"
+            for row in opened:
+                states[row["filename"].removeprefix(f"{platform}-").removesuffix(".mp4")] = "opened"
             done = conn.execute(
                 f"SELECT vod_id FROM vod_completion WHERE user_id = ? AND platform = ? AND vod_id IN ({markers})",
                 (user_id, platform, *vod_ids),
@@ -680,15 +669,15 @@ class AccountStore:
                     a.title AS latest_title, a.vod_url AS latest_vod_url,
                     COALESCE(i.status, a.status) AS latest_status,
                     COALESCE(i.error, a.error) AS latest_error,
-                    (SELECT prior.vod_url FROM channel_archives prior JOIN import_usage job ON prior.job_id = job.id
+                    (SELECT prior.vod_url FROM channel_archives prior JOIN vod_library job ON prior.job_id = job.id
                      WHERE prior.channel_id = c.id AND job.status IN ('ready', 'completed')
-                     ORDER BY prior.id DESC LIMIT 1) AS last_imported_vod_url
+                     ORDER BY prior.id DESC LIMIT 1) AS last_vod_url
                 FROM linked_channels c
                 LEFT JOIN channel_archives a ON a.id = (
                     SELECT id FROM channel_archives WHERE channel_id = c.id AND status != 'seen'
                     ORDER BY id DESC LIMIT 1
                 )
-                LEFT JOIN import_usage i ON a.job_id = i.id
+                LEFT JOIN vod_library i ON a.job_id = i.id
                 WHERE c.user_id = ?
                 ORDER BY c.linked_at, c.id
                 """,

@@ -194,7 +194,7 @@ class ClipApiTests(unittest.TestCase):
         self.app = create_app(
             {
                 "TESTING": True, "VOD_WORK_DIR": work.name, "VOD_ALLOWED_ORIGINS": ORIGIN,
-                "VOD_RETENTION": 60, "VOD_USER_DAILY_IMPORTS": 1, "VOD_USER_DAILY_BYTES": 256 * 1024,
+                "VOD_RETENTION": 60, "VOD_USER_DAILY_VODS": 1, "VOD_USER_DAILY_BYTES": 256 * 1024,
                 "VOD_CLIP_RATE_LIMIT": 3,
             },
             oauth_client=FakeGoogleOAuth(),
@@ -244,14 +244,14 @@ class ClipApiTests(unittest.TestCase):
         self.assertEqual(video.mimetype, "video/mp4")
         self.assertEqual(video.data, b"native clip")
         video.close()
-        imports = self.client.get("/v1/imports", headers=self.alice).json
-        self.assertEqual(imports["imports"], [])
-        self.assertEqual(imports["usage"]["daily_imports_used"], 0)
-        self.assertEqual(imports["usage"]["daily_bytes_used"], len(b"native clip"))
+        library = self.client.get("/v1/library", headers=self.alice).json
+        self.assertEqual(library["library"], [])
+        self.assertEqual(library["usage"]["daily_vods_used"], 0)
+        self.assertEqual(library["usage"]["daily_bytes_used"], len(b"native clip"))
         again = self.client.get(f"{path}/video", headers=self.alice)
         self.assertEqual(again.data, b"native clip")
         again.close()
-        usage = self.client.get("/v1/imports", headers=self.alice).json["usage"]
+        usage = self.client.get("/v1/library", headers=self.alice).json["usage"]
         self.assertEqual(usage["daily_bytes_used"], 2 * len(b"native clip"))
         self.assertEqual(self.client.delete(path, headers=self.alice).status_code, 204)
         self.assertEqual(self.client.get(path, headers=self.alice).status_code, 404)

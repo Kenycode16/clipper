@@ -1,7 +1,6 @@
 import http.client
 import ipaddress
 import logging
-import shutil
 import os
 import re
 import time
@@ -88,11 +87,11 @@ class MediaStream(FileWrapper):
 
 
 class VodRegistry:
-    """Records opened VODs for daily limits and the automatic-import list; no recording is downloaded."""
+    """Records opened VODs for daily limits and the linked-channel VOD list; no recording is downloaded."""
 
-    def __init__(self, store, *, daily_imports_limit=5, daily_bytes_limit=2 * GIB, usage_window=USAGE_WINDOW_SECONDS):
+    def __init__(self, store, *, daily_vods_limit=5, daily_bytes_limit=2 * GIB, usage_window=USAGE_WINDOW_SECONDS):
         self.store = store
-        self.daily_imports_limit = daily_imports_limit
+        self.daily_vods_limit = daily_vods_limit
         self.daily_bytes_limit = daily_bytes_limit
         self.usage_window = usage_window
         self.lock = Lock()
@@ -100,17 +99,15 @@ class VodRegistry:
     def usage_for(self, owner_id):
         return self.store.get_usage(
             owner_id,
-            daily_imports_limit=self.daily_imports_limit,
+            daily_vods_limit=self.daily_vods_limit,
             daily_bytes_limit=self.daily_bytes_limit,
-            max_concurrent=1,
-            active_imports=0,
             window_seconds=self.usage_window,
         )
 
     def limit_error(self, owner_id, *, reopen=False):
         usage = self.usage_for(owner_id)
-        if not reopen and usage["daily_imports_used"] >= self.daily_imports_limit:
-            return f"You’ve reached your daily limit of {self.daily_imports_limit} VODs. Try again later.", 429
+        if not reopen and usage["daily_vods_used"] >= self.daily_vods_limit:
+            return f"You’ve reached your daily limit of {self.daily_vods_limit} VODs. Try again later.", 429
         if usage["daily_bytes_used"] >= self.daily_bytes_limit:
             limit_gib = self.daily_bytes_limit / GIB
             return f"You’ve reached your daily VOD streaming limit ({limit_gib:.1f} GiB). Try again later.", 429
@@ -119,19 +116,19 @@ class VodRegistry:
     def start(self, owner_id, url, filename, *, archive_id=None):
         with self.lock:
             if archive_id is not None:
-                job_id = self.store.reuse_archive_import(archive_id, owner_id, filename, None)
+                job_id = self.store.reuse_archive_vod(archive_id, owner_id, filename, None)
                 if job_id:
                     return job_id, None
             else:
-                job_id = self.store.latest_user_import(owner_id, filename)
+                job_id = self.store.latest_user_vod(owner_id, filename)
                 if job_id:
                     return job_id, None
             error = self.limit_error(owner_id)
             if error:
                 return None, error
             job_id = uuid4().hex
-            self.store.record_import_start(job_id, owner_id, url, filename, archive_id)
-            self.store.record_import_update(job_id, "ready" if archive_id else "completed")
+            self.store.record_vod_start(job_id, owner_id, url, filename, archive_id)
+            self.store.record_vod_update(job_id, "ready" if archive_id else "completed")
             return job_id, None
 
 
@@ -249,7 +246,7 @@ def create_app(
         VOD_MAX_RESOLVES=int(os.environ.get("VOD_MAX_RESOLVES", 2)),
         VOD_STREAM_RATE_LIMIT=int(os.environ.get("VOD_STREAM_RATE_LIMIT", 60)),
         VOD_PROXY_RATE_LIMIT=int(os.environ.get("VOD_PROXY_RATE_LIMIT", 1800)),
-        VOD_USER_DAILY_IMPORTS=int(os.environ.get("VOD_USER_DAILY_IMPORTS", 5)),
+        VOD_USER_DAILY_VODS=int(os.environ.get("VOD_USER_DAILY_VODS", 5)),
         VOD_USER_DAILY_BYTES=int(os.environ.get("VOD_USER_DAILY_BYTES", 2 * GIB)),
         VOD_CLIP_MAX_BYTES=int(os.environ.get("VOD_CLIP_MAX_BYTES", 4 * GIB)),
         VOD_CLIP_TIMEOUT=int(os.environ.get("VOD_CLIP_TIMEOUT", 15 * 60)),
@@ -274,8 +271,6 @@ def create_app(
     origins = {origin.strip() for origin in app.config["VOD_ALLOWED_ORIGINS"].split(",") if origin.strip()}
     work_dir = Path(app.config["VOD_WORK_DIR"])
     work_dir.mkdir(parents=True, exist_ok=True)
-    for legacy in ("jobs", "active-vod"):
-        shutil.rmtree(work_dir / legacy, ignore_errors=True)
     speech = asr if asr is not None else WhisperASR(str(work_dir / "asr-models"))
     speech_slot = Lock()
     speech_limiter = RateLimiter(limit=6, window_seconds=60, clock=clock)
@@ -302,10 +297,9 @@ def create_app(
         userinfo_url=app.config["GOOGLE_USERINFO_URL"],
     )
 
-    store.fail_interrupted_imports({})
     registry = VodRegistry(
         store,
-        daily_imports_limit=app.config["VOD_USER_DAILY_IMPORTS"],
+        daily_vods_limit=app.config["VOD_USER_DAILY_VODS"],
         daily_bytes_limit=app.config["VOD_USER_DAILY_BYTES"],
         usage_window=app.config["VOD_USAGE_WINDOW"],
     )
@@ -365,7 +359,7 @@ def create_app(
             return None
         origin = request.headers.get("Origin")
         if origin and origin not in origins:
-            return {"error": "This site is not allowed to use the import server."}, 403
+            return {"error": "This site is not allowed to use the VOD server."}, 403
         if request.method == "OPTIONS":
             return "", 204
         if request.path in public_api_paths or request.path.startswith(signed_path_prefix):
@@ -375,7 +369,7 @@ def create_app(
         if not user:
             if request.path.startswith("/v1/transcribe"):
                 return {"error": "Sign in with Google to generate captions."}, 401
-            return {"error": "Sign in with Google to use private VOD imports."}, 401
+            return {"error": "Sign in with Google to stream VODs."}, 401
         g.user = user
         g.auth_token = token
         return None
@@ -527,10 +521,10 @@ def create_app(
         store.revoke_session(g.auth_token)
         return "", 204
 
-    @app.get("/v1/imports")
-    def list_imports():
+    @app.get("/v1/library")
+    def list_vods():
         return {
-            "imports": store.list_user_imports(g.user["id"], automatic_only=request.args.get("automatic") == "1"),
+            "library": store.list_user_vods(g.user["id"], automatic_only=request.args.get("automatic") == "1"),
             "usage": registry.usage_for(g.user["id"]),
         }
 
@@ -577,7 +571,7 @@ def create_app(
         owner = g.user["id"]
         if not completion_limiter.allow(owner):
             return {"error": "Too many Done updates. Try again shortly."}, 429
-        if body["done"] and not store.latest_user_import(owner, vod[1]):
+        if body["done"] and not store.latest_user_vod(owner, vod[1]):
             return {"error": "Open this VOD before marking it Done."}, 404
         store.set_vod_done(owner, platform, vod_id, body["done"])
         return {"status": store.vod_states(owner, platform, [vod_id])[vod_id]}
@@ -585,7 +579,7 @@ def create_app(
     @app.post("/v1/channels")
     def link_channel():
         if app.config["VOD_CHANNEL_POLL_INTERVAL"] <= 0:
-            return {"error": "Automatic VOD imports are disabled on this server."}, 503
+            return {"error": "Linked channels are disabled on this server."}, 503
         body = request.get_json(silent=True)
         channel = parse_channel(body.get("channel"), body.get("platform")) if isinstance(body, dict) else None
         if not channel:
@@ -609,8 +603,8 @@ def create_app(
         if not isinstance(body, dict):
             body = {}
         usage_id = None
-        if body.get("import_id") is not None:
-            item = store.get_user_import(owner_id, body["import_id"]) if isinstance(body["import_id"], str) else None
+        if body.get("library_id") is not None:
+            item = store.get_user_vod(owner_id, body["library_id"]) if isinstance(body["library_id"], str) else None
             vod = parse_vod_url(item["vod_url"]) if item else None
             if not vod:
                 return {"error": "This VOD is no longer in your library."}, 404
@@ -619,7 +613,7 @@ def create_app(
             vod = parse_vod_url(body.get("url"))
             if not vod:
                 return {"error": "Paste a public Twitch or Kick VOD link, not a channel, clip, or live stream."}, 400
-            usage_id = store.latest_user_import(owner_id, vod[1])
+            usage_id = store.latest_user_vod(owner_id, vod[1])
         error = registry.limit_error(owner_id, reopen=usage_id is not None)
         if error:
             return {"error": error[0], "usage": registry.usage_for(owner_id)}, error[1]

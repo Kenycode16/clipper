@@ -185,7 +185,7 @@ def download_window(playlist, folder, canceled, *, max_bytes, deadline, report_b
                     if total > max_bytes or shutil.disk_usage(folder).free < MIN_FREE_BYTES:
                         raise ClipFailure("This clip exceeds the available storage limit. Try a shorter clip.")
                     if time.monotonic() >= deadline:
-                        raise ClipFailure("The import server timed out while fetching this clip.")
+                        raise ClipFailure("The VOD server timed out while fetching this clip.")
                     if canceled.is_set():
                         return None
                     out.write(chunk)
@@ -241,7 +241,7 @@ def run_limited(command, folder, canceled, *, max_bytes, timeout, report_bytes=N
                 if used > max_bytes or shutil.disk_usage(folder).free < MIN_FREE_BYTES:
                     raise ClipFailure("This clip exceeds the available storage limit. Try a shorter clip.")
                 if time.monotonic() >= deadline:
-                    raise ClipFailure("The import server timed out while fetching this clip.")
+                    raise ClipFailure("The VOD server timed out while fetching this clip.")
         finally:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -281,7 +281,7 @@ def fetch_clip(vod_url, start, end, folder, canceled, *, max_bytes, timeout, rep
     deadline = time.monotonic() + timeout
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        raise ClipFailure("The import server can't export clips right now.")
+        raise ClipFailure("The VOD server can't export clips right now.")
     stream = resolve_stream(vod_url)
     if canceled.is_set():
         return None
@@ -362,7 +362,7 @@ class ClipQueue:
             if any(job.owner_id == owner_id for job in fetching):
                 return None, ("A clip is already being fetched for your account. Wait for it to finish.", 409)
             if len(fetching) >= self.max_concurrent:
-                return None, ("The import server is busy fetching other clips. Try again shortly.", 409)
+                return None, ("The VOD server is busy fetching other clips. Try again shortly.", 409)
             usage = self.usage_for(owner_id)
             remaining = self.daily_bytes_limit - usage["daily_bytes_used"]
             if remaining <= 0:
@@ -373,11 +373,11 @@ class ClipQueue:
             reserved = sum(max(0, job.max_bytes - job.peak_bytes) for job in fetching)
             available = shutil.disk_usage(self.root).free - MIN_FREE_BYTES - reserved
             if available <= 0:
-                return None, ("The import server has no free scratch space. Try again shortly.", 503)
+                return None, ("The VOD server has no free scratch space. Try again shortly.", 503)
             job = ClipJob(owner_id, url, start, end, None, min(self.max_bytes, remaining * 2, available))
             job.folder = self.root / job.id
             job.folder.mkdir()
-            self.store.record_import_start(job.id, owner_id, url, filename, kind="clip")
+            self.store.record_vod_start(job.id, owner_id, url, filename, kind="clip")
             self.jobs[job.id] = job
             Thread(target=self.run, args=(job,), daemon=True).start()
             return job.id, None
@@ -394,21 +394,21 @@ class ClipQueue:
             error = str(exc)
         except Exception:
             LOG.exception("Unexpected clip fetch error")
-            error = "The import server couldn’t fetch this clip."
+            error = "The VOD server couldn’t fetch this clip."
         with self.lock:
             # Clip bytes are metered when delivered (shared with the stream proxy), not when fetched.
             if job.canceled.is_set():
-                self.store.record_import_update(job.id, "canceled")
+                self.store.record_vod_update(job.id, "canceled")
                 self._remove_locked(job.id)
                 return
             if error is None and not size:
-                error = "The import server couldn’t fetch this clip."
+                error = "The VOD server couldn’t fetch this clip."
             if error is None and self.usage_for(job.owner_id)["daily_bytes_used"] + size > self.daily_bytes_limit:
                 error = "This clip exceeds your remaining daily download limit."
             job.state = "failed" if error else "ready"
             job.error = error
             job.meta = None if error else meta
-            self.store.record_import_update(job.id, job.state, error=error)
+            self.store.record_vod_update(job.id, job.state, error=error)
             if error:
                 shutil.rmtree(job.folder, ignore_errors=True)
             job.expiry = Timer(self.retention, self._expire, args=(job.id,))
@@ -436,7 +436,7 @@ class ClipQueue:
                 job.expiry.start()
                 return
             if job.state == "ready":
-                self.store.record_import_update(job.id, "completed")
+                self.store.record_vod_update(job.id, "completed")
             self._remove_locked(job_id)
 
     def status(self, job_id, owner_id):
@@ -458,7 +458,7 @@ class ClipQueue:
                 job.canceled.set()
             else:
                 if job.state == "ready":
-                    self.store.record_import_update(job.id, "completed")
+                    self.store.record_vod_update(job.id, "completed")
                 self._remove_locked(job_id)
             return True
 

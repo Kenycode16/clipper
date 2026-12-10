@@ -347,8 +347,8 @@ function renderAccount() {
   if (signedIn) {
     $("account-initials").textContent = userInitials(currentUser);
     $("account-name").textContent = currentUser.display_name || currentUser.email || "Signed in";
-    const used = Number(currentUsage?.daily_imports_used) || 0;
-    const limit = Number(currentUsage?.daily_imports_limit) || 0;
+    const used = Number(currentUsage?.daily_vods_used) || 0;
+    const limit = Number(currentUsage?.daily_vods_limit) || 0;
     $("account-quota").textContent = limit ? `${used}/${limit} VODs` : "";
     $("vod-usage").textContent = currentUsage
       ? `${formatUsageSummary(currentUsage)} · Private to your account`
@@ -402,15 +402,13 @@ function vodLibraryRow(label, detail, buttonLabel, action) {
 }
 
 const automaticStatuses = {
-  pending: "Waiting for an import slot",
-  fetching: "Importing…",
-  ready: "Ready to open",
+  ready: "Ready to stream",
   completed: "Opened",
-  failed: "Import failed",
+  failed: "Unavailable",
   canceled: "Canceled",
 };
 
-const vodStatuses = { new: "New", imported: "Imported", done: "Done" };
+const vodStatuses = { new: "New", opened: "Opened", done: "Done" };
 
 function channelLabel(channel) {
   return `${channel.platform === "twitch" ? "Twitch" : "Kick"} · ${channel.handle}`;
@@ -536,7 +534,7 @@ function syncChannelPicker(channels, preferred) {
   if (vodLibrary?.catalog?.id !== picker.value) void loadChannelVods();
 }
 
-function renderVodLibrary(channels, imports, preferred) {
+function renderVodLibrary(channels, library, preferred) {
   const channelRows = channels.map(channel => {
     const label = channelLabel(channel);
     const state = channel.check_error || ({ live: "Live", offline: "Offline", checking: "Checking…" })[channel.state];
@@ -551,20 +549,20 @@ function renderVodLibrary(channels, imports, preferred) {
       latest.textContent = [channel.latest_title, status, channel.latest_error].filter(Boolean).join(" · ");
       text.append(latest);
     }
-    const previous = channel.last_imported_vod_url && parseVodLink(channel.last_imported_vod_url);
+    const previous = channel.last_vod_url && parseVodLink(channel.last_vod_url);
     if (previous) {
       const link = document.createElement("a");
       link.href = previous.url;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
-      link.textContent = "Last auto-imported VOD";
+      link.textContent = "Latest channel VOD";
       const line = document.createElement("small");
       line.append(link);
       text.append(line);
     }
     return row;
   });
-  const importRows = imports.map(item => {
+  const vodRows = library.map(item => {
     const label = item.auto_title || item.filename;
     const status = [automaticStatuses[item.status], item.error].filter(Boolean).join(" · ");
     const action = ["ready", "completed"].includes(item.status)
@@ -573,13 +571,13 @@ function renderVodLibrary(channels, imports, preferred) {
   });
   $("channel-list").replaceChildren(...(channelRows.length
     ? channelRows : [vodLibraryRow("No linked channels", "Link a Twitch or Kick channel to get started.").row]));
-  $("auto-vod-list").replaceChildren(...(importRows.length
-    ? importRows : [vodLibraryRow("No automatic imports yet", "A public VOD will appear here once imported.").row]));
+  $("auto-vod-list").replaceChildren(...(vodRows.length
+    ? vodRows : [vodLibraryRow("No new VODs yet", "New public VODs from your linked channels appear here.").row]));
   syncChannelPicker(channels, preferred);
-  const importedUrls = new Set(imports.filter(item => ["ready", "completed"].includes(item.status)).map(item => item.vod_url));
-  const newlyImported = vodLibrary?.catalog?.vods.filter(vod => vod.status === "new" && importedUrls.has(vod.url)) || [];
-  if (newlyImported.length) {
-    for (const vod of newlyImported) vod.status = "imported";
+  const openedUrls = new Set(library.filter(item => ["ready", "completed"].includes(item.status)).map(item => item.vod_url));
+  const newlyOpened = vodLibrary?.catalog?.vods.filter(vod => vod.status === "new" && openedUrls.has(vod.url)) || [];
+  if (newlyOpened.length) {
+    for (const vod of newlyOpened) vod.status = "opened";
     renderChannelVods();
   }
   updateVodLibraryControls();
@@ -612,10 +610,10 @@ async function refreshVodLibrary(preferred) {
   if (!library) return;
   const sequence = library.sequence = (library.sequence || 0) + 1;
   try {
-    const [channelData, importData] = await Promise.all(["channels", "imports?automatic=1"].map(path =>
+    const [channelData, libraryData] = await Promise.all(["channels", "library?automatic=1"].map(path =>
       vodAccountRequest(library.api, library.token, path)));
     if (library !== vodLibrary || sequence !== library.sequence) return;
-    renderVodLibrary(channelData.channels, importData.imports.filter(item => item.auto_title != null), preferred);
+    renderVodLibrary(channelData.channels, libraryData.library.filter(item => item.auto_title != null), preferred);
     $("vod-library-status").textContent = "";
   } catch (error) {
     if (library !== vodLibrary || sequence !== library.sequence) return;
@@ -828,7 +826,7 @@ $("vod-api-url").addEventListener("change", () => {
   }
 });
 
-$("vod-import").addEventListener("submit", async event => {
+$("vod-stream").addEventListener("submit", async event => {
   event.preventDefault();
   if (operation) return;
   const status = $("vod-status");
@@ -864,14 +862,14 @@ async function loadPrivateVod(vod, automatic, status, { reuse = false } = {}) {
   video.pause();
   vodController = new AbortController();
   openingChannelVod = reuse;
-  operation = "import";
+  operation = "stream";
   updateControls();
   status.textContent = "Finding the VOD’s 480p stream…";
   let stream;
   let attach;
   try {
     stream = await openVodStream(automatic ? parseVodLink(vod.vod_url ?? "") : vod, api, authToken, {
-      signal: vodController.signal, importId: automatic ? vod.id : undefined,
+      signal: vodController.signal, libraryId: automatic ? vod.id : undefined,
     });
     attach = await prepareHlsPlayer(stream, {
       onFallback: () => {

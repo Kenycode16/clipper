@@ -97,11 +97,11 @@ export function formatByteSize(bytes) {
 
 export function formatUsageSummary(usage) {
   if (!usage) return "";
-  const used = Number(usage.daily_imports_used) || 0;
-  const limit = Number(usage.daily_imports_limit) || 0;
+  const used = Number(usage.daily_vods_used) || 0;
+  const limit = Number(usage.daily_vods_limit) || 0;
   const bytesUsed = formatByteSize(usage.daily_bytes_used);
   const bytesLimit = formatByteSize(usage.daily_bytes_limit);
-  return `${used} / ${limit} imports today · ${bytesUsed} / ${bytesLimit}`;
+  return `${used} / ${limit} VODs today · ${bytesUsed} / ${bytesLimit}`;
 }
 
 export function userInitials(user) {
