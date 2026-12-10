@@ -1,5 +1,8 @@
-import { findHighlights } from "./highlights.mjs";
-import { drawFrame, framingAxis, resolveVideoDuration } from "./media.mjs";
+import { findMoments } from "./highlights.mjs";
+import { analyzeLayout, measureMotion, openFrameSampler } from "./frames.mjs";
+import { audioFeatures, momentScore, rankMoments, visualFeatures } from "./moments.mjs";
+import { autoFraming, describeCorner } from "./vision.mjs";
+import { drawFrame, framingAxis, resolveVideoDuration, splitPanes } from "./media.mjs";
 import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
@@ -30,6 +33,7 @@ let operation;
 let validTrim = false;
 let animation;
 let levels;
+let layoutAnalysis;
 let scanController;
 let vodController;
 let authToken = null;
@@ -106,7 +110,23 @@ function renderClips() {
     title.textContent = clip.title.trim() || "Untitled clip";
     const dates = document.createElement("small");
     dates.textContent = `${formatTrimTime(clip.start)}–${formatTrimTime(clip.end)}`;
-    button.append(number, title, dates);
+    const details = document.createElement("span");
+    details.className = "clip-details";
+    details.append(title);
+    if (clip.reasons?.length) {
+      const reasons = document.createElement("em");
+      reasons.textContent = clip.reasons.join(" · ");
+      details.append(reasons);
+    }
+    button.append(number, details, dates);
+    if (Number.isFinite(clip.score)) {
+      const score = document.createElement("b");
+      score.className = "clip-score";
+      score.textContent = String(clip.score);
+      score.title = `Moment score ${clip.score} out of 100`;
+      button.append(score);
+      button.setAttribute("aria-label", `${title.textContent}, score ${clip.score} of 100, ${dates.textContent}`);
+    }
     button.addEventListener("click", () => {
       selectClip(clip);
       $("clips").children[i].focus();
@@ -141,6 +161,7 @@ function selectClip(clip) {
   $("caption").value = clip.caption;
   $("caption-style").value = clip.captionStyle;
   syncFraming();
+  $("frame-status").textContent = "";
   showTrimError(false, false);
   $("empty-preview").hidden = true;
   $("playback").hidden = false;
@@ -187,6 +208,7 @@ function loadFile(next) {
   file = next;
   sourceUrl = URL.createObjectURL(next);
   levels = null;
+  layoutAnalysis = null;
   selected = null;
   validTrim = false;
   clips.length = 0;
@@ -196,6 +218,7 @@ function loadFile(next) {
   $("editor").hidden = true;
   showTrimError(false, false);
   $("scan-status").textContent = "";
+  $("frame-status").textContent = "";
   $("filename").textContent = file.name;
   $("file-info").textContent = `${(file.size / 1024 ** 2).toFixed(1)} MiB · Click to replace`;
   $("source-status").textContent = "Opening video…";
@@ -536,14 +559,23 @@ $("scan").addEventListener("click", async () => {
           : `Listening for loud moments… ${percent}%`;
       }, scanController.signal);
     }
-    const highlights = findHighlights(levels, video.duration, Number($("length").value));
-    if (!highlights.length) {
+    const candidates = findMoments(levels, video.duration, Number($("length").value), 10)
+      .map(moment => ({ ...moment, features: audioFeatures(levels, moment) }));
+    if (!candidates.length) {
       $("scan-status").textContent = "No loud moments found. Choose Make my own to set the clip’s start and end.";
       return;
     }
-    const found = highlights.map((clip, i) => ({ ...clip, ...defaultFraming(), title: `Highlight ${i + 1}`, caption: "", captionStyle: "outline", kind: "suggested" }));
+    const watched = await watchMoments(candidates, scanController.signal);
+    const highlights = rankMoments(candidates.map(moment => ({ ...moment, ...momentScore(moment.features) })), 5);
+    const framing = layoutAnalysis ? detectedFraming(0.5) : null;
+    const found = highlights.map(({ start, end, score, reasons }, i) => ({
+      start, end, score, reasons, ...defaultFraming(), ...framing && structuredClone(framing),
+      title: `Highlight ${i + 1}`, caption: "", captionStyle: "outline", kind: "suggested",
+    }));
     clips.splice(0, clips.length, ...found, ...clips.filter(clip => clip.kind === "manual" || clip.edited));
-    $("scan-status").textContent = `Found ${highlights.length} highlight${highlights.length === 1 ? "" : "s"}. Pick one to preview and edit.`;
+    $("scan-status").textContent = `Found ${highlights.length} highlight${highlights.length === 1 ? "" : "s"}, best first.`
+      + (watched ? ` ${framingSummary(framing)}` : " Scored on sound only; the video frames couldn’t be read.")
+      + " Pick one to preview and edit.";
     selectClip(found[0]);
   } catch {
     if (scanController.signal.aborted) {
@@ -562,10 +594,87 @@ $("scan").addEventListener("click", async () => {
 
 $("cancel-scan").addEventListener("click", () => scanController?.abort());
 
+function detectedFraming(minConfidence) {
+  const canvasSize = { width: canvas.width, height: canvas.height };
+  return autoFraming(layoutAnalysis, video.videoWidth, video.videoHeight, splitPanes(canvasSize), canvasSize, minConfidence);
+}
+
+function framingSummary(framing) {
+  const facecam = layoutAnalysis?.facecam;
+  if (framing?.layout === "split") return `Facecam found ${describeCorner(facecam.rect)}, so clips use the facecam + gameplay layout.`;
+  if (facecam) return `A facecam may be ${describeCorner(facecam.rect)}; choose Detect facecam & gameplay to try it.`;
+  return "No facecam found, so clips follow the gameplay action.";
+}
+
+async function ensureLayoutAnalysis(sampler, onProgress) {
+  layoutAnalysis ??= await analyzeLayout(sampler, video.duration, onProgress);
+  return layoutAnalysis;
+}
+
+// Adds on-screen motion and facecam reaction to each moment's features; false when frames can't be read.
+async function watchMoments(moments, signal) {
+  let sampler;
+  const steps = 12 + moments.length;
+  const report = done => {
+    $("scan-status").textContent = `Watching the top moments… ${Math.floor(done / steps * 100)}%`;
+  };
+  try {
+    sampler = await openFrameSampler(sourceUrl, signal);
+    const analysis = await ensureLayoutAnalysis(sampler, fraction => report(fraction * 12));
+    for (const [i, moment] of moments.entries()) {
+      Object.assign(moment.features, visualFeatures(await measureMotion(sampler, moment, analysis)));
+      report(13 + i);
+    }
+    return true;
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return false;
+  } finally {
+    sampler?.close();
+  }
+}
+
+$("auto-frame").addEventListener("click", async () => {
+  if (operation || !selected) return;
+  const clip = selected;
+  operation = "detect";
+  video.pause();
+  updateControls();
+  const status = $("frame-status");
+  status.textContent = "Looking for the facecam and gameplay…";
+  let sampler;
+  try {
+    if (!layoutAnalysis) {
+      sampler = await openFrameSampler(sourceUrl);
+      await ensureLayoutAnalysis(sampler, fraction => {
+        status.textContent = `Looking for the facecam and gameplay… ${Math.floor(fraction * 100)}%`;
+      });
+    }
+    const framing = detectedFraming(0);
+    Object.assign(clip, structuredClone(framing), { edited: true });
+    const facecam = layoutAnalysis.facecam;
+    status.textContent = framing.layout === "split"
+      ? `Facecam ${facecam.method === "border" ? "found" : "estimated"} ${describeCorner(facecam.rect)} (${Math.round(facecam.confidence * 100)}% confidence). Adjust the sliders if needed.`
+      : "No facecam found. The crop now follows the gameplay action.";
+  } catch {
+    status.textContent = "Couldn’t read frames from this recording. Frame it with the sliders instead.";
+  } finally {
+    sampler?.close();
+    operation = undefined;
+    updateControls();
+  }
+  if (selected === clip) {
+    clearDownload(true);
+    syncFraming();
+    paint();
+  }
+});
+
 $("manual").addEventListener("click", () => {
   const length = Math.min(video.duration, Number($("length").value));
   const start = Math.min(video.currentTime, video.duration - length);
-  const clip = { start, end: start + length, ...defaultFraming(), title: `Manual clip ${clips.filter(item => item.kind === "manual").length + 1}`, caption: "", captionStyle: "outline", kind: "manual" };
+  const framing = layoutAnalysis ? detectedFraming(0.5) : null;
+  const clip = { start, end: start + length, ...defaultFraming(), ...framing && structuredClone(framing), title: `Manual clip ${clips.filter(item => item.kind === "manual").length + 1}`, caption: "", captionStyle: "outline", kind: "manual" };
   clips.push(clip);
   selectClip(clip);
 });
