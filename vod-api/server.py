@@ -71,21 +71,23 @@ def limit_output_size(command, max_bytes):
     ]
 
 
-def vod_format(max_bytes):
+def vod_download_args(max_bytes):
     # HLS fixup can briefly hold both the original and the remuxed MP4.
     estimated_limit = max_bytes * 19 // 40
-    fits = f"[filesize<=?{estimated_limit}][filesize_approx<=?{estimated_limit}]"
-    return "/".join(f"{candidate}{fits}" for candidate in (
-        "b[height<=720][ext=mp4]", "b[height<=720]", "b[ext=mp4]", "b",
-    ))
+    size_filter = f"filesize<=?{estimated_limit} & filesize_approx<=?{estimated_limit}"
+    return [
+        "--break-match-filters", "!is_live", "--match-filters", size_filter,
+        "--compat-options", "manifest-filesize-approx",
+        "--format", "bv*+ba/b", "--format-sort-force", "--format-sort", "res,fps",
+    ], size_filter
 
 
 def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120):
+    download_args, size_filter = vod_download_args(max_bytes)
     command = [
         sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
         "--no-progress", "--socket-timeout", "20", "--abort-on-unavailable-fragments",
-        "--match-filters", "!is_live",
-        "--compat-options", "manifest-filesize-approx", "--format", vod_format(max_bytes),
+        *download_args,
         "--remux-video", "mp4", "--output", "recording.%(ext)s", "--", url,
     ]
     last_growth = time.monotonic()
@@ -98,7 +100,7 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120
     }
     with TemporaryFile(dir=folder) as diagnostic, subprocess.Popen(
         limit_output_size(command, max_bytes), cwd=folder, env=env,
-        stdout=subprocess.DEVNULL, stderr=diagnostic, start_new_session=True,
+        stdout=diagnostic, stderr=subprocess.STDOUT, start_new_session=True,
     ) as process:
         try:
             while True:
@@ -130,8 +132,9 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120
         media = folder / "recording.mp4"
         if result != 0 or not media.is_file() or media.stat().st_size == 0:
             diagnostic.seek(max(0, diagnostic.seek(0, os.SEEK_END) - 4096))
-            if b"Requested format is not available" in diagnostic.read(4096):
-                raise ImportFailure("No available quality fits this import’s storage or remaining daily download limit. Try a shorter VOD.")
+            rejection = f"does not pass filter ({size_filter}), skipping ..".encode()
+            if any(line.endswith(rejection) for line in diagnostic.read(4096).splitlines()):
+                raise ImportFailure("This VOD at its highest quality exceeds the import server’s storage or your remaining daily download limit. Try a shorter VOD.")
             LOG.warning("VOD downloader did not produce an MP4 (exit status %s)", result)
             raise ImportFailure("Couldn’t fetch this VOD. Check that it is public and still available.")
 

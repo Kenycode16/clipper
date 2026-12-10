@@ -20,9 +20,9 @@ Files and edits stay in the browser and are not saved by the app across reloads.
 
 In **Choose a recording**, sign in with Google, paste a public, finished VOD link, and select **Import VOD**. Use the URL for the recording itself: `https://www.twitch.tv/videos/<id>` or `https://kick.com/<channel>/videos/<uuid>`. Channel pages, clips, live streams and private or subscriber-only videos are not supported. Only import recordings you have permission to use.
 
-Local file imports and editing work without signing in. Signed-in VOD imports are private to your account and subject to per-user daily limits (5 imports and 2 GiB per rolling 24 hours by default, 1 concurrent import per user). You can optionally point **Custom VOD server** at your own HTTPS server; leave it blank to use Clipper's hosted server.
+Local file imports and editing work without signing in. Signed-in VOD imports are private to your account. Clipper's hosted server allows up to 5 imports and 25 GiB per rolling 24 hours. You can optionally point **Custom VOD server** at your own HTTPS server; leave it blank to use Clipper's hosted server.
 
-The server fetches the entire recording with yt-dlp and returns an MP4, preferring up to 720p when available to keep full-stream downloads smaller. Once downloaded, it works like a local file: scanning, editing and export run in the browser. The server accepts one import at a time, removes completed files when the browser releases them (or after 30 minutes), and clears canceled downloads. Leave the tab open until the import finishes or use **Cancel import**. Long broadcasts may require substantial storage, browser capacity, and host bandwidth.
+The server fetches the entire recording at the highest available resolution and frame rate and returns an MP4. If the estimated size exceeds the import budget, the server rejects it rather than lowering the quality. Once downloaded, it works like a local file: scanning, editing and export run in the browser. The hosted server accepts one import at a time, removes completed files when the browser releases them (or after 30 minutes), and clears canceled downloads. Leave the tab open until the import finishes or use **Cancel import**. Long broadcasts may require substantial storage, browser capacity, and host bandwidth.
 
 ### Deploy the VOD & account server
 
@@ -38,18 +38,18 @@ https://YOUR_APP_NAME.fly.dev/v1/auth/google/callback
 
 ```sh
 fly apps create YOUR_APP_NAME
-fly volumes create vod_data --app YOUR_APP_NAME --region iad --size 5
+fly volumes create vod_data --app YOUR_APP_NAME --region iad --size 30
 fly secrets set --app YOUR_APP_NAME \
   GOOGLE_CLIENT_ID="$GOOGLE_CLIENT_ID" \
   GOOGLE_CLIENT_SECRET="$GOOGLE_CLIENT_SECRET"
 fly deploy --app YOUR_APP_NAME --ha=false
 ```
 
-Configure per-user limits with `VOD_USER_DAILY_IMPORTS` (default `5`), `VOD_USER_DAILY_BYTES` (default `2 GiB`), `VOD_USER_MAX_CONCURRENT` (default `1`), and `VOD_MAX_CONCURRENT` (default `2`). On Fly the container installs IPv4/IPv6 egress filtering before starting the unprivileged server. It rejects outbound connections to non-public destinations, except DNS to Fly's resolver. If the firewall cannot be installed, the server does not start.
+The Fly configuration sets a 25 GiB scratch cap per job (`VOD_MAX_BYTES`) and a 25 GiB daily download allowance per account (`VOD_USER_DAILY_BYTES`). It permits one job at a time (`VOD_MAX_CONCURRENT`) so two large downloads cannot compete for the 30 GB volume. At the full scratch cap, the maximum estimated recording size is about 11.9 GiB so the source and remuxed MP4 can coexist. For a smaller volume, lower the scratch cap before deploying. The server defaults without Fly's overrides are 2 GiB for scratch and 2 GiB for daily bytes, 5 daily imports (`VOD_USER_DAILY_IMPORTS`), 1 concurrent import per user (`VOD_USER_MAX_CONCURRENT`), and 2 across users. On Fly the container installs IPv4/IPv6 egress filtering before starting the unprivileged server. It rejects outbound connections to non-public destinations, except DNS to Fly's resolver. If the firewall cannot be installed, the server does not start.
 
 **Render:** The included `render.yaml` creates a Docker web service and persistent disk. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `VOD_PUBLIC_BASE_URL` in Render's environment settings, and configure equivalent non-public egress filtering before exposing it publicly.
 
-Both hosts can check `/healthz` without the key. The scratch directory is set via `VOD_WORK_DIR`. The default disk budget (`VOD_MAX_BYTES`) is 24 GiB: the server caps individual downloader files at this size and samples aggregate scratch usage (including temporary and remuxed files). Use a dedicated scratch volume and leave headroom for writes between samples. The fetch timeout (`VOD_TIMEOUT`) defaults to 10,800 seconds. One client can download the finished file at a time; expiry (`VOD_RETENTION`, default 1,800 seconds) or cancellation ends any active transfer and releases the scratch files.
+Both hosts can check `/healthz` without signing in. The scratch directory is set via `VOD_WORK_DIR`. The server caps individual downloader files and samples total scratch usage per job, including temporary and remuxed files. The effective job budget is the smaller of `VOD_MAX_BYTES` and twice the account's remaining daily byte allowance. Use a dedicated scratch volume and leave headroom for writes between samples. The fetch timeout (`VOD_TIMEOUT`) defaults to 10,800 seconds. One client can download each finished file at a time; expiry (`VOD_RETENTION`, default 1,800 seconds) or cancellation ends any active transfer and releases the scratch files.
 
 Run the importer separately from private services. The app validates only the initial Twitch or Kick URL; yt-dlp and FFmpeg can make additional requests to fetch media. Before exposing the service, enforce network egress controls that prevent access to private services and cloud metadata while permitting the public provider and CDN endpoints. Update the pinned yt-dlp release and rebuild if upstream site changes break extraction.
 

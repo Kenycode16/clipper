@@ -7,10 +7,10 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
-from yt_dlp import YoutubeDL
+from yt_dlp import YoutubeDL, parse_options
 
 from auth import GoogleOAuthClient, OAuthError
-from server import ImportFailure, create_app, download_vod, parse_vod_url, vod_format
+from server import ImportFailure, create_app, download_vod, parse_vod_url, vod_download_args
 
 ORIGIN = "https://kenycode16.github.io"
 RETURN_TO = f"{ORIGIN}/clipper/app/"
@@ -44,24 +44,36 @@ class FakeGoogleOAuth(GoogleOAuthClient):
 
 
 class DownloaderTests(unittest.TestCase):
-    def test_selects_lower_quality_when_hls_estimate_exceeds_budget(self):
-        formats = [{
-            "format_id": str(height), "height": height, "ext": "mp4",
-            "vcodec": "h264", "acodec": "aac", "filesize_approx": estimate,
-        } for height, estimate in ((360, 400), (480, 850), (720, 1900))]
-        with YoutubeDL({"quiet": True}) as ydl:
-            selector = ydl.build_format_selector(vod_format(2000))
-            selected, = list(selector({"formats": formats}))
-        self.assertEqual(selected["format_id"], "480")
+    def test_highest_quality_is_selected_or_rejected_without_downgrade(self):
+        for budget, accepted in ((5000, 1), (2000, 0)):
+            with self.subTest(budget=budget):
+                formats = [{
+                    "format_id": fmt, "url": f"https://example.com/{fmt}.mp4",
+                    "height": height, "fps": fps, "ext": "mp4",
+                    "vcodec": "h264", "acodec": "aac", "filesize_approx": estimate,
+                } for fmt, height, fps, estimate in (
+                    ("480p", 480, 30, 850), ("1080p30", 1080, 30, 900),
+                    ("1080p60", 1080, 60, 1900),
+                )]
+                args, _ = vod_download_args(budget)
+                options = parse_options(["--ignore-config", "--skip-download", "--quiet", *args]).ydl_opts
+                with YoutubeDL(options) as ydl:
+                    result = ydl.process_video_result({
+                        "id": "vod", "title": "VOD", "formats": formats, "is_live": False,
+                    })
+                    self.assertEqual(result["format_id"], "1080p60")
+                    self.assertEqual(ydl._num_downloads, accepted)
 
-    def test_no_quality_fits_reports_limit(self):
+    def test_highest_quality_rejection_reports_limit(self):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
             (folder / "yt_dlp.py").write_text(
-                "raise SystemExit('ERROR: Requested format is not available.')\n",
+                "import sys\n"
+                "size_filter = sys.argv[sys.argv.index('--match-filters') + 1]\n"
+                "print(f'[download] VOD does not pass filter ({size_filter}), skipping ..')\n",
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(ImportFailure, "No available quality fits"):
+            with self.assertRaisesRegex(ImportFailure, "at its highest quality exceeds"):
                 download_vod(TWITCH_URL, folder, Event(), max_bytes=128 * 1024, timeout=5)
 
     def test_stalled_downloader_reports_failure(self):
