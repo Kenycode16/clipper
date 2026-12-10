@@ -480,19 +480,17 @@ class AccountStore:
                     (status, int(bytes_size), now, error, job_id),
                 )
 
-    def reuse_archive_vod(self, archive_id, user_id, filename, active_job_id):
+    def reuse_archive_vod(self, archive_id, user_id, filename):
         with self.lock, self._connect() as conn:
-            job_id = active_job_id
-            if job_id is None:
-                prior = conn.execute(
-                    "SELECT id FROM vod_library WHERE user_id = ? AND filename = ? "
-                    "AND status IN ('ready', 'completed') ORDER BY updated_at DESC LIMIT 1",
-                    (user_id, filename),
-                ).fetchone()
-                if not prior:
-                    return None
-                job_id = prior["id"]
-                conn.execute("UPDATE vod_library SET status = 'completed' WHERE id = ?", (job_id,))
+            prior = conn.execute(
+                "SELECT id FROM vod_library WHERE user_id = ? AND filename = ? "
+                "AND status IN ('ready', 'completed') ORDER BY updated_at DESC LIMIT 1",
+                (user_id, filename),
+            ).fetchone()
+            if not prior:
+                return None
+            job_id = prior["id"]
+            conn.execute("UPDATE vod_library SET status = 'completed' WHERE id = ?", (job_id,))
             conn.execute(
                 "UPDATE vod_library SET auto_title = COALESCE(auto_title, "
                 "(SELECT title FROM channel_archives WHERE id = ?)) WHERE id = ?",
