@@ -3,7 +3,7 @@ import { findMoments } from "./highlights.mjs";
 import { analyzeLayout, measureMotion, openFrameSampler } from "./frames.mjs";
 import { audioFeatures, momentScore, rankMoments, visualFeatures } from "./moments.mjs";
 import { autoFraming, describeCorner } from "./vision.mjs";
-import { defaultCaptionPosition, drawFrame, framingAxis, panRegion, resolveVideoDuration, singleRegion, splitPanes } from "./media.mjs";
+import { defaultCaptionPosition, dragCaptionPosition, drawFrame, framingAxis, panRegion, resolveVideoDuration, singleRegion, splitPanes } from "./media.mjs";
 import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
@@ -868,6 +868,7 @@ function currentRegion(region) {
 }
 
 function syncRange(id, value) {
+  value = Math.round(value);
   $(id).value = value;
   $(id).setAttribute("aria-valuetext", `${value} percent`);
   $(`${id}-value`).textContent = `${value}%`;
@@ -945,12 +946,10 @@ canvas.addEventListener("pointermove", event => {
   const dx = point.x - drag.point.x;
   const dy = point.y - drag.point.y;
   if (drag.caption) {
-    const percent = (pixels, length) => Math.min(100, Math.max(0, Math.round(pixels * 100 / length)));
     const previous = selected.captionPosition ?? defaultCaptionPosition;
-    const x = dx ? percent(drag.caption.x + dx, canvas.width) : drag.initialCaption.x;
-    const y = dy ? percent(drag.caption.y + dy, canvas.height) : drag.initialCaption.y;
-    if (x === previous.x && y === previous.y) return;
-    selected.captionPosition = { x, y };
+    const position = dragCaptionPosition(canvas, drag.caption, drag.initialCaption, dx, dy);
+    if (position.x === previous.x && position.y === previous.y) return;
+    selected.captionPosition = position;
   } else {
     const next = panRegion(drag.pane, video.videoWidth, video.videoHeight, drag.initial, dx, dy);
     const current = currentRegion(drag.region);

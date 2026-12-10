@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { drawFrame, framingAxis, panRegion, resolveVideoDuration, splitFrame, splitPanes } from "./media.mjs";
+import { dragCaptionPosition, drawCaption, drawFrame, framingAxis, panRegion, resolveVideoDuration, splitFrame, splitPanes } from "./media.mjs";
 
 function render(sourceWidth, sourceHeight, clip, currentTime = 0) {
   const calls = [];
@@ -86,6 +86,29 @@ test("positions captions in portrait coordinates and keeps their full bounds on-
   assert.equal(top, 0);
   assert.equal(left + width, 720);
   assert.ok(height > 41);
+});
+
+test("dragging a wide cue past the edge does not move the shared anchor for narrower cues", () => {
+  const ctx = { measureText: text => ({ width: text.length * 40 }), fillRect() {}, fillText() {} };
+  const canvas = { width: 720, height: 1280, getContext: () => ctx };
+  const initial = { x: 50, y: 77 };
+  const wide = drawCaption(canvas, "12345678901234", "box", initial);
+  const edge = dragCaptionPosition(canvas, wide, initial, 72, 0);
+  const overshoot = dragCaptionPosition(canvas, wide, initial, 360, 0);
+  assert.deepEqual(overshoot, edge);
+  const edgeAnchor = drawCaption(canvas, "12345678901234", "box", overshoot);
+  const narrow = drawCaption(canvas, "Hi", "box", overshoot);
+  assert.equal(edgeAnchor.left + edgeAnchor.width, canvas.width);
+  assert.equal(narrow.x, edgeAnchor.x);
+  assert.equal(narrow.y, wide.y);
+
+  const multiLine = drawCaption(canvas, "Hello\nAgain", "box", initial);
+  const top = dragCaptionPosition(canvas, multiLine, initial, 0, -940);
+  const pastTop = dragCaptionPosition(canvas, multiLine, initial, 0, -1500);
+  assert.deepEqual(pastTop, top);
+  const pinned = drawCaption(canvas, "Hello\nAgain", "box", pastTop);
+  assert.equal(pinned.top, 0);
+  assert.equal(drawCaption(canvas, "Hi", "box", pastTop).y, pinned.y);
 });
 
 test("Latin words on a wrapped Arabic caption line keep the paragraph's RTL direction", () => {

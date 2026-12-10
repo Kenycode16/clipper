@@ -42,6 +42,20 @@ const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 
 export const defaultCaptionPosition = { x: 50, y: 77 };
 
+export function dragCaptionPosition(canvas, bounds, initial, dx, dy) {
+  const move = (anchor, start, size, length, saved, delta) => {
+    if (!delta) return saved;
+    const min = anchor - start;
+    const max = length - size + min;
+    const percent = pixels => pixels * 100 / length;
+    return clamp(Math.round(percent(anchor + delta)), percent(min), percent(max));
+  };
+  return {
+    x: move(bounds.x, bounds.left, bounds.width, canvas.width, initial.x, dx),
+    y: move(bounds.y, bounds.top, bounds.height, canvas.height, initial.y, dy),
+  };
+}
+
 export function singleRegion(canvas, sourceWidth, sourceHeight, clip) {
   if (clip.single) return clip.single;
   const axis = framingAxis(sourceWidth, sourceHeight, canvas.width, canvas.height);
