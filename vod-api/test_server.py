@@ -5,12 +5,13 @@ import unittest
 import urllib.parse
 from pathlib import Path
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from yt_dlp import YoutubeDL, parse_options
 
 from auth import GoogleOAuthClient, OAuthError, is_allowed_return_to
 from channels import Archive, Snapshot
+from chat_replay import ReplayBusy, ReplayDeadlineExceeded
 from server import ImportFailure, RateLimiter, create_app, download_vod, parse_vod_url, vod_download_args
 
 ORIGIN = "https://kenycode16.github.io"
@@ -421,6 +422,9 @@ class ImportTests(unittest.TestCase):
         self.work_dir = Path(work.name)
         self.now = 1_700_000_000
         self.allowed_to_download = Event()
+        self.chat_replay = Mock(
+            side_effect=lambda url, anchors: {"available": url == TWITCH_URL and anchors == [60], "spikes": []},
+        )
         self.app = create_app(
             {
                 "TESTING": True,
@@ -435,7 +439,7 @@ class ImportTests(unittest.TestCase):
             downloader=self.download,
             oauth_client=FakeGoogleOAuth(),
             clock=lambda: self.now,
-            chat_replay=lambda url, anchors: {"available": url == TWITCH_URL and anchors == [60], "spikes": []},
+            chat_replay=self.chat_replay,
         )
         self.client = self.app.test_client()
         self.recording = b"mp4 fixture"
@@ -679,6 +683,15 @@ class ImportTests(unittest.TestCase):
             response = self.client.post(path, json=body, headers=self.alice_headers)
             self.assertEqual(response.json, {"available": True, "spikes": []})
         self.assertEqual(self.client.post(path, json=body, headers=self.alice_headers).status_code, 429)
+
+    def test_chat_replay_returns_retryable_errors_and_releases_slot(self):
+        body = {"url": TWITCH_URL, "anchors": [60]}
+        self.chat_replay.side_effect = [ReplayBusy, ReplayDeadlineExceeded, {"available": True, "spikes": []}]
+        for expected in (429, 503, 200):
+            response = self.client.post("/v1/chat-replay", json=body, headers=self.alice_headers)
+            self.assertEqual(response.status_code, expected)
+            if expected != 200:
+                self.assertIn("Try again", response.json["error"])
 
     def test_reports_partial_download_size_to_owner(self):
         path, job_id = self.start()

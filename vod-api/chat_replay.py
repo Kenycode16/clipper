@@ -1,22 +1,88 @@
 import math
 import re
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from threading import Event, Lock
+from time import monotonic
 
-from channels import ChannelNotFound, TwitchBaseIE, YoutubeDL, get_json, requests
+from curl_cffi import CurlOpt
+
+from channels import ChannelNotFound, TwitchBaseIE, YoutubeDL, get_json as replay_json, requests
 
 
 MAX_ANCHORS = 8
 MAX_OFFSET = 48 * 60 * 60
+UPSTREAM_REQUESTS_PER_MINUTE = 120
+UPSTREAM_WINDOW_SECONDS = 60
+TRANSFER_TIMEOUT_MS = 3000
+REPLAY_TIMEOUT_SECONDS = 20
 CHAT_LAG = 3
 TWITCH_HASH = "b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a"
 HYPE = re.compile(r"\b(?:lulw?|kekw|pog(?:champ)?|lmao|omg|clip\s+(?:it|that))\b", re.I)
 LOOKUP_ERRORS = (ChannelNotFound, requests.RequestsError, KeyError, IndexError, TypeError, ValueError)
 
 
-def replay_json(session, url, **options):
-    return get_json(session, url, timeout=3, **options)
+class ReplayBusy(Exception):
+    pass
+
+
+class ReplayDeadlineExceeded(Exception):
+    pass
+
+
+class ReplayBudget:
+    def __init__(self, limit=UPSTREAM_REQUESTS_PER_MINUTE):
+        self.limit = limit
+        self.hits = deque()
+        self.blocked_until = 0
+        self.lock = Lock()
+
+    def take(self, stopped):
+        with self.lock:
+            now = monotonic()
+            while self.hits and self.hits[0] <= now - UPSTREAM_WINDOW_SECONDS:
+                self.hits.popleft()
+            if stopped.is_set() or now < self.blocked_until or len(self.hits) >= self.limit:
+                stopped.set()
+                raise ReplayBusy
+            self.hits.append(now)
+
+    def backoff(self):
+        with self.lock:
+            self.blocked_until = monotonic() + UPSTREAM_WINDOW_SECONDS
+
+
+UPSTREAM_BUDGETS = {platform: ReplayBudget() for platform in ("twitch", "kick")}
+
+
+def remaining_ms(deadline):
+    remaining = int((deadline - monotonic()) * 1000)
+    if remaining <= 0:
+        raise ReplayDeadlineExceeded
+    return remaining
+
+
+class ReplaySession(requests.Session):
+    def __init__(self, budget, deadline, stopped):
+        super().__init__(trust_env=False, impersonate="chrome")
+        self.budget = budget
+        self.deadline = deadline
+        self.stopped = stopped
+
+    def request(self, *args, **options):
+        remaining_ms(self.deadline)
+        self.budget.take(self.stopped)
+        timeout_ms = min(TRANSFER_TIMEOUT_MS, remaining_ms(self.deadline))
+        self.curl_options[CurlOpt.TIMEOUT_MS] = timeout_ms
+        options["timeout"] = timeout_ms / 1000
+        response = super().request(*args, **options)
+        if response.status_code == 429:
+            self.budget.backoff()
+            self.stopped.set()
+            response.close()
+            raise ReplayBusy
+        return response
 
 
 def twitch_window(session, client_id, video_id, start, end):
@@ -114,8 +180,13 @@ def chat_spikes(messages, start, end):
 
 
 def fetch_chat_replay(url, anchors):
+    twitch = url.startswith("https://www.twitch.tv/")
+    budget = UPSTREAM_BUDGETS["twitch" if twitch else "kick"]
+    deadline = monotonic() + REPLAY_TIMEOUT_SECONDS
+    stopped = Event()
+
     def session():
-        return requests.Session(trust_env=False, impersonate="chrome")
+        return ReplaySession(budget, deadline, stopped)
 
     def read(window, *args):
         try:
@@ -127,7 +198,7 @@ def fetch_chat_replay(url, anchors):
     # Five-second aligned windows avoid redundant Kick requests for nearby peaks.
     starts = sorted({max(0, (anchor + CHAT_LAG - 10) // 5 * 5) for anchor in anchors})
     with ThreadPoolExecutor(max_workers=6) as pool:
-        if url.startswith("https://www.twitch.tv/"):
+        if twitch:
             video_id = url.rsplit("/", 1)[-1]
             with YoutubeDL() as ydl:
                 client_id = TwitchBaseIE(ydl)._CLIENT_ID
@@ -139,6 +210,7 @@ def fetch_chat_replay(url, anchors):
                 with session() as client:
                     metadata = kick_metadata(client, channel, video_id)
             except LOOKUP_ERRORS:
+                remaining_ms(deadline)
                 return {"available": False, "spikes": []}
             duration = metadata[2]
             offsets = {offset for start in starts for offset in range(start, min(start + 20, duration), 5)}
@@ -154,4 +226,5 @@ def fetch_chat_replay(url, anchors):
         if messages and (spike := chat_spikes(messages, start, end)):
             if spike["strength"] > spikes.get(spike["time"], {}).get("strength", 0):
                 spikes[spike["time"]] = spike
+    remaining_ms(deadline)
     return {"available": any(messages for _, _, messages in windows), "spikes": list(spikes.values())}
