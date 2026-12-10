@@ -142,6 +142,24 @@ test("dragging a wide cue past the edge does not move the shared anchor for narr
   assert.equal(drawCaption(canvas, "Hi", "box", pastTop).y, pinned.y);
 });
 
+test("nudging or dragging an already pinned cue outward never moves the shared anchor backward", () => {
+  const ctx = { measureText: text => ({ width: text.length * 40 }), fillRect() {}, fillText() {} };
+  const canvas = { width: 720, height: 1280, getContext: () => ctx };
+  const saved = { x: 90, y: 3 };
+  const text = "12345678901234\nSecond line";
+  const pinned = drawCaption(canvas, text, "box", saved);
+  assert.equal(pinned.left + pinned.width, canvas.width);
+  assert.equal(pinned.top, 0);
+  const narrow = drawCaption(canvas, "Hi", "box", saved);
+  for (const [dx, dy] of [[canvas.width / 100, 0], [0, -canvas.height / 100], [360, -640]]) {
+    const next = dragCaptionPosition(canvas, pinned, saved, dx, dy);
+    assert.deepEqual(next, saved);
+    assert.deepEqual(drawCaption(canvas, "Hi", "box", next), narrow);
+  }
+  const inward = dragCaptionPosition(canvas, pinned, saved, -20, 20);
+  assert.ok(inward.x < saved.x && inward.y > saved.y);
+});
+
 test("Latin words on a wrapped Arabic caption line keep the paragraph's RTL direction", () => {
   const drawn = [];
   const ctx = {

@@ -48,7 +48,8 @@ export function dragCaptionPosition(canvas, bounds, initial, dx, dy) {
     const min = anchor - start;
     const max = length - size + min;
     const percent = pixels => pixels * 100 / length;
-    return clamp(Math.round(percent(anchor + delta)), percent(min), percent(max));
+    const next = clamp(Math.round(percent(anchor + delta)), percent(min), percent(max));
+    return delta > 0 ? Math.max(saved, next) : Math.min(saved, next);
   };
   return {
     x: move(bounds.x, bounds.left, bounds.width, canvas.width, initial.x, dx),
