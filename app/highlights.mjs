@@ -48,10 +48,6 @@ export function createLevelMeter(windowSeconds = 0.5) {
   };
 }
 
-export function findHighlights(levels, duration, clipLength, limit = 5) {
-  return findMoments(levels, duration, clipLength, limit).map(({ start, end }) => ({ start, end }));
-}
-
 export function findMoments(levels, duration, clipLength, limit = 5) {
   const length = Math.min(duration, clipLength);
   if (length <= 0 || limit <= 0) return [];
