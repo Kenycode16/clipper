@@ -21,6 +21,7 @@ CHANNEL = re.compile(
 TWITCH_ID = re.compile(r"[0-9]{1,20}")
 KICK_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+CATALOG_PAGE_SIZE = 12
 
 
 def parse_channel(value, platform=None):
@@ -39,16 +40,19 @@ def parse_channel(value, platform=None):
 @dataclass(frozen=True)
 class Archive:
     id: str
-    broadcast: str
+    broadcast: str | None
     started_at: int
     title: str
     url: str
+    duration: int = 0
+    thumbnail: str | None = None
 
 
 @dataclass(frozen=True)
 class Snapshot:
     live_broadcast: str | None
     archives: list[Archive]
+    next_cursor: str | None = None
 
 
 class ChannelNotFound(Exception):
@@ -74,14 +78,16 @@ def get_json(session, url, *, timeout=12, **options):
         return json.loads(body)
 
 
-def twitch_snapshot(session, handle):
+def twitch_snapshot(session, handle, *, catalog=False, cursor=None):
+    videos = {"channelOwnerLogin": handle, "broadcastType": None if catalog else "ARCHIVE",
+              "videoSort": "TIME", "limit": CATALOG_PAGE_SIZE if catalog else 30}
+    if cursor:
+        videos["cursor"] = cursor
     with YoutubeDL() as ydl:
         twitch = TwitchBaseIE(ydl)
         queries = [
             ("StreamMetadata", {"channelLogin": handle, "includeIsDJ": True}),
-            ("FilterableVideoTower_Videos", {
-                "channelOwnerLogin": handle, "broadcastType": "ARCHIVE", "videoSort": "TIME", "limit": 30,
-            }),
+            ("FilterableVideoTower_Videos", videos),
         ]
         body = [{
             "operationName": name, "variables": variables,
@@ -100,21 +106,26 @@ def twitch_snapshot(session, handle):
     stream = stream_user["stream"]
     live = stream["id"] if stream else None
     archives = []
-    for edge in archive_user["videos"]["edges"]:
+    listing = archive_user["videos"]
+    edges = listing["edges"]
+    for edge in edges:
         node = edge["node"]
         vod_id = node["id"]
         broadcast = (node.get("broadcastIdentifier") or {}).get("id")
         thumbnail = node.get("previewThumbnailURL") or ""
-        if (not TWITCH_ID.fullmatch(vod_id) or not broadcast or broadcast == live
-                or not thumbnail or "/404_processing_" in thumbnail or not node.get("lengthSeconds")
+        if (not TWITCH_ID.fullmatch(vod_id) or (live and broadcast == live)
+                or (not catalog and (not broadcast or not thumbnail))
+                or "/404_processing_" in thumbnail or not node.get("lengthSeconds")
                 or node.get("resourceRestriction") or (node.get("self") or {}).get("isRestricted")):
             continue
         archives.append(Archive(vod_id, broadcast, timestamp(node["publishedAt"]),
-                                node.get("title") or "", f"https://www.twitch.tv/videos/{vod_id}"))
-    return Snapshot(live, archives)
+                                node.get("title") or "", f"https://www.twitch.tv/videos/{vod_id}",
+                                node["lengthSeconds"], thumbnail or None))
+    next_cursor = edges[-1].get("cursor") if catalog and edges and listing["pageInfo"]["hasNextPage"] else None
+    return Snapshot(live, archives, next_cursor if next_cursor != cursor else None)
 
 
-def kick_snapshot(session, handle):
+def kick_snapshot(session, handle, *, catalog=False, cursor=None):
     base = f"https://kick.com/api/v2/channels/{handle}"
     channel = get_json(session, base, method="GET")
     if channel["slug"].lower() != handle:
@@ -133,16 +144,21 @@ def kick_snapshot(session, handle):
         if str(started_at) == live:
             continue
         archives.append(Archive(vod_id, str(started_at), started_at,
-                                entry.get("title") or "", f"https://kick.com/{handle}/videos/{vod_id}"))
+                                entry.get("title") or "", f"https://kick.com/{handle}/videos/{vod_id}",
+                                entry["duration"], (entry.get("thumbnail") or {}).get("src")))
+    if catalog:
+        offset = int(cursor or "0")
+        end = offset + CATALOG_PAGE_SIZE
+        return Snapshot(live, archives[offset:end], str(end) if end < len(archives) else None)
     return Snapshot(live, archives)
 
 
-def discover_channel(platform, handle):
+def discover_channel(platform, handle, *, catalog=False, cursor=None):
     if parse_channel(handle, platform) != (platform, handle):
         raise ValueError("Invalid channel.")
     snapshot = twitch_snapshot if platform == "twitch" else kick_snapshot
     with requests.Session(trust_env=False, impersonate="chrome") as session:
-        return snapshot(session, handle)
+        return snapshot(session, handle, catalog=catalog, cursor=cursor)
 
 
 class ChannelWatcher:

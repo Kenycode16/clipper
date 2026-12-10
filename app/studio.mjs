@@ -8,7 +8,7 @@ import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
 import { extractClipAudio, fetchCaptionCatalog, requestCaptions } from "./transcription.mjs";
 import {
-  exportFrameRate, fetchClipWindow, normalizeVodApi, openVodStream, parseVodLink, windowClip,
+  channelVodThumbnail, exportFrameRate, fetchClipWindow, normalizeVodApi, openVodStream, parseVodLink, windowClip,
 } from "./vod.mjs";
 import { prepareHlsPlayer } from "./stream.mjs";
 import { analyzeSpeech, audioCandidates, fetchReplaySpikes, fuseCandidates, refineBounds, replayAnchors, sampleStreamHighlights } from "./virality.mjs";
@@ -54,6 +54,8 @@ let currentUser = null;
 let currentUsage = null;
 let captionService;
 let vodLibrary;
+let recordingVod;
+let openingChannelVod = false;
 
 function formatTime(seconds) {
   const minutes = Math.floor(seconds / 60);
@@ -72,7 +74,8 @@ function updateControls() {
   for (const id of ["vod-link", "vod-submit", "vod-api-url", "google-signin", "vod-google-signin", "sign-out"]) {
     $(id).disabled = busy;
   }
-  $("vod-cancel").hidden = !vodController;
+  $("vod-cancel").hidden = !vodController || openingChannelVod;
+  $("channel-vods-cancel").hidden = !vodController || !openingChannelVod;
   updateVodLibraryControls();
   $("scan").disabled = !ready || (busy && operation !== "scan");
   if (operation === "scan") $("scan").setAttribute("aria-disabled", "true");
@@ -213,7 +216,7 @@ function clearDownload(afterEdit = false) {
   $("export-progress").textContent = "";
 }
 
-function loadFile(next, vod = null) {
+function loadFile(next, vod = null, completion = null) {
   if (operation || !next) return;
   if (next.type && !["application/octet-stream", "application/ogg", "application/x-matroska"].includes(next.type) &&
       !next.type.startsWith("video/")) {
@@ -224,16 +227,16 @@ function loadFile(next, vod = null) {
     sourceUrl = URL.createObjectURL(next);
     video.src = sourceUrl;
     video.load();
-  });
+  }, completion);
 }
 
-function openStreamingRecording(vod, attach) {
+function openStreamingRecording(vod, attach, completion = null) {
   if (operation || !vod?.url || !vod.hls?.playlistUrl) return;
-  openRecording(null, vod, attach);
+  openRecording(null, vod, attach, completion);
 }
 
 let closeRecording;
-function openRecording(next, vod, attach) {
+function openRecording(next, vod, attach, completion = null) {
   $("file-error").textContent = "";
   $("vod-status").textContent = "";
   video.pause();
@@ -244,6 +247,7 @@ function openRecording(next, vod, attach) {
   clearDownload();
   file = next;
   sourceVod = vod;
+  recordingVod = completion;
   $("speech-hooks").checked = false;
   levels = null;
   layoutAnalysis = null;
@@ -362,8 +366,17 @@ function renderAccount() {
 
 function updateVodLibraryControls() {
   const busy = Boolean(operation) || Boolean(vodLibrary?.mutating);
-  for (const control of $("vod-library").querySelectorAll("form input, form select, button")) {
+  for (const control of $("vod-library").querySelectorAll("form input, select, button")) {
     control.disabled = busy;
+  }
+  $("channel-vods-cancel").disabled = !openingChannelVod;
+  if (vodLibrary?.catalog?.loading) {
+    for (const id of ["channel-vods-more", "vod-channel-picker", "vod-refresh", "channel-link"]) {
+      $(id).disabled = true;
+    }
+  }
+  for (const button of $("channel-vod-list").querySelectorAll("[data-unmark]")) {
+    if (vodLibrary?.marking.has(button.dataset.unmark)) button.disabled = true;
   }
 }
 
@@ -397,9 +410,135 @@ const automaticStatuses = {
   canceled: "Canceled",
 };
 
-function renderVodLibrary(channels, imports) {
+const vodStatuses = { new: "New", imported: "Imported", done: "Done" };
+
+function channelLabel(channel) {
+  return `${channel.platform === "twitch" ? "Twitch" : "Kick"} · ${channel.handle}`;
+}
+
+function renderChannelVods() {
+  const catalog = vodLibrary?.catalog;
+  const rows = (catalog?.vods || []).map(vod => {
+    const label = vod.title || "Untitled VOD";
+    const date = new Date(vod.date * 1000).toLocaleDateString();
+    const hours = Math.floor(vod.duration / 3600);
+    const duration = hours ? `${hours}:${formatTime(vod.duration % 3600).padStart(5, "0")}` : formatTime(vod.duration);
+    const { row, text } = vodLibraryRow(label, `${date} · ${duration}`, "Open VOD",
+      () => void loadPrivateVod(parseVodLink(vod.url), false, $("channel-vods-status"), { reuse: true }));
+    const state = document.createElement("small");
+    state.dataset.vodStatus = vod.status;
+    state.textContent = vodStatuses[vod.status];
+    text.append(state);
+    const info = document.createElement("div");
+    info.className = "channel-vod-info";
+    row.prepend(info);
+    const thumbnail = channelVodThumbnail(vod.thumbnail);
+    if (thumbnail) {
+      const img = document.createElement("img");
+      img.className = "channel-vod-thumb";
+      img.alt = "";
+      img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => img.remove(), { once: true });
+      img.src = thumbnail;
+      info.append(img);
+    }
+    info.append(text);
+    const actions = document.createElement("div");
+    actions.className = "channel-vod-actions";
+    actions.append(row.querySelector("button"));
+    if (vod.status === "done") {
+      const undo = document.createElement("button");
+      undo.type = "button";
+      undo.className = "button small";
+      undo.textContent = "Unmark Done";
+      undo.setAttribute("aria-label", `Unmark Done: ${label}`);
+      undo.dataset.unmark = vod.url;
+      undo.addEventListener("click", () => void saveVodCompletion(vodLibrary, vod.url, false, $("channel-vods-status")));
+      actions.append(undo);
+    }
+    row.append(actions);
+    return row;
+  });
+  $("channel-vod-list").replaceChildren(...rows);
+  $("channel-vods-more").hidden = !catalog?.cursor;
+  updateVodLibraryControls();
+}
+
+async function loadChannelVods(more = false) {
+  const library = vodLibrary;
+  const id = $("vod-channel-picker").value;
+  if (!library || !id || (more && (!library.catalog?.cursor || library.catalog.loading))) return;
+  const catalog = more ? library.catalog : { id, vods: [], cursor: null };
+  library.catalog = catalog;
+  catalog.loading = true;
+  const status = $("channel-vods-status");
+  status.textContent = "Loading channel VODs…";
+  if (!more) renderChannelVods();
+  else updateVodLibraryControls();
+  const query = catalog.cursor ? `?${new URLSearchParams({ cursor: catalog.cursor })}` : "";
+  try {
+    const page = await vodAccountRequest(library.api, library.token, `channels/${encodeURIComponent(id)}/vods${query}`);
+    if (library !== vodLibrary || catalog !== library.catalog) return;
+    const existingIds = new Set(catalog.vods.map(vod => vod.id));
+    for (const vod of page.vods) {
+      if (existingIds.has(vod.id) || !parseVodLink(vod.url)) continue;
+      catalog.vods.push(vod);
+      existingIds.add(vod.id);
+    }
+    catalog.cursor = page.next_cursor;
+    status.textContent = !catalog.vods.length && !catalog.cursor ? "No public VODs available." : "";
+  } catch (error) {
+    if (library !== vodLibrary || catalog !== library.catalog) return;
+    if (error.status === 401) clearSession();
+    else status.textContent = error.message;
+  } finally {
+    catalog.loading = false;
+    if (library === vodLibrary && catalog === library.catalog) renderChannelVods();
+  }
+}
+
+async function saveVodCompletion(library, url, done, feedback) {
+  if (!library || library !== vodLibrary || library.marking.has(url)) return;
+  library.marking.add(url);
+  updateVodLibraryControls();
+  try {
+    const result = await vodAccountRequest(library.api, library.token, "vod-completion", {
+      method: "POST", body: { url, done },
+    });
+    if (library !== vodLibrary) return;
+    const vod = library.catalog?.vods.find(item => item.url === url);
+    if (vod) {
+      vod.status = result.status;
+      renderChannelVods();
+    }
+    if (!done) feedback.textContent = "VOD unmarked.";
+  } catch (error) {
+    if (library !== vodLibrary) return;
+    if (error.status === 401) clearSession();
+    else feedback.textContent = `Couldn’t update Done status. ${error.message}`;
+  } finally {
+    library.marking.delete(url);
+    updateVodLibraryControls();
+  }
+}
+
+function syncChannelPicker(channels, preferred) {
+  const picker = $("vod-channel-picker");
+  const previous = preferred || picker.value;
+  picker.replaceChildren(...channels.map(channel => new Option(channelLabel(channel), channel.id)));
+  $("channel-vods").hidden = !channels.length;
+  if (!channels.length) {
+    if (vodLibrary) vodLibrary.catalog = undefined;
+    return;
+  }
+  if (channels.some(channel => channel.id === previous)) picker.value = previous;
+  if (vodLibrary?.catalog?.id !== picker.value) void loadChannelVods();
+}
+
+function renderVodLibrary(channels, imports, preferred) {
   const channelRows = channels.map(channel => {
-    const label = `${channel.platform === "twitch" ? "Twitch" : "Kick"} · ${channel.handle}`;
+    const label = channelLabel(channel);
     const state = channel.check_error || ({ live: "Live", offline: "Offline", checking: "Checking…" })[channel.state];
     const checked = channel.last_checked_at
       ? ` · Checked ${new Date(channel.last_checked_at * 1000).toLocaleString()}` : "";
@@ -436,6 +575,13 @@ function renderVodLibrary(channels, imports) {
     ? channelRows : [vodLibraryRow("No linked channels", "Link a Twitch or Kick channel to get started.").row]));
   $("auto-vod-list").replaceChildren(...(importRows.length
     ? importRows : [vodLibraryRow("No automatic imports yet", "A public VOD will appear here once imported.").row]));
+  syncChannelPicker(channels, preferred);
+  const importedUrls = new Set(imports.filter(item => ["ready", "completed"].includes(item.status)).map(item => item.vod_url));
+  const newlyImported = vodLibrary?.catalog?.vods.filter(vod => vod.status === "new" && importedUrls.has(vod.url)) || [];
+  if (newlyImported.length) {
+    for (const vod of newlyImported) vod.status = "imported";
+    renderChannelVods();
+  }
   updateVodLibraryControls();
 }
 
@@ -446,18 +592,22 @@ function syncVodLibrary(api, token) {
   $("vod-library").hidden = !api || !token;
   $("channel-list").replaceChildren();
   $("auto-vod-list").replaceChildren();
+  $("channel-vod-list").replaceChildren();
+  $("vod-channel-picker").replaceChildren();
+  $("channel-vods").hidden = true;
+  $("channel-vods-status").textContent = "";
   $("channel-form").reset();
   $("vod-library-status").textContent = "";
   $("auto-vod-status").textContent = "";
   if (!api || !token) return;
-  vodLibrary = { api, token, timer: setInterval(() => {
+  vodLibrary = { api, token, marking: new Set(), timer: setInterval(() => {
     if (!document.hidden && !operation && !vodLibrary?.mutating &&
         !$("vod-library").contains(document.activeElement)) void refreshVodLibrary();
   }, 30000) };
   void refreshVodLibrary();
 }
 
-async function refreshVodLibrary() {
+async function refreshVodLibrary(preferred) {
   const library = vodLibrary;
   if (!library) return;
   const sequence = library.sequence = (library.sequence || 0) + 1;
@@ -465,7 +615,7 @@ async function refreshVodLibrary() {
     const [channelData, importData] = await Promise.all(["channels", "imports?automatic=1"].map(path =>
       vodAccountRequest(library.api, library.token, path)));
     if (library !== vodLibrary || sequence !== library.sequence) return;
-    renderVodLibrary(channelData.channels, importData.imports.filter(item => item.auto_title != null));
+    renderVodLibrary(channelData.channels, importData.imports.filter(item => item.auto_title != null), preferred);
     $("vod-library-status").textContent = "";
   } catch (error) {
     if (library !== vodLibrary || sequence !== library.sequence) return;
@@ -482,10 +632,10 @@ async function changeVodLibrary(path, options) {
   library.mutating = true;
   updateVodLibraryControls();
   try {
-    await vodAccountRequest(library.api, library.token, path, options);
+    const result = await vodAccountRequest(library.api, library.token, path, options);
     if (library !== vodLibrary) return;
     if (options.method === "POST") $("channel-input").value = "";
-    await refreshVodLibrary();
+    await refreshVodLibrary(result?.id);
   } catch (error) {
     if (library !== vodLibrary) return;
     if (error.status === 401) clearSession();
@@ -502,7 +652,13 @@ $("channel-form").addEventListener("submit", event => {
     method: "POST", body: { channel: $("channel-input").value.trim(), platform: $("channel-platform").value },
   });
 });
-$("vod-refresh").addEventListener("click", () => void refreshVodLibrary());
+$("vod-refresh").addEventListener("click", async () => {
+  const library = vodLibrary;
+  await refreshVodLibrary();
+  if (library && library === vodLibrary && !library.catalog?.loading) void loadChannelVods();
+});
+$("vod-channel-picker").addEventListener("change", () => void loadChannelVods());
+$("channel-vods-more").addEventListener("click", () => void loadChannelVods(true));
 
 function syncCaptionCatalog(api, token) {
   if (!api || !token) {
@@ -698,14 +854,16 @@ $("vod-import").addEventListener("submit", async event => {
   void loadPrivateVod(vod, false, status);
 });
 
-async function loadPrivateVod(vod, automatic, status) {
+async function loadPrivateVod(vod, automatic, status, { reuse = false } = {}) {
   const api = resolveVodApi();
-  if (operation || !currentUser || !authToken || authApi !== api) return;
+  if (!vod || operation || !currentUser || !authToken || authApi !== api) return;
+  const library = vodLibrary;
   if (automatic) $("vod-status").textContent = "";
   else $("auto-vod-status").textContent = "";
   $("file-error").textContent = "";
   video.pause();
   vodController = new AbortController();
+  openingChannelVod = reuse;
   operation = "import";
   updateControls();
   status.textContent = "Finding the VOD’s 480p stream…";
@@ -735,16 +893,18 @@ async function loadPrivateVod(vod, automatic, status) {
       status.textContent = error.message;
     }
   } finally {
-    const canceled = document.activeElement === $("vod-cancel");
+    const canceled = document.activeElement === $(reuse ? "channel-vods-cancel" : "vod-cancel");
     vodController = null;
+    openingChannelVod = false;
     operation = undefined;
     updateControls();
-    if (canceled) $(automatic ? "vod-refresh" : "vod-submit").focus();
+    if (canceled) $(reuse ? "vod-channel-picker" : automatic ? "vod-refresh" : "vod-submit").focus();
   }
   if (stream) {
     if (stream.usage) currentUsage = stream.usage;
-    openStreamingRecording({ url: stream.url, filename: stream.title || stream.filename, height: stream.height, api, hls: stream }, attach);
-    status.textContent = `${stream.direct ? "Streaming directly from" : "Streaming through Clipper’s server from"} ${stream.url.includes("kick.com") ? "Kick" : "Twitch"}.`;
+    openStreamingRecording({ url: stream.url, filename: stream.title || stream.filename, height: stream.height, api, hls: stream }, attach,
+      { library, url: stream.url, status, catalogOpen: reuse });
+    status.textContent = reuse ? "Opening VOD for clipping…" : `${stream.direct ? "Streaming directly from" : "Streaming through Clipper’s server from"} ${stream.url.includes("kick.com") ? "Kick" : "Twitch"}.`;
   }
   if (authToken) void refreshAccount();
 }
@@ -752,6 +912,7 @@ async function loadPrivateVod(vod, automatic, status) {
 void initAccount();
 
 $("vod-cancel").addEventListener("click", () => vodController?.abort());
+$("channel-vods-cancel").addEventListener("click", () => vodController?.abort());
 
 video.addEventListener("loadedmetadata", async () => {
   const openingSource = file ?? sourceVod;
@@ -764,6 +925,12 @@ video.addEventListener("loadedmetadata", async () => {
     ? `Recording ready · ${formatTime(duration)}`
     : "This recording can’t be played here. Try an MP4 or WebM video.";
   updateControls();
+  if (recordingVod) {
+    const { library, url, status, catalogOpen } = recordingVod;
+    recordingVod = null;
+    if (catalogOpen) status.textContent = supported ? "VOD opened for clipping." : $("source-status").textContent;
+    if (supported) void saveVodCompletion(library, url, true, status);
+  }
 });
 video.addEventListener("loadeddata", paint);
 video.addEventListener("seeked", paint);
@@ -777,6 +944,8 @@ video.addEventListener("pause", () => {
 });
 video.addEventListener("error", () => {
   $("source-status").textContent = "This video couldn’t open in your browser. Try another MP4 or WebM video.";
+  if (recordingVod?.catalogOpen) recordingVod.status.textContent = $("source-status").textContent;
+  recordingVod = null;
   $("scan-status").textContent = "";
   updateControls();
 });

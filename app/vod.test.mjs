@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  canStreamDirect, exportFrameRate, fetchClipWindow, normalizeVodApi, openVodStream, parseVodLink, vodSourceUrl, windowClip,
+  canStreamDirect, channelVodThumbnail, exportFrameRate, fetchClipWindow, normalizeVodApi, openVodStream, parseVodLink, vodSourceUrl, windowClip,
 } from "./vod.mjs";
 
 const twitch = "https://www.twitch.tv/videos/12345";
@@ -221,4 +221,14 @@ test("waits for a free delivery slot instead of discarding a ready clip", async 
     "POST /v1/clips", "GET /v1/clips/id", "GET /v1/clips/id/video", "GET /v1/clips/id/video", "GET /v1/clips/id/video",
     "DELETE /v1/clips/id",
   ]);
+});
+
+test("only uses known Twitch and Kick thumbnail origins", () => {
+  for (const url of ["https://static-cdn.jtvnw.net/vod.jpg", "https://web.kick.com/thumbnails/vod.jpg"]) {
+    assert.equal(channelVodThumbnail(url), url);
+  }
+  for (const url of [null, "http://web.kick.com/vod.jpg", "https://web.kick.com.example.com/vod.jpg",
+    "https://user@web.kick.com/vod.jpg", "data:image/png,thumbnail", "https://127.0.0.1/vod.jpg"]) {
+    assert.equal(channelVodThumbnail(url), null);
+  }
 });

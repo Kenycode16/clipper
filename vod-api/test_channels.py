@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from channels import kick_snapshot, twitch_snapshot
+from channels import CATALOG_PAGE_SIZE, kick_snapshot, twitch_snapshot
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -28,6 +28,25 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(queries[1]["variables"]["broadcastType"], "ARCHIVE")
 
     @patch("channels.get_json")
+    def test_twitch_catalog_requests_all_vod_types_and_keeps_pagination_after_filtering(self, get_json):
+        thumbnail = "https://static-cdn.jtvnw.net/vod.jpg"
+        get_json.return_value = [
+            {"data": {"user": {"id": "1", "stream": None}}},
+            {"data": {"user": {"id": "1", "videos": {"edges": [
+                {"cursor": "first", "node": {"id": "123", "title": "Highlight", "lengthSeconds": 35,
+                                             "publishedAt": "2026-12-09T23:00:00Z", "previewThumbnailURL": thumbnail}},
+                {"cursor": "next", "node": {"id": "456", "lengthSeconds": 12, "self": {"isRestricted": True}}},
+            ], "pageInfo": {"hasNextPage": True}}}}},
+        ]
+        page = twitch_snapshot(None, "clipper", catalog=True, cursor="previous")
+        self.assertEqual(page.next_cursor, "next")
+        self.assertEqual([(v.id, v.title, v.duration, v.thumbnail) for v in page.archives],
+                         [("123", "Highlight", 35, thumbnail)])
+        variables = get_json.call_args.kwargs["json"][1]["variables"]
+        self.assertIsNone(variables["broadcastType"])
+        self.assertEqual(variables["cursor"], "previous")
+
+    @patch("channels.get_json")
     def test_kick_uses_playback_ids_for_public_ended_archives(self, get_json):
         def video(vod_id, start, live, status="public"):
             return {"id": vod_id, "is_live": live, "status": status, "title": "Archive",
@@ -48,3 +67,22 @@ class DiscoveryTests(unittest.TestCase):
         report = kick_snapshot(None, "xqc")
         self.assertEqual([vod.url for vod in report.archives], [f"https://kick.com/xqc/videos/{archived_id}"])
         self.assertEqual(get_json.call_args.args[1], "https://web.kick.com/api/v1/channels/668/videos")
+
+    @patch("channels.get_json")
+    def test_kick_catalog_pages_the_public_vod_list(self, get_json):
+        thumbnail = "https://web.kick.com/api/v1/videos/example/thumbnails/large"
+        listing = {"data": [
+            {"id": f"01a25772-e408-7433-a9a7-{i:012x}", "is_live": False, "status": "public",
+             "start_time": "2026-12-09T23:00:00Z", "title": f"Archive {i}", "duration": 1234,
+             "thumbnail": {"src": thumbnail}}
+            for i in range(CATALOG_PAGE_SIZE + 1)
+        ]}
+        channel = {"id": 668, "slug": "xqc", "livestream": None}
+        get_json.side_effect = [channel, listing, channel, listing]
+        first = kick_snapshot(None, "xqc", catalog=True)
+        second = kick_snapshot(None, "xqc", catalog=True, cursor=first.next_cursor)
+        self.assertEqual(len(first.archives), CATALOG_PAGE_SIZE)
+        self.assertEqual(first.next_cursor, str(CATALOG_PAGE_SIZE))
+        self.assertIsNone(second.next_cursor)
+        self.assertEqual([(v.title, v.duration, v.thumbnail) for v in second.archives],
+                         [(f"Archive {CATALOG_PAGE_SIZE}", 1234, thumbnail)])

@@ -200,3 +200,13 @@ export async function fetchClipWindow(vodUrl, clip, api, key, {
     if (job) void fetcher(job, { ...options, method: "DELETE", keepalive: true }).catch(() => {});
   }
 }
+
+export function channelVodThumbnail(value) {
+  try {
+    const url = new URL(value);
+    return ["https://static-cdn.jtvnw.net", "https://web.kick.com"].includes(url.origin) &&
+      !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}

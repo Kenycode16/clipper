@@ -381,6 +381,7 @@ class StreamTests(unittest.TestCase):
         self.unsized = set()
         self.truncated = set()
         self.resolve_hook = None
+        self.channel_catalog = None
         self.upstream = {
             PREVIEW: ("application/vnd.apple.mpegurl", PLAYLIST.encode()),
             "https://cdn.example/vod/480p30/init-0.mp4": ("video/mp4", b"init"),
@@ -399,6 +400,7 @@ class StreamTests(unittest.TestCase):
             },
             oauth_client=FakeGoogleOAuth(),
             clock=lambda: self.now,
+            channel_catalog=lambda *args, **kwargs: self.channel_catalog(*args, **kwargs),
             chat_replay=lambda url, anchors: {"available": url == TWITCH_URL and anchors == [60], "spikes": []},
             stream_resolver=lambda url: (self.resolve_hook or self.resolve)(url),
             upstream_opener=self.open_upstream,
@@ -618,6 +620,78 @@ class StreamTests(unittest.TestCase):
         create_app({"TESTING": True, "VOD_WORK_DIR": str(self.work_dir), "VOD_CHANNEL_POLL_INTERVAL": 0},
                    oauth_client=FakeGoogleOAuth())
         self.assertFalse((self.work_dir / "jobs").exists())
+
+    def test_channel_vods_paginate_and_done_survives_without_leaking_to_other_accounts(self):
+        first = Archive("12345", "old", self.now, "First VOD", TWITCH_URL, 42, "https://static-cdn.jtvnw.net/v.jpg")
+        second = Archive("54321", "new", self.now, "Second VOD", "https://www.twitch.tv/videos/54321")
+        seen = []
+        cursor_token = "2942368039|179904|2026-11-27T17:06:16Z|23200"
+
+        def discover(platform, handle, *, catalog, cursor):
+            seen.append((platform, handle, catalog, cursor))
+            return Snapshot(None, [second] if cursor else [first], None if cursor else cursor_token)
+
+        self.channel_catalog = discover
+
+        def link(headers):
+            return self.client.post("/v1/channels", headers=headers, json={"channel": "https://twitch.tv/test"}).json["id"]
+
+        path = f"/v1/channels/{link(self.alice_headers)}/vods"
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.assertEqual(self.client.get(path, headers=self.bob_headers).status_code, 404)
+        self.assertEqual(self.client.get(path, query_string={"cursor": "bad cursor"}, headers=self.alice_headers).status_code, 400)
+        page = self.client.get(path, headers=self.alice_headers).json
+        self.assertEqual(page["vods"], [{
+            "id": first.id, "title": first.title, "url": first.url, "date": first.started_at,
+            "duration": 42, "thumbnail": first.thumbnail, "status": "new",
+        }])
+        self.assertEqual(page["next_cursor"], cursor_token)
+        completion = self.client.post("/v1/vod-completion", headers=self.alice_headers, json={"url": second.url, "done": True})
+        self.assertEqual(completion.json["status"], "done")
+        next_page = self.client.get(path, query_string={"cursor": cursor_token}, headers=self.alice_headers).json
+        self.assertEqual((next_page["vods"][0]["id"], next_page["vods"][0]["status"]), (second.id, "done"))
+        self.assertIsNone(next_page["next_cursor"])
+        self.assertEqual(seen, [("twitch", "test", True, None), ("twitch", "test", True, cursor_token)])
+        self.assertEqual(self.open().status_code, 201)
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).json["vods"][0]["status"], "imported")
+        canonical = "http://twitch.tv/videos/12345/?t=1h"
+        completion = self.client.post("/v1/vod-completion", headers=self.alice_headers, json={"url": canonical, "done": True})
+        self.assertEqual(completion.json["status"], "done")
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).json["vods"][0]["status"], "done")
+        bob_path = f"/v1/channels/{link(self.bob_headers)}/vods"
+        self.assertEqual(self.client.get(bob_path, headers=self.bob_headers).json["vods"][0]["status"], "new")
+        completion = self.client.post("/v1/vod-completion", headers=self.alice_headers, json={"url": canonical, "done": False})
+        self.assertEqual(completion.json["status"], "imported")
+
+    def test_vod_completion_rejects_invalid_requests(self):
+        for body in ([], {}, {"url": TWITCH_URL, "done": 1}, {"url": "https://example.com", "done": True}):
+            with self.subTest(body=body):
+                self.assertEqual(self.client.post("/v1/vod-completion", headers=self.alice_headers, json=body).status_code, 400)
+        self.assertEqual(self.client.post("/v1/vod-completion", json={"url": TWITCH_URL, "done": True}).status_code, 401)
+
+    def test_reopening_a_catalog_vod_streams_again_without_a_new_daily_import(self):
+        first = self.open()
+        again = self.open()
+        self.assertEqual(again.status_code, 201)
+        self.assertEqual(again.json["id"], first.json["id"])
+        self.assertEqual(again.json["usage"]["daily_imports_used"], 1)
+        self.assertEqual(self.resolved, [TWITCH_URL, TWITCH_URL])
+        bob = self.open(headers=self.bob_headers)
+        self.assertNotEqual(bob.json["id"], first.json["id"])
+
+    def test_watcher_reuses_an_earlier_stream_row_for_a_new_archive(self):
+        watcher = self.app.extensions["channel_watcher"]
+        self.client.post("/v1/channels", headers=self.alice_headers, json={"channel": "https://twitch.tv/test"})
+        archive = Archive("12345", "new", self.now + 1, "New stream", TWITCH_URL)
+        self.now += 2
+        opened = self.open().json["id"]
+        watcher.discover = lambda *_: Snapshot(None, [archive])
+        watcher.tick()
+        watcher.tick()
+        history = self.client.get("/v1/imports?automatic=1", headers=self.alice_headers).json["imports"]
+        self.assertEqual([(row["id"], row["auto_title"]) for row in history], [(opened, "New stream")])
+        self.assertEqual([row["id"] for row in self.client.get("/v1/imports", headers=self.alice_headers).json["imports"]],
+                         [opened])
 
     def test_automatic_imports_register_without_downloading_and_open_as_streams(self):
         watcher = self.app.extensions["channel_watcher"]
