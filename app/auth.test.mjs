@@ -41,11 +41,11 @@ test("exchanges handoff code, fetches account, and signs out with strict fetch o
       return Response.json({
         token: "tok-1",
         user: { id: "usr_1", display_name: "Alice" },
-        usage: { daily_imports_used: 0, daily_imports_limit: 5, daily_bytes_used: 0, daily_bytes_limit: 2 * 1024 ** 3 },
+        usage: { daily_vods_used: 0, daily_vods_limit: 5, daily_bytes_used: 0, daily_bytes_limit: 2 * 1024 ** 3 },
       });
     }
     if (url.endsWith("/v1/auth/me")) {
-      return Response.json({ user: { id: "usr_1", display_name: "Alice" }, usage: { daily_imports_used: 1, daily_imports_limit: 5 } });
+      return Response.json({ user: { id: "usr_1", display_name: "Alice" }, usage: { daily_vods_used: 1, daily_vods_limit: 5 } });
     }
     if (url.endsWith("/v1/auth/logout")) {
       return new Response(null, { status: 204 });
@@ -57,7 +57,7 @@ test("exchanges handoff code, fetches account, and signs out with strict fetch o
   assert.equal(exchanged.token, "tok-1");
 
   const account = await fetchAccount("https://vod.example", "tok-1", { fetcher });
-  assert.equal(account.usage.daily_imports_used, 1);
+  assert.equal(account.usage.daily_vods_used, 1);
 
   assert.equal(await signOutAccount("https://vod.example", "tok-1", { fetcher }), null);
 
@@ -84,12 +84,12 @@ test("formats usage quota summaries and user initials", () => {
   assert.equal(formatByteSize(2 * 1024 ** 3), "2.0 GiB");
   assert.equal(
     formatUsageSummary({
-      daily_imports_used: 2,
-      daily_imports_limit: 5,
+      daily_vods_used: 2,
+      daily_vods_limit: 5,
       daily_bytes_used: 256 * 1024 ** 2,
       daily_bytes_limit: 2 * 1024 ** 3,
     }),
-    "2 / 5 imports today · 256 MiB / 2.0 GiB",
+    "2 / 5 VODs today · 256 MiB / 2.0 GiB",
   );
   assert.equal(userInitials({ display_name: "Med Clipper" }), "MC");
   assert.equal(userInitials({ email: "alice@example.com" }), "AE");

@@ -71,7 +71,7 @@ h2 { font: 700 24px/1 'Barlow Condensed', Impact, sans-serif; letter-spacing: .0
 .vod-auth-gate { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; padding: 10px; border: 1px solid #35412b; background: #10150e; border-radius: 2px; font-size: 10px; color: #b7c6a7; }
 .vod-usage { display: flex; align-items: center; gap: 7px; margin-top: 10px; padding: 7px 10px; border: 1px solid #2b3524; background: #0d110c; border-radius: 2px; font-size: 10px; color: #a9b89b; }
 .vod-usage-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px #c1ff4077; flex-shrink: 0; }
-.vod-import { margin-top: 16px; padding: 14px 0; border-block: 1px solid var(--line); }
+.vod-stream { margin-top: 16px; padding: 14px 0; border-block: 1px solid var(--line); }
 .vod-row { display: flex; align-items: stretch; gap: 8px; margin-top: 7px; }
 .vod-row input:not([type="file"], [type="range"]) { margin-top: 0; }
 .vod-row .button { flex: none; }
