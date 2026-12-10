@@ -41,9 +41,12 @@ def pkce_challenge(verifier):
 
 
 def is_allowed_return_to(url, allowed_origins):
-    if not isinstance(url, str):
+    if not isinstance(url, str) or len(url) > 2048 or "\\" in url or any(ord(char) < 32 for char in url):
         return False
-    parsed = urllib.parse.urlsplit(url.strip())
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return False
     if parsed.username or parsed.password or parsed.fragment:
@@ -51,12 +54,8 @@ def is_allowed_return_to(url, allowed_origins):
     origin = f"{parsed.scheme}://{parsed.netloc}"
     if origin not in allowed_origins:
         return False
-    path = parsed.path or "/"
-    if ".." in path.split("/"):
-        return False
-    if parsed.hostname in ("localhost", "127.0.0.1"):
-        return path in ("/app", "/clipper") or path.startswith(("/app/", "/clipper/"))
-    return path == "/clipper" or path.startswith("/clipper/")
+    decoded_path = urllib.parse.unquote(parsed.path)
+    return parsed.path.startswith("/clipper/") and "\\" not in decoded_path and ".." not in decoded_path.split("/")
 
 
 def build_return_url(return_to, params):
@@ -423,9 +422,14 @@ class AccountStore:
                     (status, int(bytes_size), now, job_id),
                 )
 
-    def fail_interrupted_imports(self):
+    def fail_interrupted_imports(self, sizes):
         now = self._now()
         with self.lock, self._connect() as conn:
+            conn.executemany(
+                "UPDATE import_usage SET bytes_size = MAX(bytes_size, ?) "
+                "WHERE id = ? AND status IN ('fetching', 'canceled')",
+                ((size, job_id) for job_id, size in sizes.items()),
+            )
             conn.execute(
                 "UPDATE import_usage SET status = 'failed', updated_at = ? WHERE status = 'fetching'",
                 (now,),
