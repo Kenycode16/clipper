@@ -79,6 +79,7 @@ export function drawCaption(canvas, caption, captionStyle = "outline") {
   const ctx = canvas.getContext("2d");
   if (!caption.trim()) return;
 
+  ctx.direction = captionDirection(caption);
   let font = Math.max(1, Math.round(width * 0.057));
   const setFont = () => {
     ctx.font = `800 ${font}px system-ui, "Noto Sans Arabic", "Segoe UI", "DejaVu Sans", Arial, sans-serif`;
@@ -112,7 +113,6 @@ export function drawCaption(canvas, caption, captionStyle = "outline") {
   ctx.fillStyle = "#fff";
   lines.forEach((text, i) => {
     const y = firstBaseline + i * spacing;
-    ctx.direction = captionDirection(text);
     if (captionStyle !== "box") ctx.strokeText(text, width / 2, y);
     ctx.fillText(text, width / 2, y);
   });

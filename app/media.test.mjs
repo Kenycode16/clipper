@@ -56,6 +56,20 @@ test("draws the active timed caption in RTL without drawing manual text in gaps"
   assert.deepEqual(drawn, [["برشة ça va", "rtl"]]);
 });
 
+test("Latin words on a wrapped Arabic caption line keep the paragraph's RTL direction", () => {
+  const drawn = [];
+  const ctx = {
+    drawImage() {},
+    measureText: text => ({ width: [...text].length * 40 }),
+    fillText: text => drawn.push([text, ctx.direction]),
+    strokeText() {},
+  };
+  const canvas = { width: 720, height: 1280, getContext: () => ctx };
+  const video = { videoWidth: 720, videoHeight: 1280, readyState: 2 };
+  drawFrame(canvas, video, { caption: "الكلام بالتونسي gaming اليوم" });
+  assert.deepEqual(drawn, [["الكلام", "rtl"], ["بالتونسي", "rtl"], ["gaming اليوم", "rtl"]]);
+});
+
 const split = {
   layout: "split",
   facecam: { zoom: 300, x: 100, y: 0 },
