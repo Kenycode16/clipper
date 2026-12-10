@@ -172,6 +172,7 @@ class ImportJob:
     error: str | None = None
     peak_bytes: int = 0
     expiry: Timer | None = None
+    delivery_wait_until: float = 0
     stream: "MediaStream | None" = None
 
     def report_bytes(self, size):
@@ -341,10 +342,10 @@ class ImportQueue:
             self.store.record_import_update(job.id, job.state, bytes_size=max(media_size, job.peak_bytes) if error else media_size)
             if error and job.folder.exists():
                 shutil.rmtree(job.folder)
-            self._schedule_expiry_locked(job)
+            self._schedule_expiry_locked(job, self.retention)
 
-    def _schedule_expiry_locked(self, job):
-        job.expiry = Timer(self.retention, self._expire, args=(job.id,))
+    def _schedule_expiry_locked(self, job, delay):
+        job.expiry = Timer(delay, self._expire, args=(job.id,))
         job.expiry.daemon = True
         job.expiry.start()
 
@@ -366,7 +367,11 @@ class ImportQueue:
             if not job:
                 return
             if job.stream is not None and not job.stream.file.closed:
-                self._schedule_expiry_locked(job)
+                self._schedule_expiry_locked(job, self.retention)
+                return
+            waiting_time = job.delivery_wait_until - time.monotonic()
+            if waiting_time > 0:
+                self._schedule_expiry_locked(job, waiting_time)
                 return
             if job.state == "fetching":
                 job.canceled.set()
@@ -416,9 +421,11 @@ class ImportQueue:
             stream = None
             if not head and (job.stream is None or job.stream.file.closed):
                 if len(self.deliveries) >= MAX_ACTIVE_DELIVERIES:
+                    job.delivery_wait_until = time.monotonic() + self.retention
                     raise DeliveryBusy
                 stream = job.stream = MediaStream(path.open("rb"))
                 self.deliveries.add(stream)
+                job.delivery_wait_until = 0
             return stream, job.filename, path.stat().st_size
 
     def release_delivery(self, stream):

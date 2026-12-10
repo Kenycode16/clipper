@@ -854,8 +854,10 @@ class ImportTests(unittest.TestCase):
         self.expect(lambda: self.client.get(a, headers=self.alice_headers).json["state"] == "ready")
         b, _ = self.start()
         self.expect(lambda: self.client.get(b, headers=self.alice_headers).json["state"] == "ready")
-        c, _ = self.start(headers=self.bob_headers)
+        c, waiting_job_id = self.start(headers=self.bob_headers)
         self.expect(lambda: self.client.get(c, headers=self.bob_headers).json["state"] == "ready")
+        queue = self.app.extensions["import_queue"]
+        waiting_job = queue.jobs[waiting_job_id]
 
         with (
             self.client.get(f"{a}/video", headers=self.alice_headers, buffered=False) as first,
@@ -864,6 +866,11 @@ class ImportTests(unittest.TestCase):
             self.assertEqual((first.status_code, second.status_code), (200, 200))
             busy = self.client.get(f"{c}/video", headers=self.bob_headers)
             self.assertEqual((busy.status_code, busy.json["code"]), (503, "delivery_busy"))
+            expiry = waiting_job.expiry
+            expiry.cancel()
+            queue._expire(waiting_job_id)
+            self.assertIsNot(waiting_job.expiry, expiry)
+            self.assertTrue(waiting_job.folder.exists())
             self.assertEqual(self.client.get("/healthz").status_code, 200)
             self.assertEqual(self.client.head(f"{c}/video", headers=self.bob_headers).status_code, 200)
             self.assertEqual(self.client.delete(a, headers=self.alice_headers).status_code, 204)
@@ -871,3 +878,17 @@ class ImportTests(unittest.TestCase):
 
         with self.client.get(f"{c}/video", headers=self.bob_headers) as available:
             self.assertEqual((available.status_code, available.data), (200, self.recording))
+
+    def test_waiting_recording_expires_after_browser_stops_retrying(self):
+        path, job_id = self.start()
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        queue = self.app.extensions["import_queue"]
+        job = queue.jobs[job_id]
+        with patch("server.MAX_ACTIVE_DELIVERIES", 0):
+            self.assertEqual(self.client.get(f"{path}/video", headers=self.alice_headers).status_code, 503)
+        job.expiry.cancel()
+        with patch("server.time.monotonic", return_value=job.delivery_wait_until + 1):
+            queue._expire(job_id)
+        self.assertFalse(job.folder.exists())
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).status_code, 404)
