@@ -605,7 +605,7 @@ class AccountStore:
             first_check = not channel["initialized"]
             initial_broadcast = snapshot.live_broadcast if first_check else channel["initial_broadcast"]
             for archive in sorted(snapshot.archives, key=lambda item: item.started_at):
-                status = "seen" if first_check or (
+                status = "seen" if (
                     archive.started_at < channel["linked_at"] and archive.broadcast != initial_broadcast
                 ) else "pending"
                 conn.execute(

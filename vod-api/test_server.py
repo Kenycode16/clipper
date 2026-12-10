@@ -558,6 +558,27 @@ class ImportTests(unittest.TestCase):
         video.close()
         self.assertEqual(restored.delete(path.removesuffix("/video"), headers=self.alice_headers).status_code, 204)
 
+    def test_first_successful_check_imports_archives_started_after_linking(self):
+        watcher = self.app.extensions["channel_watcher"]
+        linked_at = self.now
+        old = Archive("123", "old", linked_at - 600, "Old stream", "https://www.twitch.tv/videos/123")
+        new = Archive("456", "new", linked_at + 60, "New stream", "https://www.twitch.tv/videos/456")
+        self.client.post("/v1/channels", headers=self.alice_headers, json={
+            "channel": "some_streamer", "platform": "twitch",
+        })
+        with patch.object(watcher, "discover", side_effect=ValueError):
+            watcher.tick()
+
+        self.now += 181
+        watcher.discover = lambda *_: Snapshot(None, [old, new])
+        self.allowed_to_download.set()
+        watcher.tick()
+        jobs = self.client.get("/v1/imports", headers=self.alice_headers).json["imports"]
+        self.assertEqual([job["vod_url"] for job in jobs], [new.url])
+        path = f"/v1/imports/{jobs[0]['id']}"
+        self.addCleanup(self.client.delete, path, headers=self.alice_headers)
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+
     def test_automatic_import_reports_limit_and_retries_temporary_busy_slot(self):
         watcher = self.app.extensions["channel_watcher"]
         start = self.now
