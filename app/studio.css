@@ -168,6 +168,6 @@ input[aria-invalid="true"] { border-color: #ffada1; }
 
 /* Moment scores and automatic split framing. */
 .clip .clip-details { display: grid; gap: 2px; min-width: 0; color: inherit; font-size: inherit; }
-.clip .clip-details em { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8c9c7f; font-size: 9px; font-style: normal; }
+.clip .clip-details em { color: #8c9c7f; font-size: 9px; font-style: normal; line-height: 1.4; }
 .clip-score { min-width: 30px; padding: 3px 5px; border: 1px solid #789e37; border-radius: 3px; color: var(--accent); font-size: 11px; text-align: center; }
 .auto-frame { display: grid; gap: 6px; justify-items: start; }
