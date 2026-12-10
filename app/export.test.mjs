@@ -40,6 +40,7 @@ test("exports a trimmed vertical H.264/AAC MP4 with faststart", () => {
   assert.match(option(args, "-vf"), /if\(gt\(dar\\,9\/16\)\\,\(iw-ow\)\*0\.75/);
   assert.match(option(args, "-vf"), /if\(lt\(dar\\,9\/16\)\\,\(ih-oh\)\*0\.75/);
   assert.match(option(args, "-vf"), /^fps=30,trim=start=2\.5,setpts=PTS-STARTPTS,/);
+  assert.match(option(encodeArgs(clip, false, 1, undefined, false, 60), "-vf"), /^fps=60,trim=start=2\.5,/);
   assert.match(option(args, "-vf"), /scale=1080:1920,setsar=1$/);
   assert.equal(option(args, "-af"), "atrim=start=2.5,asetpts=PTS-2.5/TB,apad");
   assert.deepEqual(mappings(args), ["0:v:0", "0:1"]);

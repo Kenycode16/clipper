@@ -21,6 +21,7 @@ MAX_OAUTH_STATES = 500
 HANDOFF_TTL = 60
 SESSION_TTL = 30 * 24 * 60 * 60
 USAGE_WINDOW_SECONDS = 24 * 60 * 60
+TRANSFER_RETENTION = 8 * 24 * 60 * 60
 
 
 class OAuthError(Exception):
@@ -223,6 +224,12 @@ class AccountStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_import_usage_user_created
                     ON import_usage (user_id, created_at);
+                CREATE TABLE IF NOT EXISTS transfer_usage (
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    minute INTEGER NOT NULL,
+                    bytes INTEGER NOT NULL,
+                    PRIMARY KEY (user_id, minute)
+                );
                 CREATE INDEX IF NOT EXISTS idx_import_usage_user_filename
                     ON import_usage (user_id, filename);
                 CREATE TABLE IF NOT EXISTS vod_completion (
@@ -267,6 +274,8 @@ class AccountStore:
                 conn.execute("ALTER TABLE import_usage ADD COLUMN auto_title TEXT")
             if "error" not in cols:
                 conn.execute("ALTER TABLE import_usage ADD COLUMN error TEXT")
+            if "kind" not in cols:
+                conn.execute("ALTER TABLE import_usage ADD COLUMN kind TEXT NOT NULL DEFAULT 'import'")
 
     def _now(self):
         return int(self.clock())
@@ -434,17 +443,17 @@ class AccountStore:
             cursor = conn.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_secret(token),))
             return cursor.rowcount > 0
 
-    def record_import_start(self, job_id, user_id, vod_url, filename, archive_id=None):
+    def record_import_start(self, job_id, user_id, vod_url, filename, archive_id=None, kind="import"):
         now = self._now()
         with self.lock, self._connect() as conn:
             archive = conn.execute("SELECT title FROM channel_archives WHERE id = ?", (archive_id,)).fetchone()
             conn.execute(
                 """
                 INSERT INTO import_usage
-                    (id, user_id, vod_url, filename, status, bytes_size, created_at, updated_at, auto_title)
-                VALUES (?, ?, ?, ?, 'fetching', 0, ?, ?, ?)
+                    (id, user_id, vod_url, filename, status, bytes_size, created_at, updated_at, auto_title, kind)
+                VALUES (?, ?, ?, ?, 'fetching', 0, ?, ?, ?, ?)
                 """,
-                (job_id, user_id, vod_url, filename, now, now, archive["title"] if archive else None),
+                (job_id, user_id, vod_url, filename, now, now, archive["title"] if archive else None, kind),
             )
             if archive:
                 conn.execute(
@@ -499,12 +508,32 @@ class AccountStore:
                 (now, "The server restarted before this VOD finished importing."),
             )
 
-    def ready_auto_imports(self):
+    def add_transfer_bytes(self, user_id, size):
+        """Meters proxied stream bytes by when they were sent, independent of library rows."""
+        now = self._now()
         with self.lock, self._connect() as conn:
-            return conn.execute(
-                "SELECT id, user_id, vod_url, filename, updated_at FROM import_usage "
-                "WHERE status = 'ready' AND auto_title IS NOT NULL",
-            ).fetchall()
+            conn.execute(
+                "INSERT INTO transfer_usage (user_id, minute, bytes) VALUES (?, ?, ?) "
+                "ON CONFLICT (user_id, minute) DO UPDATE SET bytes = bytes + excluded.bytes",
+                (user_id, now - now % 60, int(size)),
+            )
+            conn.execute("DELETE FROM transfer_usage WHERE user_id = ? AND minute < ?", (user_id, now - TRANSFER_RETENTION))
+
+    def session_active(self, token_hash, user_id):
+        with self.lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ?",
+                (token_hash, user_id, self._now()),
+            ).fetchone()
+        return row is not None
+
+    def get_user_import(self, user_id, job_id):
+        with self.lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, vod_url, filename, auto_title FROM import_usage WHERE id = ? AND user_id = ? AND kind = 'import'",
+                (job_id, user_id),
+            ).fetchone()
+        return dict(row) if row else None
 
     def get_usage(
         self,
@@ -522,7 +551,7 @@ class AccountStore:
             row = conn.execute(
                 """
                 SELECT
-                    COALESCE(SUM(CASE WHEN status != 'failed' THEN 1 ELSE 0 END), 0) AS imports_used,
+                    COALESCE(SUM(CASE WHEN status != 'failed' AND kind = 'import' THEN 1 ELSE 0 END), 0) AS imports_used,
                     COALESCE(SUM(bytes_size), 0) AS bytes_used,
                     MIN(CASE WHEN status != 'failed' OR bytes_size > 0 THEN created_at END) AS oldest_created_at
                 FROM import_usage
@@ -530,9 +559,15 @@ class AccountStore:
                 """,
                 (user_id, since),
             ).fetchone()
+            transfers = conn.execute(
+                "SELECT COALESCE(SUM(bytes), 0) AS bytes_used, MIN(minute) AS oldest FROM transfer_usage "
+                "WHERE user_id = ? AND minute > ?",
+                (user_id, since - 60),
+            ).fetchone()
         imports_used = int(row["imports_used"]) if row else 0
-        bytes_used = int(row["bytes_used"]) if row else 0
-        oldest = row["oldest_created_at"] if row else None
+        bytes_used = (int(row["bytes_used"]) if row else 0) + int(transfers["bytes_used"])
+        oldest = min((t for t in (row["oldest_created_at"] if row else None, transfers["oldest"]) if t is not None),
+                     default=None)
         resets_at = int(oldest) + window_seconds if oldest is not None else None
         return {
             "daily_imports_used": imports_used,
@@ -551,13 +586,22 @@ class AccountStore:
                 """
                 SELECT id, vod_url, filename, status, bytes_size, created_at, updated_at, auto_title, error
                 FROM import_usage
-                WHERE user_id = ? AND (NOT ? OR auto_title IS NOT NULL)
+                WHERE user_id = ? AND kind = 'import' AND (NOT ? OR auto_title IS NOT NULL)
                 ORDER BY status = 'ready' AND auto_title IS NOT NULL DESC, created_at DESC
                 LIMIT ?
                 """,
                 (user_id, automatic_only, limit),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def latest_user_import(self, user_id, filename):
+        with self.lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM import_usage WHERE user_id = ? AND filename = ? "
+                "AND status IN ('ready', 'completed') ORDER BY updated_at DESC LIMIT 1",
+                (user_id, filename),
+            ).fetchone()
+        return row["id"] if row else None
 
     def vod_states(self, user_id, platform, vod_ids):
         if not vod_ids:

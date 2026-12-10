@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-if [ "${VOD_ENFORCE_EGRESS:-0}" = 1 ] || [ -n "${FLY_APP_NAME:-}" ]; then
+# Fail closed: refuse to start without the private-network egress filter unless the operator opts out explicitly.
+if [ "${VOD_ENFORCE_EGRESS:-1}" != 0 ] || [ -n "${FLY_APP_NAME:-}" ]; then
     nft -f /srv/clipper/egress.nft
 fi
 

@@ -7,7 +7,10 @@ import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
 import { extractClipAudio, fetchCaptionCatalog, requestCaptions } from "./transcription.mjs";
-import { channelVodThumbnail, importVod, normalizeVodApi, openImportedVod, parseVodLink } from "./vod.mjs";
+import {
+  channelVodThumbnail, exportFrameRate, fetchClipWindow, normalizeVodApi, openVodStream, parseVodLink, windowClip,
+} from "./vod.mjs";
+import { prepareHlsPlayer } from "./stream.mjs";
 import { analyzeSpeech, audioCandidates, fetchReplaySpikes, fuseCandidates, refineBounds, replayAnchors, sampleStreamHighlights } from "./virality.mjs";
 import {
   DEFAULT_VOD_API,
@@ -92,7 +95,7 @@ function updateControls() {
   updateCaptionControls();
   $("play").disabled = !validTrim || busy;
   $("scrub").disabled = !validTrim || busy;
-  $("export").disabled = !file || !validTrim || !supportsExport || (busy && operation !== "export");
+  $("export").disabled = !(file || sourceVod?.hls) || !validTrim || !supportsExport || (busy && operation !== "export");
   if (operation === "export") $("export").setAttribute("aria-disabled", "true");
   else $("export").removeAttribute("aria-disabled");
   updateDownloadControls();
@@ -227,9 +230,9 @@ function loadFile(next, vod = null, completion = null) {
   }, completion);
 }
 
-export function openStreamingRecording(vod, attach) {
+function openStreamingRecording(vod, attach, completion = null) {
   if (operation || !vod?.url || !vod.hls?.playlistUrl) return;
-  openRecording(null, vod, attach);
+  openRecording(null, vod, attach, completion);
 }
 
 let closeRecording;
@@ -259,7 +262,8 @@ function openRecording(next, vod, attach, completion = null) {
   $("scan-status").textContent = "";
   $("frame-status").textContent = "";
   $("filename").textContent = next?.name ?? vod.filename ?? "VOD stream";
-  $("file-info").textContent = next ? `${(next.size / 1024 ** 2).toFixed(1)} MiB · Click to replace` : "Streaming preview";
+  $("file-info").textContent = next ? `${(next.size / 1024 ** 2).toFixed(1)} MiB · Click to replace`
+    : `Streaming ${vod.height ? `${vod.height}p ` : ""}preview · Exports fetch the clip at up to 1080p60`;
   $("source-status").textContent = "Opening video…";
   closeRecording = attach(video);
   renderClips();
@@ -401,7 +405,7 @@ const automaticStatuses = {
   pending: "Waiting for an import slot",
   fetching: "Importing…",
   ready: "Ready to open",
-  completed: "Server copy expired",
+  completed: "Opened",
   failed: "Import failed",
   canceled: "Canceled",
 };
@@ -563,7 +567,7 @@ function renderVodLibrary(channels, imports, preferred) {
   const importRows = imports.map(item => {
     const label = item.auto_title || item.filename;
     const status = [automaticStatuses[item.status], item.error].filter(Boolean).join(" · ");
-    const action = item.status === "ready"
+    const action = ["ready", "completed"].includes(item.status)
       ? () => void loadPrivateVod(item, true, $("auto-vod-status")) : null;
     return vodLibraryRow(label, status, "Open VOD", action).row;
   });
@@ -824,20 +828,12 @@ $("vod-api-url").addEventListener("change", () => {
   }
 });
 
-const vodStages = {
-  starting: "Starting private import…",
-  fetching: "Fetching the full VOD on the server. Long recordings may take a while…",
-  waitingForDelivery: "The recording is ready. Waiting for an available download slot…",
-  downloading: "Downloading the full recording into this browser…",
-  canceled: "VOD import canceled.",
-};
-
 $("vod-import").addEventListener("submit", async event => {
   event.preventDefault();
   if (operation) return;
   const status = $("vod-status");
   if (!authToken || !currentUser) {
-    status.textContent = "Sign in with Google to import private Twitch or Kick VODs.";
+    status.textContent = "Sign in with Google to stream Twitch or Kick VODs.";
     $("vod-google-signin").focus();
     return;
   }
@@ -870,24 +866,26 @@ async function loadPrivateVod(vod, automatic, status, { reuse = false } = {}) {
   openingChannelVod = reuse;
   operation = "import";
   updateControls();
-  let recording;
+  status.textContent = "Finding the VOD’s 480p stream…";
+  let stream;
+  let attach;
   try {
-    const receive = automatic ? openImportedVod : importVod;
-    recording = await receive(vod, api, authToken, {
-      reuse,
-      signal: vodController.signal,
-      onStage: (stage, receivedMiB) => {
-        status.textContent = stage === "canceled" && reuse ? "Stopped waiting. The server may finish importing this VOD."
-          : stage === "fetching" && receivedMiB
-          ? `Fetching the full VOD on the server… ${receivedMiB} MiB downloaded.`
-          : vodStages[stage];
+    stream = await openVodStream(automatic ? parseVodLink(vod.vod_url ?? "") : vod, api, authToken, {
+      signal: vodController.signal, importId: automatic ? vod.id : undefined,
+    });
+    attach = await prepareHlsPlayer(stream, {
+      onFallback: () => {
+        if (sourceVod?.hls === stream) $("source-status").textContent = "Streaming through Clipper’s VOD server…";
       },
     });
   } catch (error) {
+    stream = null;
     if (error.status === 401) {
       clearSession();
-      $("vod-status").textContent = "Your session expired. Sign in with Google to import VODs.";
-    } else if (!vodController.signal.aborted) {
+      $("vod-status").textContent = "Your session expired. Sign in with Google to open VODs.";
+    } else if (vodController.signal.aborted) {
+      status.textContent = "Opening the VOD was canceled.";
+    } else {
       if (error.usage) {
         currentUsage = error.usage;
         renderAccount();
@@ -902,10 +900,11 @@ async function loadPrivateVod(vod, automatic, status, { reuse = false } = {}) {
     updateControls();
     if (canceled) $(reuse ? "vod-channel-picker" : automatic ? "vod-refresh" : "vod-submit").focus();
   }
-  if (recording) {
-    const source = parseVodLink(vod.url ?? vod.vod_url ?? "");
-    loadFile(recording, source, source ? { library, url: source.url, status, catalogOpen: reuse } : null);
-    status.textContent = reuse ? "Opening VOD for clipping…" : automatic ? "Automatic VOD opened." : "Private VOD imported.";
+  if (stream) {
+    if (stream.usage) currentUsage = stream.usage;
+    openStreamingRecording({ url: stream.url, filename: stream.title || stream.filename, height: stream.height, api, hls: stream }, attach,
+      { library, url: stream.url, status, catalogOpen: reuse });
+    status.textContent = reuse ? "Opening VOD for clipping…" : `${stream.direct ? "Streaming directly from" : "Streaming through Clipper’s server from"} ${stream.url.includes("kick.com") ? "Kick" : "Twitch"}.`;
   }
   if (authToken) void refreshAccount();
 }
@@ -1504,9 +1503,34 @@ $("export").addEventListener("click", async () => {
   updateControls();
   $("export-status").textContent = "Preparing your clip… Keep this tab visible.";
   let previousPercent = -1;
+  let fetchError = null;
   try {
-    const sourceSize = { width: video.videoWidth, height: video.videoHeight };
-    const blob = await exportClip(file, selected, sourceSize, progress => {
+    let source = file, clip = selected, frameRate = 30;
+    let sourceSize = { width: video.videoWidth, height: video.videoHeight };
+    if (sourceVod?.hls) {
+      try {
+        if (!authToken || authApi !== sourceVod.api) {
+          throw new Error("Sign in with Google again to export this VOD clip at full quality.");
+        }
+        $("export-status").textContent = "Fetching this clip from the original VOD at full quality (up to 1080p60)…";
+        const fetched = await fetchClipWindow(sourceVod.url, selected, sourceVod.api, authToken, {
+          signal: new AbortController().signal,
+          onStage: stage => {
+            if (stage === "downloading") $("export-status").textContent = "Downloading the full-quality clip…";
+          },
+        });
+        source = fetched.file;
+        clip = windowClip(selected, fetched.offset);
+        sourceSize = { width: fetched.width, height: fetched.height };
+        frameRate = exportFrameRate(fetched.fps);
+        $("export-status").textContent = `Encoding your clip from the native ${fetched.height}p${frameRate} source… Keep this tab visible.`;
+      } catch (error) {
+        if (error.status === 401) clearSession();
+        fetchError = error;
+        throw error;
+      }
+    }
+    const blob = await exportClip(source, clip, sourceSize, progress => {
       const percent = Math.floor(progress * 100);
       if (percent === previousPercent) return;
       previousPercent = percent;
@@ -1514,7 +1538,7 @@ $("export").addEventListener("click", async () => {
     }, () => {
       previousPercent = -1;
       $("export-status").textContent = "Loading the compatibility encoder for this recording…";
-    });
+    }, frameRate);
     const name = selected.title.trim().replace(/[<>:"/\\|?*]/g, "_") || "clip";
     downloadUrl = URL.createObjectURL(blob);
     $("download").href = downloadUrl;
@@ -1525,7 +1549,9 @@ $("export").addEventListener("click", async () => {
     $("export-status").textContent = "Your clip is ready. Download it to save a copy.";
     if (moveFocus) $("download").focus();
   } catch {
-    $("export-status").textContent = "Couldn’t prepare the download. Try a shorter clip or open Clipper in a current desktop browser.";
+    $("export-status").textContent = fetchError
+      ? `Couldn’t fetch the full-quality clip: ${fetchError.message}`
+      : "Couldn’t prepare the download. Try a shorter clip or open Clipper in a current desktop browser.";
   } finally {
     $("export-progress").textContent = "";
     operation = undefined;

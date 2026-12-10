@@ -62,7 +62,7 @@
     <div class="workspace">
       <div class="column">
         <section class="panel source-panel">
-          <div class="section-head"><span class="step">01</span><div><h2>CHOOSE A RECORDING</h2><p>Open a local file or import a saved stream.</p></div><span class="panel-mark" aria-hidden="true">↗</span></div>
+          <div class="section-head"><span class="step">01</span><div><h2>CHOOSE A RECORDING</h2><p>Open a local file or stream a Twitch or Kick VOD.</p></div><span class="panel-mark" aria-hidden="true">↗</span></div>
           <label class="upload" id="drop" for="file">
             <input id="file" type="file" accept="video/*,.mkv" aria-describedby="file-info">
             <span class="upload-orbit" aria-hidden="true"><svg class="upload-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 16V4m-4 4 4-4 4 4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
@@ -76,11 +76,11 @@
             <label for="vod-link">OR PASTE A TWITCH OR KICK VOD LINK</label>
             <div class="vod-row">
               <input id="vod-link" type="url" placeholder="https://www.twitch.tv/videos/…" aria-describedby="vod-help">
-              <button type="submit" id="vod-submit" class="button">Import VOD</button>
+              <button type="submit" id="vod-submit" class="button">Stream VOD</button>
             </div>
-            <p id="vod-help" class="feedback">Imports a private copy of a public VOD to your browser.</p>
+            <p id="vod-help" class="feedback">Streams a public VOD at 480p; exports fetch only the clip at full quality.</p>
             <div id="vod-auth-gate" class="vod-auth-gate">
-              <span>Sign in with Google to import private VODs with your account.</span>
+              <span>Sign in with Google to stream VODs with your account.</span>
               <button type="button" id="vod-google-signin" class="button small google-btn">Sign in with Google</button>
             </div>
             <p id="vod-usage-bar" class="vod-usage" hidden>
@@ -93,7 +93,7 @@
               <p class="feedback">Leave blank to use Clipper’s hosted server. Only use a custom HTTPS server you trust.</p>
             </details>
             <p id="vod-status" class="feedback" role="status"></p>
-            <button type="button" id="vod-cancel" class="button small" hidden>Cancel import</button>
+            <button type="button" id="vod-cancel" class="button small" hidden>Cancel</button>
           </form>
           <section id="vod-library" aria-labelledby="linked-channels-title" hidden>
             <h3 id="linked-channels-title">Linked channels</h3>

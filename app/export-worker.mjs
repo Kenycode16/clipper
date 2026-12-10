@@ -1,11 +1,11 @@
 import { captionManifest, encodeArgs, height, primaryAudioIndex, width } from "./export.mjs";
 
-self.onmessage = async ({ data: { file, clip, caption, timedCaptions, sourceSize } }) => {
+self.onmessage = async ({ data: { file, clip, caption, timedCaptions, sourceSize, frameRate } }) => {
   try {
     if (typeof VideoEncoder === "function" && typeof VideoDecoder === "function" && typeof OffscreenCanvas === "function") {
       try {
         const { encodeWithWebCodecs } = await import("./export-fast.mjs");
-        const buffer = await encodeWithWebCodecs(file, clip, caption, timedCaptions, reportProgress);
+        const buffer = await encodeWithWebCodecs(file, clip, caption, timedCaptions, reportProgress, frameRate);
         self.postMessage({ bytes: buffer }, [buffer]);
         return;
       } catch {
@@ -48,7 +48,7 @@ self.onmessage = async ({ data: { file, clip, caption, timedCaptions, sourceSize
       if (time >= 0) reportProgress(Math.min(1, time / 1e6 / duration));
     });
     diagnostic = "";
-    if (ffmpeg.exec("-loglevel", "error", ...encodeArgs(clip, Boolean(caption), audioIndex, sourceSize, timedCaptions.length > 0)) !== 0) {
+    if (ffmpeg.exec("-loglevel", "error", ...encodeArgs(clip, Boolean(caption), audioIndex, sourceSize, timedCaptions.length > 0, frameRate)) !== 0) {
       throw new Error(diagnostic || "Could not encode the source recording.");
     }
     const bytes = FS.readFile("/clip.mp4");
