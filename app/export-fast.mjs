@@ -8,8 +8,6 @@ import {
 } from "./vendor/mediabunny/mediabunny.min.mjs";
 import { toI420 } from "./video-pixels.mjs";
 
-const frameRate = 30;
-const videoBitrate = 8_000_000;
 const audioBitrate = 160_000;
 
 function canvasFramesKeepLimitedRange() {
@@ -17,7 +15,8 @@ function canvasFramesKeepLimitedRange() {
   return /Edg\//.test(ua) || (/Version\/.*Safari\//.test(ua) && !/Chrome\//.test(ua));
 }
 
-export async function encodeWithWebCodecs(file, clip, caption, timedCaptions, onProgress) {
+export async function encodeWithWebCodecs(file, clip, caption, timedCaptions, onProgress, frameRate = 30) {
+  const videoBitrate = frameRate > 30 ? 12_000_000 : 8_000_000;
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   let bitmap;
   let currentCue;

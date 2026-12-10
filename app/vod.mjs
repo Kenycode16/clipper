@@ -51,12 +51,9 @@ export async function openImportedVod(vod, api, key, {
   return receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval, existingJob: vod.id });
 }
 
-async function receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval, existingJob }) {
-  const imports = `${api}/v1/imports`;
+function apiRequester(key, fetcher, signal) {
   const headers = { Authorization: `Bearer ${key}` };
   const options = { headers, credentials: "omit", redirect: "error" };
-  const showCanceled = () => onStage("canceled");
-  let job;
   async function request(url, init) {
     let response;
     try {
@@ -75,6 +72,14 @@ async function receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterva
     }
     return response;
   }
+  return { headers, options, request };
+}
+
+async function receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval, existingJob }) {
+  const imports = `${api}/v1/imports`;
+  const { headers, options, request } = apiRequester(key, fetcher, signal);
+  const showCanceled = () => onStage("canceled");
+  let job;
   signal.addEventListener("abort", showCanceled, { once: true });
   try {
     signal.throwIfAborted();
@@ -126,12 +131,74 @@ async function receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterva
       throw new Error("The import server didn’t return an MP4.");
     }
     const blob = await response.blob().catch(() => {
-      throw new Error("The full VOD couldn’t be downloaded. Check your connection and available browser storage.");
+      throw new Error("The VOD preview couldn’t be downloaded. Check your connection and available browser storage.");
     });
     if (!blob.size) throw new Error("The import server returned an empty recording.");
     return new File([blob], vod.filename, { type: "video/mp4" });
   } finally {
     signal.removeEventListener("abort", showCanceled);
     if (job && !existingJob) void fetcher(job, { ...options, method: "DELETE", keepalive: true }).catch(() => {});
+  }
+}
+
+export function vodSourceUrl(vod) {
+  return parseVodLink(vod?.url ?? vod?.vod_url ?? "")?.url ?? null;
+}
+
+export function exportFrameRate(fps) {
+  return fps >= 50 ? 60 : 30;
+}
+
+// Map a clip from preview-recording time to the fetched window, which starts on an HLS segment boundary.
+export function windowClip(clip, offset) {
+  const shift = time => time - clip.start + offset;
+  const windowed = { ...clip, start: offset, end: shift(clip.end) };
+  if (clip.captionCues) {
+    windowed.captionCues = clip.captionCues.map(cue => ({ ...cue, start: shift(cue.start), end: shift(cue.end) }));
+  }
+  return windowed;
+}
+
+export async function fetchClipWindow(vodUrl, clip, api, key, {
+  signal, onStage = () => {}, fetcher = fetch, pollInterval = 1000,
+}) {
+  const clips = `${api}/v1/clips`;
+  const { headers, options, request } = apiRequester(key, fetcher, signal);
+  let job;
+  try {
+    signal.throwIfAborted();
+    onStage("fetching");
+    const created = await request(clips, {
+      signal: undefined,
+      method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ url: vodUrl, start: clip.start, end: clip.end }),
+    });
+    const receipt = await created.json();
+    if (!/^[0-9a-f]{32}$/.test(receipt?.id)) throw new Error("The import server returned an invalid clip job.");
+    job = `${clips}/${receipt.id}`;
+    let status;
+    while (true) {
+      signal.throwIfAborted();
+      status = await (await request(job)).json();
+      if (status.state === "ready") break;
+      if (status.state === "failed") throw new Error(status.error || "The import server couldn’t fetch this clip.");
+      if (status.state !== "fetching") throw new Error("The import server returned an unknown clip status.");
+      await waitToPoll(pollInterval, signal);
+    }
+    const { offset, width, height, fps } = status;
+    if (![offset, width, height].every(Number.isFinite) || offset < 0 || width <= 0 || height <= 0) {
+      throw new Error("The import server returned invalid clip details.");
+    }
+    onStage("downloading");
+    const response = await request(`${job}/video`);
+    if (response.headers.get("Content-Type") !== "video/mp4") throw new Error("The import server didn’t return an MP4.");
+    const blob = await response.blob();
+    if (!blob.size) throw new Error("The import server returned an empty clip.");
+    return {
+      file: new File([blob], "clip-window.mp4", { type: "video/mp4" }),
+      offset, width, height, fps: Number.isFinite(fps) ? fps : null,
+    };
+  } finally {
+    if (job) void fetcher(job, { ...options, method: "DELETE", keepalive: true }).catch(() => {});
   }
 }

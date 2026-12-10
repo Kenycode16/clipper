@@ -45,16 +45,16 @@ class FakeGoogleOAuth(GoogleOAuthClient):
 
 
 class DownloaderTests(unittest.TestCase):
-    def test_highest_quality_is_selected_or_rejected_without_downgrade(self):
-        for budget, accepted in ((5000, 1), (2000, 0)):
+    def test_preview_quality_is_selected_or_rejected(self):
+        for budget, accepted in ((5000, 1), (1000, 0)):
             with self.subTest(budget=budget):
                 formats = [{
                     "format_id": fmt, "url": f"https://example.com/{fmt}.mp4",
                     "height": height, "fps": fps, "ext": "mp4",
                     "vcodec": "h264", "acodec": "aac", "filesize_approx": estimate,
                 } for fmt, height, fps, estimate in (
-                    ("480p", 480, 30, 850), ("1080p30", 1080, 30, 900),
-                    ("1080p60", 1080, 60, 1900),
+                    ("160p", 160, 30, 200), ("360p", 360, 30, 500), ("480p", 480, 30, 850),
+                    ("720p60", 720, 60, 1500), ("1080p60", 1080, 60, 1900),
                 )]
                 args, _ = vod_download_args(budget)
                 options = parse_options(["--ignore-config", "--skip-download", "--quiet", *args]).ydl_opts
@@ -62,10 +62,21 @@ class DownloaderTests(unittest.TestCase):
                     result = ydl.process_video_result({
                         "id": "vod", "title": "VOD", "formats": formats, "is_live": False,
                     })
-                    self.assertEqual(result["format_id"], "1080p60")
+                    self.assertEqual(result["format_id"], "480p")
                     self.assertEqual(ydl._num_downloads, accepted)
 
-    def test_highest_quality_rejection_reports_limit(self):
+    def test_preview_falls_back_to_smallest_rendition(self):
+        formats = [{
+            "format_id": fmt, "url": f"https://example.com/{fmt}.mp4", "height": height, "fps": 30,
+            "ext": "mp4", "vcodec": "h264", "acodec": "aac",
+        } for fmt, height in (("720p", 720), ("1080p", 1080))]
+        args, _ = vod_download_args(5000)
+        options = parse_options(["--ignore-config", "--skip-download", "--quiet", *args]).ydl_opts
+        with YoutubeDL(options) as ydl:
+            result = ydl.process_video_result({"id": "vod", "title": "VOD", "formats": formats, "is_live": False})
+        self.assertEqual(result["format_id"], "720p")
+
+    def test_size_rejection_reports_limit(self):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
             (folder / "yt_dlp.py").write_text(
@@ -74,7 +85,7 @@ class DownloaderTests(unittest.TestCase):
                 "print(f'[download] VOD does not pass filter ({size_filter}), skipping ..')\n",
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(ImportFailure, "at its highest quality exceeds"):
+            with self.assertRaisesRegex(ImportFailure, "This VOD exceeds the import server"):
                 download_vod(TWITCH_URL, folder, Event(), max_bytes=128 * 1024, timeout=5)
 
     def test_verbose_diagnostics_do_not_use_scratch_or_trigger_file_limit(self):
@@ -87,7 +98,7 @@ class DownloaderTests(unittest.TestCase):
                 "print(f'\\n[download] VOD does not pass filter ({size_filter}), skipping ..')\n",
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(ImportFailure, "at its highest quality exceeds"):
+            with self.assertRaisesRegex(ImportFailure, "This VOD exceeds the import server"):
                 download_vod(TWITCH_URL, folder, Event(), max_bytes=128 * 1024, timeout=5)
 
     def test_stalled_downloader_reports_failure(self):

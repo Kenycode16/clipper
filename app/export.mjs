@@ -19,7 +19,7 @@ function splitFilters(clip, { width: sourceWidth, height: sourceHeight }, timing
   return `[0:v:0]${timing},split[src0][src1];${filters.join(";")};[pane0][pane1]vstack[portrait]`;
 }
 
-export function encodeArgs(clip, hasCaption, audioIndex, sourceSize, hasTimedCaptions = false) {
+export function encodeArgs(clip, hasCaption, audioIndex, sourceSize, hasTimedCaptions = false, frameRate = 30) {
   const { start, end, crop, layout, single } = clip;
   const hasAudio = audioIndex !== null;
   const position = String(crop / 100);
@@ -28,7 +28,7 @@ export function encodeArgs(clip, hasCaption, audioIndex, sourceSize, hasTimedCap
   const framing = single
     ? `crop=max(1\\,${cropWidth}*${100 / single.zoom}):max(1\\,${cropHeight}*${100 / single.zoom}):(iw-ow)*${single.x / 100}:(ih-oh)*${single.y / 100}:exact=1`
     : `crop=${cropWidth}:${cropHeight}:if(gt(dar\\,9/16)\\,(iw-ow)*${position}\\,(iw-ow)/2):if(lt(dar\\,9/16)\\,(ih-oh)*${position}\\,(ih-oh)/2)`;
-  const timing = `fps=30,trim=start=${start},setpts=PTS-STARTPTS`;
+  const timing = `fps=${frameRate},trim=start=${start},setpts=PTS-STARTPTS`;
   const portrait = `${timing},${framing},scale=${width}:${height},setsar=1`;
   const split = layout === "split";
   const graph = split ? splitFilters(clip, sourceSize, timing) : `[0:v:0]${portrait}[portrait]`;
@@ -87,7 +87,7 @@ export function captionManifest(cues) {
   return `${lines.join("\n")}\n`;
 }
 
-export async function exportClip(file, clip, sourceSize, onProgress, onFallback) {
+export async function exportClip(file, clip, sourceSize, onProgress, onFallback, frameRate = 30) {
   const timedCaptions = [];
   for (const { text, ...timing } of captionTimeline(clip)) {
     timedCaptions.push({ ...timing, image: await captionImage(text, clip) });
@@ -104,7 +104,7 @@ export async function exportClip(file, clip, sourceSize, onProgress, onFallback)
         else onProgress(data.progress);
       };
       worker.onerror = event => reject(new Error(event.message || "Could not start the export worker."));
-      worker.postMessage({ file, clip, caption, timedCaptions, sourceSize });
+      worker.postMessage({ file, clip, caption, timedCaptions, sourceSize, frameRate });
     });
     return new Blob([bytes], { type: "video/mp4" });
   } finally {

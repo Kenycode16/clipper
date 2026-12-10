@@ -259,6 +259,8 @@ class AccountStore:
                 conn.execute("ALTER TABLE import_usage ADD COLUMN auto_title TEXT")
             if "error" not in cols:
                 conn.execute("ALTER TABLE import_usage ADD COLUMN error TEXT")
+            if "kind" not in cols:
+                conn.execute("ALTER TABLE import_usage ADD COLUMN kind TEXT NOT NULL DEFAULT 'import'")
 
     def _now(self):
         return int(self.clock())
@@ -426,17 +428,17 @@ class AccountStore:
             cursor = conn.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_secret(token),))
             return cursor.rowcount > 0
 
-    def record_import_start(self, job_id, user_id, vod_url, filename, archive_id=None):
+    def record_import_start(self, job_id, user_id, vod_url, filename, archive_id=None, kind="import"):
         now = self._now()
         with self.lock, self._connect() as conn:
             archive = conn.execute("SELECT title FROM channel_archives WHERE id = ?", (archive_id,)).fetchone()
             conn.execute(
                 """
                 INSERT INTO import_usage
-                    (id, user_id, vod_url, filename, status, bytes_size, created_at, updated_at, auto_title)
-                VALUES (?, ?, ?, ?, 'fetching', 0, ?, ?, ?)
+                    (id, user_id, vod_url, filename, status, bytes_size, created_at, updated_at, auto_title, kind)
+                VALUES (?, ?, ?, ?, 'fetching', 0, ?, ?, ?, ?)
                 """,
-                (job_id, user_id, vod_url, filename, now, now, archive["title"] if archive else None),
+                (job_id, user_id, vod_url, filename, now, now, archive["title"] if archive else None, kind),
             )
             if archive:
                 conn.execute(
@@ -493,7 +495,7 @@ class AccountStore:
             row = conn.execute(
                 """
                 SELECT
-                    COALESCE(SUM(CASE WHEN status != 'failed' THEN 1 ELSE 0 END), 0) AS imports_used,
+                    COALESCE(SUM(CASE WHEN status != 'failed' AND kind = 'import' THEN 1 ELSE 0 END), 0) AS imports_used,
                     COALESCE(SUM(bytes_size), 0) AS bytes_used,
                     MIN(CASE WHEN status != 'failed' OR bytes_size > 0 THEN created_at END) AS oldest_created_at
                 FROM import_usage
@@ -522,7 +524,7 @@ class AccountStore:
                 """
                 SELECT id, vod_url, filename, status, bytes_size, created_at, updated_at, auto_title, error
                 FROM import_usage
-                WHERE user_id = ? AND (NOT ? OR auto_title IS NOT NULL)
+                WHERE user_id = ? AND kind = 'import' AND (NOT ? OR auto_title IS NOT NULL)
                 ORDER BY status = 'ready' AND auto_title IS NOT NULL DESC, created_at DESC
                 LIMIT ?
                 """,

@@ -26,6 +26,7 @@ from auth import (
     build_return_url,
     is_allowed_return_to,
 )
+from clips import YT_DLP_ENV_ALLOWLIST, ClipQueue, fetch_clip, limit_output_size, parse_clip_range
 from channels import ChannelWatcher, discover_channel, parse_channel
 from transcription import LANGUAGES, MAX_SECONDS, MAX_WAV_BYTES, WhisperASR, model_settings, read_wav, timed_segments
 
@@ -33,7 +34,7 @@ GIB = 1024 ** 3
 MIN_FREE_BYTES = 256 * 1024 ** 2
 MAX_ACTIVE_DELIVERIES = 2  # Leave two of the four Gunicorn threads available.
 LOG = logging.getLogger(__name__)
-YT_DLP_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "TMPDIR", "SSL_CERT_FILE")
+PREVIEW_HEIGHT = 480
 VOD_URL = re.compile(
     r"https?://(?:www\.)?(?:twitch\.tv/videos/([0-9]{1,20})"
     r"|kick\.com/([a-z0-9_-]{1,64})/videos/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))"
@@ -70,16 +71,6 @@ def workspace_size(folder):
     return total
 
 
-def limit_output_size(command, max_bytes):
-    return [
-        sys.executable, "-c",
-        "import os, resource, sys; limit = int(sys.argv[1]); "
-        "resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit)); "
-        "os.execv(sys.argv[2], sys.argv[2:])",
-        str(max_bytes), *command,
-    ]
-
-
 def vod_download_args(max_bytes):
     # HLS fixup can briefly hold both the original and the remuxed MP4.
     estimated_limit = max_bytes * 19 // 40
@@ -87,7 +78,9 @@ def vod_download_args(max_bytes):
     return [
         "--break-match-filters", "!is_live", "--match-filters", size_filter,
         "--compat-options", "manifest-filesize-approx",
-        "--format", "bv*+ba/b", "--format-sort-force", "--format-sort", "res,fps",
+        # A 360p/480p preview keeps scanning fast; exports fetch the clip window at native quality.
+        "--format", f"b[height<={PREVIEW_HEIGHT}]/bv*[height<={PREVIEW_HEIGHT}]+ba/b",
+        "--format-sort-force", "--format-sort", f"res:{PREVIEW_HEIGHT},fps",
     ], size_filter
 
 
@@ -157,7 +150,7 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120
         if result != 0 or not media.is_file() or media.stat().st_size == 0:
             rejection = f"does not pass filter ({size_filter}), skipping ..".encode()
             if any(line.endswith(rejection) for line in diagnostic.splitlines()):
-                raise ImportFailure("This VOD at its highest quality exceeds the import server’s storage or your remaining daily download limit. Try a shorter VOD.")
+                raise ImportFailure("This VOD exceeds the import server’s storage or your remaining daily download limit. Try a shorter VOD.")
             LOG.warning("VOD downloader did not produce an MP4 (exit status %s)", result)
             raise ImportFailure("Couldn’t fetch this VOD. Check that it is public and still available.")
 
@@ -510,7 +503,9 @@ def _extract_bearer_token(header_value):
     return token or None
 
 
-def create_app(config=None, downloader=None, oauth_client=None, clock=time.time, asr=None, channel_discovery=None):
+def create_app(
+    config=None, downloader=None, oauth_client=None, clock=time.time, asr=None, channel_discovery=None, clip_fetcher=None,
+):
     app = Flask(__name__)
     app.config.from_mapping(
         MAX_CONTENT_LENGTH=4096,
@@ -525,6 +520,9 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
         VOD_USER_MAX_CONCURRENT=int(os.environ.get("VOD_USER_MAX_CONCURRENT", 1)),
         VOD_USER_DAILY_IMPORTS=int(os.environ.get("VOD_USER_DAILY_IMPORTS", 5)),
         VOD_USER_DAILY_BYTES=int(os.environ.get("VOD_USER_DAILY_BYTES", 2 * GIB)),
+        VOD_CLIP_MAX_BYTES=int(os.environ.get("VOD_CLIP_MAX_BYTES", 2 * GIB)),
+        VOD_CLIP_TIMEOUT=int(os.environ.get("VOD_CLIP_TIMEOUT", 15 * 60)),
+        VOD_CLIP_RATE_LIMIT=int(os.environ.get("VOD_CLIP_RATE_LIMIT", 30)),
         VOD_USAGE_WINDOW=int(os.environ.get("VOD_USAGE_WINDOW", USAGE_WINDOW_SECONDS)),
         VOD_MAX_OAUTH_STATES=int(os.environ.get("VOD_MAX_OAUTH_STATES", MAX_OAUTH_STATES)),
         VOD_AUTH_START_RATE_LIMIT=int(os.environ.get("VOD_AUTH_START_RATE_LIMIT", 20)),
@@ -589,7 +587,24 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
         usage_window=app.config["VOD_USAGE_WINDOW"],
     )
 
+    def fetch_window(url, start, end, folder, canceled, max_bytes, report_bytes):
+        return fetch_clip(url, start, end, folder, canceled, max_bytes=max_bytes,
+                          timeout=app.config["VOD_CLIP_TIMEOUT"], report_bytes=report_bytes)
+
+    clips = ClipQueue(
+        work_dir,
+        clip_fetcher or fetch_window,
+        store,
+        queue.usage_for,
+        retention=app.config["VOD_RETENTION"],
+        max_bytes=app.config["VOD_CLIP_MAX_BYTES"],
+        daily_bytes_limit=app.config["VOD_USER_DAILY_BYTES"],
+        stream_factory=MediaStream,
+    )
+    clip_limiter = RateLimiter(limit=app.config["VOD_CLIP_RATE_LIMIT"], window_seconds=60 * 60, clock=clock)
+
     app.extensions["account_store"] = store
+    app.extensions["clip_queue"] = clips
     app.extensions["import_queue"] = queue
     watcher = ChannelWatcher(
         store, queue, work_dir, poll_interval=app.config["VOD_CHANNEL_POLL_INTERVAL"],
@@ -849,6 +864,45 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
         if stream is not None:
             response.call_on_close(lambda: queue.release_delivery(stream))
         response.headers.set("Content-Disposition", "attachment", filename=filename)
+        response.content_length = size
+        return response
+
+    @app.post("/v1/clips")
+    def start_clip():
+        body = request.get_json(silent=True)
+        vod = parse_vod_url(body.get("url")) if isinstance(body, dict) else None
+        if not vod:
+            return {"error": "Clip export needs the public Twitch or Kick VOD link this recording came from."}, 400
+        window = parse_clip_range(body.get("start"), body.get("end"))
+        if not window:
+            return {"error": "Choose a clip between 0.25 seconds and 10 minutes long."}, 400
+        if not clip_limiter.allow(g.user["id"]):
+            return {"error": "Too many clip exports. Try again later."}, 429
+        job_id, err = clips.start(g.user["id"], vod[0], f"clip-{vod[1]}", *window)
+        if err:
+            message, code = err
+            return {"error": message}, code
+        return {"id": job_id}, 202
+
+    @app.get("/v1/clips/<job_id>")
+    def clip_status(job_id):
+        return clips.status(job_id, g.user["id"]) or ({"error": "This clip export expired or was canceled."}, 404)
+
+    @app.delete("/v1/clips/<job_id>")
+    def cancel_clip(job_id):
+        if not clips.cancel(job_id, g.user["id"]):
+            return {"error": "This clip export expired or was canceled."}, 404
+        return "", 204
+
+    @app.get("/v1/clips/<job_id>/video")
+    def clip_video(job_id):
+        media = clips.open_media(job_id, g.user["id"])
+        if media is None:
+            return {"error": "This clip is not ready or has expired."}, 404
+        if media is False:
+            return {"error": "This clip is already being downloaded."}, 409
+        stream, size = media
+        response = Response(stream, mimetype="video/mp4")
         response.content_length = size
         return response
 

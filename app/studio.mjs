@@ -8,7 +8,9 @@ import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
 import { extractClipAudio, fetchCaptionCatalog, requestCaptions } from "./transcription.mjs";
-import { importVod, normalizeVodApi, openImportedVod, parseVodLink } from "./vod.mjs";
+import {
+  exportFrameRate, fetchClipWindow, importVod, normalizeVodApi, openImportedVod, parseVodLink, vodSourceUrl, windowClip,
+} from "./vod.mjs";
 import {
   DEFAULT_VOD_API,
   authErrorMessage,
@@ -32,6 +34,7 @@ const supportsExport = canExport(canvas);
 const clips = [];
 let selected;
 let file;
+let vodSource = null;
 let sourceUrl;
 let downloadUrl;
 let operation;
@@ -221,6 +224,7 @@ function loadFile(next) {
   if (sourceUrl) URL.revokeObjectURL(sourceUrl);
   clearDownload();
   file = next;
+  vodSource = null;
   sourceUrl = URL.createObjectURL(next);
   levels = null;
   layoutAnalysis = null;
@@ -651,9 +655,9 @@ $("vod-api-url").addEventListener("change", () => {
 
 const vodStages = {
   starting: "Starting private import…",
-  fetching: "Fetching the full VOD on the server. Long recordings may take a while…",
+  fetching: "Fetching a 480p preview of the VOD on the server for fast scanning…",
   waitingForDelivery: "The recording is ready. Waiting for an available download slot…",
-  downloading: "Downloading the full recording into this browser…",
+  downloading: "Downloading the preview recording into this browser…",
   canceled: "VOD import canceled.",
 };
 
@@ -700,7 +704,7 @@ async function loadPrivateVod(vod, automatic, status) {
       signal: vodController.signal,
       onStage: (stage, receivedMiB) => {
         status.textContent = stage === "fetching" && receivedMiB
-          ? `Fetching the full VOD on the server… ${receivedMiB} MiB downloaded.`
+          ? `Fetching a 480p preview of the VOD on the server… ${receivedMiB} MiB downloaded.`
           : vodStages[stage];
       },
     });
@@ -724,6 +728,8 @@ async function loadPrivateVod(vod, automatic, status) {
   }
   if (recording) {
     loadFile(recording);
+    const url = vodSourceUrl(vod);
+    if (file === recording && url) vodSource = { url, api };
     status.textContent = automatic ? "Automatic VOD opened." : "Private VOD imported.";
   }
   if (authToken) void refreshAccount();
@@ -1228,9 +1234,34 @@ $("export").addEventListener("click", async () => {
   updateControls();
   $("export-status").textContent = "Preparing your clip… Keep this tab visible.";
   let previousPercent = -1;
+  let fetchError = null;
   try {
-    const sourceSize = { width: video.videoWidth, height: video.videoHeight };
-    const blob = await exportClip(file, selected, sourceSize, progress => {
+    let source = file, clip = selected, frameRate = 30;
+    let sourceSize = { width: video.videoWidth, height: video.videoHeight };
+    if (vodSource) {
+      try {
+        if (!authToken || authApi !== vodSource.api) {
+          throw new Error("Sign in with Google again to export this VOD clip at full quality.");
+        }
+        $("export-status").textContent = "Fetching this clip from the original VOD at full quality (up to 1080p60)…";
+        const fetched = await fetchClipWindow(vodSource.url, selected, vodSource.api, authToken, {
+          signal: new AbortController().signal,
+          onStage: stage => {
+            if (stage === "downloading") $("export-status").textContent = "Downloading the full-quality clip…";
+          },
+        });
+        source = fetched.file;
+        clip = windowClip(selected, fetched.offset);
+        sourceSize = { width: fetched.width, height: fetched.height };
+        frameRate = exportFrameRate(fetched.fps);
+        $("export-status").textContent = `Encoding your clip from the native ${fetched.height}p${frameRate} source… Keep this tab visible.`;
+      } catch (error) {
+        if (error.status === 401) clearSession();
+        fetchError = error;
+        throw error;
+      }
+    }
+    const blob = await exportClip(source, clip, sourceSize, progress => {
       const percent = Math.floor(progress * 100);
       if (percent === previousPercent) return;
       previousPercent = percent;
@@ -1238,7 +1269,7 @@ $("export").addEventListener("click", async () => {
     }, () => {
       previousPercent = -1;
       $("export-status").textContent = "Loading the compatibility encoder for this recording…";
-    });
+    }, frameRate);
     const name = selected.title.trim().replace(/[<>:"/\\|?*]/g, "_") || "clip";
     downloadUrl = URL.createObjectURL(blob);
     $("download").href = downloadUrl;
@@ -1249,7 +1280,9 @@ $("export").addEventListener("click", async () => {
     $("export-status").textContent = "Your clip is ready. Download it to save a copy.";
     if (moveFocus) $("download").focus();
   } catch {
-    $("export-status").textContent = "Couldn’t prepare the download. Try a shorter clip or open Clipper in a current desktop browser.";
+    $("export-status").textContent = fetchError
+      ? `Couldn’t fetch the full-quality clip: ${fetchError.message}`
+      : "Couldn’t prepare the download. Try a shorter clip or open Clipper in a current desktop browser.";
   } finally {
     $("export-progress").textContent = "";
     operation = undefined;
