@@ -1,4 +1,5 @@
 const vodPattern = /^https?:\/\/(?:www\.)?(?:twitch\.tv\/videos\/([0-9]{1,20})|kick\.com\/([a-z0-9_-]{1,64})\/videos\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))\/?(?:[?#][^\s]*)?$/i;
+const initialPollDelays = [750, 750, 750, 750, 1000];
 
 export function parseVodLink(value) {
   const match = vodPattern.exec(value.trim());
@@ -38,7 +39,7 @@ function waitToPoll(ms, signal) {
 }
 
 export async function importVod(vod, api, key, {
-  signal, onStage, fetcher = fetch, pollInterval = 2000,
+  signal, onStage, fetcher = fetch, pollInterval,
 }) {
   const imports = `${api}/v1/imports`;
   const headers = { Authorization: `Bearer ${key}` };
@@ -78,6 +79,7 @@ export async function importVod(vod, api, key, {
     signal.throwIfAborted();
     onStage("fetching");
     let received = 0;
+    let polls = 0;
     while (true) {
       const status = await (await request(job)).json();
       signal.throwIfAborted();
@@ -89,7 +91,7 @@ export async function importVod(vod, api, key, {
         received = receivedMiB;
         onStage("fetching", received);
       }
-      await waitToPoll(pollInterval, signal);
+      await waitToPoll(pollInterval ?? initialPollDelays[polls++] ?? 2000, signal);
     }
 
     onStage("downloading");
