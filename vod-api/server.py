@@ -24,6 +24,7 @@ from auth import (
 )
 from clips import MAX_CLIP_SECONDS, ClipQueue, fetch_clip, parse_clip_range
 from channels import ChannelWatcher, discover_channel, parse_channel
+from chat_replay import MAX_ANCHORS, MAX_OFFSET, fetch_chat_replay
 from streams import (
     BYTE_RANGE,
     PLAYLIST_TYPE,
@@ -181,7 +182,7 @@ def _extract_bearer_token(header_value):
 
 def create_app(
     config=None, oauth_client=None, clock=time.time, asr=None, channel_discovery=None, clip_fetcher=None,
-    stream_resolver=None, upstream_opener=None,
+    stream_resolver=None, upstream_opener=None, chat_replay=fetch_chat_replay,
 ):
     app = Flask(__name__)
     app.config.from_mapping(
@@ -220,6 +221,8 @@ def create_app(
     speech = asr if asr is not None else WhisperASR(str(work_dir / "asr-models"))
     speech_slot = Lock()
     speech_limiter = RateLimiter(limit=6, window_seconds=60, clock=clock)
+    chat_slot = Lock()
+    chat_limiter = RateLimiter(limit=3, window_seconds=60, clock=clock)
     store = AccountStore(
         work_dir / "clipper.db",
         clock=clock,
@@ -614,6 +617,21 @@ def create_app(
             message, code = err
             return {"error": message}, code
         return {"id": job_id}, 202
+
+    @app.post("/v1/chat-replay")
+    def vod_chat_replay():
+        body = request.get_json(silent=True)
+        vod = parse_vod_url(body.get("url")) if isinstance(body, dict) else None
+        anchors = body.get("anchors") if vod else None
+        if (not isinstance(anchors, list) or not 1 <= len(anchors) <= MAX_ANCHORS
+                or any(type(second) is not int or not 0 <= second <= MAX_OFFSET for second in anchors)):
+            return {"error": "Provide a public VOD link and valid replay offsets."}, 400
+        if not chat_limiter.allow(g.user["id"]) or not chat_slot.acquire(blocking=False):
+            return {"error": "Chat replay is busy. Try again in a moment."}, 429
+        try:
+            return chat_replay(vod[0], anchors)
+        finally:
+            chat_slot.release()
 
     @app.get("/v1/clips/<job_id>")
     def clip_status(job_id):
