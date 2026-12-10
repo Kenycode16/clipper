@@ -22,7 +22,7 @@ def replay_json(session, url, **options):
 def twitch_window(session, client_id, video_id, start, end):
     options = {"contentOffsetSeconds": start}
     seen = set()
-    for _ in range(3):
+    for page in range(3):
         result = replay_json(
             session, "https://gql.twitch.tv/gql", method="POST", headers={"Client-ID": client_id},
             json={
@@ -44,10 +44,9 @@ def twitch_window(session, client_id, video_id, start, end):
             yield second, any(f.get("emote") for f in fragments) or bool(
                 HYPE.search("".join(f.get("text", "") for f in fragments))
             )
-        if not comments["pageInfo"]["hasNextPage"]:
+        if page == 2 or not comments["pageInfo"]["hasNextPage"]:
             return
         options = {"cursor": comments["edges"][-1]["cursor"]}
-    raise ValueError("Chat replay page limit reached.")
 
 
 def kick_metadata(session, channel, video_id):

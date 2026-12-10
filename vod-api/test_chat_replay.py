@@ -24,6 +24,14 @@ class ChatReplayTests(unittest.TestCase):
         self.assertEqual(fetch.call_args_list[0].kwargs["json"]["variables"], {"videoID": "123", "contentOffsetSeconds": 10})
         self.assertEqual(fetch.call_args_list[1].kwargs["json"]["variables"], {"videoID": "123", "cursor": "1"})
 
+    def test_twitch_keeps_collected_messages_at_the_page_cap(self):
+        pages = [{"data": {"video": {"comments": {
+            "edges": [comment(i, i, {"text": "POG"})], "pageInfo": {"hasNextPage": True},
+        }}}} for i in (10, 11, 12)]
+        with patch("chat_replay.replay_json", side_effect=pages) as fetch:
+            self.assertEqual(list(twitch_window(None, "client", "123", 10, 30)), [(10, True), (11, True), (12, True)])
+        self.assertEqual(fetch.call_count, 3)
+
     def test_kick_translates_wall_time_and_excludes_adjacent_windows(self):
         def message(id, second, text):
             return {"id": id, "created_at": f"2026-12-09T23:56:{second:02}Z", "content": text}
