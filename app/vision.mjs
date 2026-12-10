@@ -131,7 +131,7 @@ function findBorderedFacecam(frames, lumas, width, height, bounds, activity) {
   const xs = [...new Set([left, ...columns, right])].sort((a, b) => a - b);
   const ys = [...new Set([top, ...rows, bottom])].sort((a, b) => a - b);
   const contentArea = bounds.width * bounds.height;
-  let best = null;
+  const found = [];
   for (let a = 0; a < xs.length; a++) {
     for (let b = a + 1; b < xs.length; b++) {
       const x0 = xs[a], x1 = xs[b];
@@ -153,17 +153,19 @@ function findBorderedFacecam(frames, lumas, width, height, bounds, activity) {
           if (sides.length < 2 || sides.some(value => value < 0.45)) continue;
           const edge = sides.reduce((sum, value) => sum + value, 0) / sides.length;
           const score = edge * (sides.length === 4 ? 1 : sides.length === 3 ? 0.95 : 0.85) - area * 0.3;
-          if (!best || score > best.score) best = { score, rect: { x: x0, y: y0, width: w, height: h } };
+          found.push({ score, rect: { x: x0, y: y0, width: w, height: h } });
         }
       }
     }
   }
-  if (!best) return null;
-  const inner = insetRect(best.rect, 1);
-  const { skin, motion } = regionStats(inner, width, frames, activity);
-  if (motion < 0.5) return null;
-  const confidence = clamp(best.score + Math.min(0.2, skin * 1.5), 0, 1);
-  return { rect: inner, confidence, method: "border" };
+  // Static HUD panels have borders too, so take the best-framed box whose inside changes.
+  found.sort((a, b) => b.score - a.score);
+  for (const { score, rect } of found.slice(0, 8)) {
+    const inner = insetRect(rect, 1);
+    const { skin, motion } = regionStats(inner, width, frames, activity);
+    if (motion >= 0.5) return { rect: inner, confidence: clamp(score + Math.min(0.2, skin * 1.5), 0, 1), method: "border" };
+  }
+  return null;
 }
 
 function insetRect(rect, pixels) {
