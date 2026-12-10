@@ -77,12 +77,18 @@ export async function importVod(vod, api, key, {
     job = `${imports}/${receipt.id}`;
     signal.throwIfAborted();
     onStage("fetching");
+    let received = 0;
     while (true) {
       const status = await (await request(job)).json();
       signal.throwIfAborted();
       if (status.state === "ready") break;
       if (status.state === "failed") throw new Error(status.error || "The import server couldn’t fetch this VOD.");
       if (status.state !== "fetching") throw new Error("The import server returned an unknown job status.");
+      const receivedMiB = Math.floor(status.received_bytes / 1024 ** 2);
+      if (receivedMiB > received) {
+        received = receivedMiB;
+        onStage("fetching", received);
+      }
       await waitToPoll(pollInterval, signal);
     }
 

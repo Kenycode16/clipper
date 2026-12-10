@@ -7,8 +7,10 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
+from yt_dlp import YoutubeDL
+
 from auth import GoogleOAuthClient, OAuthError
-from server import ImportFailure, create_app, download_vod, parse_vod_url
+from server import ImportFailure, create_app, download_vod, parse_vod_url, vod_format
 
 ORIGIN = "https://kenycode16.github.io"
 RETURN_TO = f"{ORIGIN}/clipper/app/"
@@ -42,6 +44,33 @@ class FakeGoogleOAuth(GoogleOAuthClient):
 
 
 class DownloaderTests(unittest.TestCase):
+    def test_selects_lower_quality_when_hls_estimate_exceeds_budget(self):
+        formats = [{
+            "format_id": str(height), "height": height, "ext": "mp4",
+            "vcodec": "h264", "acodec": "aac", "filesize_approx": estimate,
+        } for height, estimate in ((360, 400), (480, 850), (720, 1900))]
+        with YoutubeDL({"quiet": True}) as ydl:
+            selector = ydl.build_format_selector(vod_format(2000))
+            selected, = list(selector({"formats": formats}))
+        self.assertEqual(selected["format_id"], "480")
+
+    def test_no_quality_fits_reports_limit(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            (folder / "yt_dlp.py").write_text(
+                "raise SystemExit('ERROR: Requested format is not available.')\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ImportFailure, "No available quality fits"):
+                download_vod(TWITCH_URL, folder, Event(), max_bytes=128 * 1024, timeout=5)
+
+    def test_stalled_downloader_reports_failure(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            (folder / "yt_dlp.py").write_text("import time; time.sleep(10)\n", encoding="utf-8")
+            with self.assertRaisesRegex(ImportFailure, "stopped downloading"):
+                download_vod(TWITCH_URL, folder, Event(), max_bytes=128 * 1024, timeout=5, stall_timeout=0.1)
+
     def test_child_file_size_limit_and_env_allowlist(self):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work) / "output"
@@ -412,6 +441,14 @@ class ImportTests(unittest.TestCase):
             self.assertIn(f"kick-{KICK_ID}.mp4", response.headers["Content-Disposition"])
         self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
         self.assertFalse((self.work_dir / "jobs" / job_id).exists())
+
+    def test_reports_partial_download_size_to_owner(self):
+        path, job_id = self.start()
+        (self.work_dir / "jobs" / job_id / "recording.mp4.part").write_bytes(b"partial")
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).json["received_bytes"], 7)
+        self.assertEqual(self.client.get(path, headers=self.bob_headers).status_code, 404)
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
 
     def test_per_user_concurrent_and_daily_import_limits(self):
         path1, _ = self.start(headers=self.alice_headers)
