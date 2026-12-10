@@ -10,7 +10,7 @@ from unittest.mock import patch
 from yt_dlp import YoutubeDL
 
 from auth import GoogleOAuthClient, OAuthError, is_allowed_return_to
-from server import ImportFailure, RateLimiter, create_app, download_vod, parse_vod_url, vod_format
+from server import DownloadCancellation, ImportFailure, RateLimiter, create_app, download_vod, parse_vod_url, vod_format
 
 ORIGIN = "https://kenycode16.github.io"
 RETURN_TO = f"{ORIGIN}/clipper/app/"
@@ -62,7 +62,7 @@ class DownloaderTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ImportFailure, "No available quality fits"):
-                download_vod(TWITCH_URL, folder, Event(), max_bytes=128 * 1024, timeout=5)
+                download_vod(TWITCH_URL, folder, DownloadCancellation(), max_bytes=128 * 1024, timeout=5)
 
     def test_verbose_diagnostics_do_not_use_scratch_or_trigger_file_limit(self):
         with tempfile.TemporaryDirectory() as work:
@@ -74,14 +74,53 @@ class DownloaderTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ImportFailure, "No available quality fits"):
-                download_vod(TWITCH_URL, folder, Event(), max_bytes=128 * 1024, timeout=5)
+                download_vod(TWITCH_URL, folder, DownloadCancellation(), max_bytes=128 * 1024, timeout=5)
 
     def test_stalled_downloader_reports_failure(self):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
             (folder / "yt_dlp.py").write_text("import time; time.sleep(10)\n", encoding="utf-8")
             with self.assertRaisesRegex(ImportFailure, "stopped downloading"):
-                download_vod(TWITCH_URL, folder, Event(), max_bytes=128 * 1024, timeout=5, stall_timeout=0.1)
+                download_vod(TWITCH_URL, folder, DownloadCancellation(), max_bytes=128 * 1024, timeout=5, stall_timeout=0.1)
+
+    def test_monitor_wakes_on_child_exit_without_reaping(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            (folder / "yt_dlp.py").write_text(
+                "import os, time\n"
+                "from pathlib import Path\n"
+                "while not Path('release').exists(): time.sleep(0.01)\n"
+                "Path('recording.mp4').write_text(str(os.getpid()))\n",
+                encoding="utf-8",
+            )
+            canceled = DownloadCancellation()
+            wait = canceled.wakeup.wait
+
+            def release_and_wait(_):
+                (folder / "release").touch()
+                self.assertTrue(wait(5))
+                pid = int((folder / "recording.mp4").read_text())
+                self.assertIsNotNone(os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT))
+
+            with patch.object(canceled.wakeup, "wait", side_effect=release_and_wait) as wakeup:
+                download_vod(TWITCH_URL, folder, canceled, max_bytes=128 * 1024, timeout=5)
+            wakeup.assert_called_once_with(1)
+            self.assertFalse(canceled.is_set())
+
+    def test_monitor_wakes_on_cancel(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            (folder / "yt_dlp.py").write_text("import time; time.sleep(10)\n", encoding="utf-8")
+            canceled = DownloadCancellation()
+            wait = canceled.wakeup.wait
+
+            def cancel_and_wait(_):
+                canceled.set()
+                self.assertTrue(wait(0))
+
+            with patch.object(canceled.wakeup, "wait", side_effect=cancel_and_wait) as wakeup:
+                download_vod(TWITCH_URL, folder, canceled, max_bytes=128 * 1024, timeout=5)
+            wakeup.assert_called_once_with(1)
 
     def test_child_file_size_limit_and_env_allowlist(self):
         with tempfile.TemporaryDirectory() as work:
@@ -105,7 +144,7 @@ class DownloaderTests(unittest.TestCase):
                 "FLY_API_TOKEN": "fly-secret",
             }):
                 with self.assertRaisesRegex(ImportFailure, "storage limit"):
-                    download_vod(TWITCH_URL, folder, Event(), max_bytes=4096, timeout=5)
+                    download_vod(TWITCH_URL, folder, DownloadCancellation(), max_bytes=4096, timeout=5)
             self.assertEqual((folder / "recording.mp4").stat().st_size, 4096)
 
 

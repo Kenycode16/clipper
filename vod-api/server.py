@@ -51,6 +51,16 @@ class ImportFailure(Exception):
     pass
 
 
+class DownloadCancellation(Event):
+    def __init__(self):
+        super().__init__()
+        self.wakeup = Event()
+
+    def set(self):
+        super().set()
+        self.wakeup.set()
+
+
 def workspace_size(folder):
     total = 0
     for path in folder.iterdir():
@@ -107,8 +117,14 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120
         limit_output_size(command, max_bytes), cwd=folder, env=env,
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
     ) as process:
+        def wake_on_exit():
+            os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+            canceled.wakeup.set()
+
+        waiter = Thread(target=wake_on_exit, daemon=True)
         reader = Thread(target=capture_diagnostic_tail, args=(process.stderr, diagnostic), daemon=True)
         reader.start()
+        waiter.start()
         try:
             while True:
                 # Keep the group leader's PID reserved until its children have been stopped.
@@ -132,12 +148,13 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120
                 previous_bytes = used_bytes
                 if now - last_growth >= stall_timeout:
                     raise ImportFailure("The VOD stopped downloading on the server. Try again later.")
-                canceled.wait(min(1, stall_timeout))
+                canceled.wakeup.wait(min(1, stall_timeout))
         finally:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            waiter.join()
             result = process.wait()
             reader.join()
             if report_bytes is not None:
@@ -158,7 +175,7 @@ class ImportJob:
     folder: Path
     max_bytes: int
     id: str = field(default_factory=lambda: uuid4().hex)
-    canceled: Event = field(default_factory=Event)
+    canceled: DownloadCancellation = field(default_factory=DownloadCancellation)
     state: str = "fetching"
     error: str | None = None
     peak_bytes: int = 0
