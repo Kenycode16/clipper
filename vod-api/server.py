@@ -231,7 +231,7 @@ class ImportQueue:
                 url=url,
                 filename=filename,
                 folder=folder,
-                max_bytes=min(self.max_bytes, remaining_bytes),
+                max_bytes=min(self.max_bytes, remaining_bytes * 2),
                 id=job_id,
             )
             self.jobs[job.id] = job
@@ -258,6 +258,19 @@ class ImportQueue:
                 self.store.record_import_update(job.id, "canceled")
                 self._remove_locked(job.id)
                 return
+            if error is None and media_size > 0:
+                usage = self.store.get_usage(
+                    job.owner_id,
+                    daily_imports_limit=self.daily_imports_limit,
+                    daily_bytes_limit=self.daily_bytes_limit,
+                    max_concurrent=self.max_user_concurrent,
+                    active_imports=self._active_count_locked(job.owner_id),
+                    window_seconds=self.usage_window,
+                )
+                if usage["daily_bytes_used"] + media_size > self.daily_bytes_limit:
+                    limit_gib = self.daily_bytes_limit / GIB
+                    error = f"This VOD exceeds your remaining daily download limit ({limit_gib:.1f} GiB)."
+                    media_size = 0
             job.state = "failed" if error else "ready"
             job.error = error
             self.store.record_import_update(job.id, job.state, bytes_size=media_size)

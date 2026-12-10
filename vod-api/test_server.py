@@ -381,6 +381,57 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(limited.status_code, 429)
         self.assertIn("download limit", limited.json["error"])
 
+    def test_concurrent_imports_cannot_exceed_daily_bytes_and_remux_headroom(self):
+        with tempfile.TemporaryDirectory() as work:
+            release = Event()
+            seen_caps = []
+
+            def fake_dl(url, folder, canceled):
+                while not release.wait(0.01):
+                    if canceled.is_set():
+                        return
+                (folder / "recording.mp4").write_bytes(b"x" * (160 * 1024))
+
+            app = create_app(
+                {
+                    "TESTING": True,
+                    "VOD_WORK_DIR": work,
+                    "VOD_ALLOWED_ORIGINS": ORIGIN,
+                    "VOD_MAX_CONCURRENT": 2,
+                    "VOD_USER_MAX_CONCURRENT": 2,
+                    "VOD_USER_DAILY_IMPORTS": 5,
+                    "VOD_USER_DAILY_BYTES": 256 * 1024,
+                    "VOD_MAX_BYTES": 1024 * 1024,
+                },
+                downloader=fake_dl,
+                oauth_client=FakeGoogleOAuth(),
+            )
+            store = app.extensions["account_store"]
+            queue = app.extensions["import_queue"]
+            user = store.upsert_oauth_user("google", "sub-c", "Conc", "conc@example.com")
+            token, _ = store.create_session(user["id"])
+            hdrs = {"Authorization": f"Bearer {token}", "Origin": ORIGIN}
+            client = app.test_client()
+
+            r1 = client.post("/v1/imports", json={"url": TWITCH_URL}, headers=hdrs)
+            r2 = client.post("/v1/imports", json={"url": "https://www.twitch.tv/videos/54321"}, headers=hdrs)
+            self.assertEqual(r1.status_code, 202)
+            self.assertEqual(r2.status_code, 202)
+            # Each job gets 2x remaining quota for remuxing headroom (512 KiB)
+            seen_caps.extend(job.max_bytes for job in queue.jobs.values())
+            self.assertEqual(seen_caps, [512 * 1024, 512 * 1024])
+
+            release.set()
+            p1, p2 = f"/v1/imports/{r1.json['id']}", f"/v1/imports/{r2.json['id']}"
+            self.expect(
+                lambda: client.get(p1, headers=hdrs).json["state"] != "fetching"
+                and client.get(p2, headers=hdrs).json["state"] != "fetching"
+            )
+            states = sorted([client.get(p1, headers=hdrs).json["state"], client.get(p2, headers=hdrs).json["state"]])
+            self.assertEqual(states, ["failed", "ready"])
+            usage = client.get("/v1/auth/me", headers=hdrs).json["usage"]
+            self.assertLessEqual(usage["daily_bytes_used"], 256 * 1024)
+
     def test_cancel_active_download(self):
         path, job_id = self.start()
         self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
