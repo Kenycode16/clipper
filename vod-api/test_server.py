@@ -82,10 +82,11 @@ class DownloaderTests(unittest.TestCase):
             (folder / "yt_dlp.py").write_text(
                 "import sys\n"
                 "sys.stderr.write('x' * (512 * 1024))\n"
-                "raise SystemExit('ERROR: Requested format is not available.')\n",
+                "size_filter = sys.argv[sys.argv.index('--match-filters') + 1]\n"
+                "print(f'\\n[download] VOD does not pass filter ({size_filter}), skipping ..')\n",
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(ImportFailure, "No available quality fits"):
+            with self.assertRaisesRegex(ImportFailure, "at its highest quality exceeds"):
                 download_vod(TWITCH_URL, folder, Event(), max_bytes=128 * 1024, timeout=5)
 
     def test_stalled_downloader_reports_failure(self):
