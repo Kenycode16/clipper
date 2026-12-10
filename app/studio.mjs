@@ -421,6 +421,7 @@ $("vod-api-url").addEventListener("change", () => {
 const vodStages = {
   starting: "Starting private import…",
   fetching: "Fetching the full VOD on the server. Long recordings may take a while…",
+  waitingForDelivery: "The recording is ready. Waiting for an available download slot…",
   downloading: "Downloading the full recording into this browser…",
   canceled: "VOD import canceled.",
 };

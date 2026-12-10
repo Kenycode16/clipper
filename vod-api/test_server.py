@@ -831,3 +831,27 @@ class ImportTests(unittest.TestCase):
         queue._expire(job_id)
         self.assertEqual(self.client.get(path, headers=self.alice_headers).status_code, 404)
         self.assertFalse(job.folder.exists())
+
+    def test_delivery_limit_keeps_control_requests_and_ready_recordings_available(self):
+        self.allowed_to_download.set()
+        a, _ = self.start()
+        self.expect(lambda: self.client.get(a, headers=self.alice_headers).json["state"] == "ready")
+        b, _ = self.start()
+        self.expect(lambda: self.client.get(b, headers=self.alice_headers).json["state"] == "ready")
+        c, _ = self.start(headers=self.bob_headers)
+        self.expect(lambda: self.client.get(c, headers=self.bob_headers).json["state"] == "ready")
+
+        with (
+            self.client.get(f"{a}/video", headers=self.alice_headers, buffered=False) as first,
+            self.client.get(f"{b}/video", headers=self.alice_headers, buffered=False) as second,
+        ):
+            self.assertEqual((first.status_code, second.status_code), (200, 200))
+            busy = self.client.get(f"{c}/video", headers=self.bob_headers)
+            self.assertEqual((busy.status_code, busy.json["code"]), (503, "delivery_busy"))
+            self.assertEqual(self.client.get("/healthz").status_code, 200)
+            self.assertEqual(self.client.head(f"{c}/video", headers=self.bob_headers).status_code, 200)
+            self.assertEqual(self.client.delete(a, headers=self.alice_headers).status_code, 204)
+            self.assertEqual(self.client.get(f"{c}/video", headers=self.bob_headers).status_code, 503)
+
+        with self.client.get(f"{c}/video", headers=self.bob_headers) as available:
+            self.assertEqual((available.status_code, available.data), (200, self.recording))

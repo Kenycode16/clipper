@@ -57,6 +57,7 @@ export async function importVod(vod, api, key, {
       const body = await response.json().catch(() => null);
       const error = new Error(body?.error || `The VOD import server returned an error (${response.status}).`);
       error.status = response.status;
+      if (body?.code) error.code = body.code;
       if (body?.usage) error.usage = body.usage;
       throw error;
     }
@@ -92,8 +93,18 @@ export async function importVod(vod, api, key, {
       await waitToPoll(pollInterval, signal);
     }
 
+    let response;
+    while (true) {
+      try {
+        response = await request(`${job}/video`);
+        break;
+      } catch (error) {
+        if (error.status !== 503 || error.code !== "delivery_busy") throw error;
+        onStage("waitingForDelivery");
+        await waitToPoll(pollInterval, signal);
+      }
+    }
     onStage("downloading");
-    const response = await request(`${job}/video`);
     if (response.headers.get("Content-Type") !== "video/mp4") {
       throw new Error("The import server didn’t return an MP4.");
     }

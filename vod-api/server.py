@@ -28,6 +28,7 @@ from auth import (
 
 GIB = 1024 ** 3
 MIN_FREE_BYTES = 256 * 1024 ** 2
+MAX_ACTIVE_DELIVERIES = 2  # Leave two of the four Gunicorn threads available.
 LOG = logging.getLogger(__name__)
 YT_DLP_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "TMPDIR", "SSL_CERT_FILE")
 VOD_URL = re.compile(
@@ -49,6 +50,10 @@ def parse_vod_url(value):
 
 
 class ImportFailure(Exception):
+    pass
+
+
+class DeliveryBusy(Exception):
     pass
 
 
@@ -216,6 +221,7 @@ class ImportQueue:
         self.usage_window = usage_window
         self.lock = Lock()
         self.jobs = {}
+        self.deliveries = set()
         legacy = work_dir / "active-vod"
         if legacy.exists():
             shutil.rmtree(legacy)
@@ -408,8 +414,15 @@ class ImportQueue:
                 return None
             stream = None
             if not head and (job.stream is None or job.stream.file.closed):
+                if len(self.deliveries) >= MAX_ACTIVE_DELIVERIES:
+                    raise DeliveryBusy
                 stream = job.stream = MediaStream(path.open("rb"))
+                self.deliveries.add(stream)
             return stream, job.filename, path.stat().st_size
+
+    def release_delivery(self, stream):
+        with self.lock:
+            self.deliveries.discard(stream)
 
 
 class RateLimiter:
@@ -714,13 +727,18 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
     @app.get("/v1/imports/<job_id>/video")
     def video(job_id):
         head = request.method == "HEAD"
-        media = queue.open_media(job_id, g.user["id"], head=head)
+        try:
+            media = queue.open_media(job_id, g.user["id"], head=head)
+        except DeliveryBusy:
+            return {"code": "delivery_busy", "error": "The import server is busy delivering recordings. Try again shortly."}, 503
         if not media:
             return {"error": "This VOD is not ready or has expired."}, 404
         stream, filename, size = media
         if not head and stream is None:
             return {"error": "This VOD is already being downloaded."}, 409
         response = Response(stream, mimetype="video/mp4")
+        if stream is not None:
+            response.call_on_close(lambda: queue.release_delivery(stream))
         response.headers.set("Content-Disposition", "attachment", filename=filename)
         response.content_length = size
         return response
