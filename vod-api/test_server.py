@@ -579,6 +579,27 @@ class ImportTests(unittest.TestCase):
         self.addCleanup(self.client.delete, path, headers=self.alice_headers)
         self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
 
+    def test_automatic_history_filters_manual_imports_before_the_limit(self):
+        store = self.app.extensions["account_store"]
+        owner = store.authenticate_session(self.alice_token)["id"]
+        channel_id, _ = store.link_channel(owner, "twitch", "some_streamer", limit=5)
+        archive = Archive("12345", "new", self.now + 1, "New stream", TWITCH_URL)
+        self.now += 10
+        store.record_channel_check(channel_id, Snapshot(None, [archive]), None)
+        archive_id = store.pending_archives()[0]["id"]
+        store.record_import_start("auto-job", owner, TWITCH_URL, "twitch-12345.mp4", archive_id)
+        store.record_import_update("auto-job", "completed")
+        for i in range(10):
+            self.now += 1
+            store.record_import_start(f"manual-{i}", owner, TWITCH_URL, "twitch-12345.mp4")
+
+        recent = self.client.get("/v1/imports", headers=self.alice_headers).json["imports"]
+        self.assertEqual(len(recent), 10)
+        self.assertTrue(all(item["auto_title"] is None for item in recent))
+        automatic = self.client.get("/v1/imports?automatic=1", headers=self.alice_headers).json["imports"]
+        self.assertEqual([item["id"] for item in automatic], ["auto-job"])
+        self.assertEqual(self.client.get("/v1/imports?automatic=1", headers=self.bob_headers).json["imports"], [])
+
     def test_automatic_import_reports_limit_and_retries_temporary_busy_slot(self):
         watcher = self.app.extensions["channel_watcher"]
         start = self.now

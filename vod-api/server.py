@@ -780,7 +780,7 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
     @app.get("/v1/imports")
     def list_imports():
         return {
-            "imports": store.list_user_imports(g.user["id"]),
+            "imports": store.list_user_imports(g.user["id"], automatic_only=request.args.get("automatic") == "1"),
             "usage": queue.usage_for(g.user["id"]),
         }
 

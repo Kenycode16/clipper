@@ -516,17 +516,17 @@ class AccountStore:
             "resets_at": resets_at,
         }
 
-    def list_user_imports(self, user_id, limit=10):
+    def list_user_imports(self, user_id, limit=10, *, automatic_only=False):
         with self.lock, self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT id, vod_url, filename, status, bytes_size, created_at, updated_at, auto_title, error
                 FROM import_usage
-                WHERE user_id = ?
+                WHERE user_id = ? AND (NOT ? OR auto_title IS NOT NULL)
                 ORDER BY status = 'ready' AND auto_title IS NOT NULL DESC, created_at DESC
                 LIMIT ?
                 """,
-                (user_id, limit),
+                (user_id, automatic_only, limit),
             ).fetchall()
         return [dict(row) for row in rows]
 

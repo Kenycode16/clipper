@@ -432,7 +432,7 @@ async function refreshVodLibrary() {
   if (!library) return;
   const sequence = library.sequence = (library.sequence || 0) + 1;
   try {
-    const [channelData, importData] = await Promise.all(["channels", "imports"].map(path =>
+    const [channelData, importData] = await Promise.all(["channels", "imports?automatic=1"].map(path =>
       vodAccountRequest(library.api, library.token, path)));
     if (library !== vodLibrary || sequence !== library.sequence) return;
     renderVodLibrary(channelData.channels, importData.imports.filter(item => item.auto_title != null));
