@@ -1,26 +1,26 @@
 import base64
 import hashlib
 import hmac
-import ipaddress
+import http.client
 import json
 import logging
 import math
 import os
 import re
-import socket
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-from threading import BoundedSemaphore
+from threading import Lock
 
+from egress import EgressDenied, safe_open
 from clips import MAP_URI, MAX_PLAYLIST_BYTES, MAX_VOD_SECONDS, USER_AGENT, ClipFailure, child_env, https_uri
 
 LOG = logging.getLogger(__name__)
 PREVIEW_HEIGHT = 480
-TOKEN_TTL = 12 * 60 * 60
+GRANT_TTL = 6 * 60 * 60
+PLAYLIST, MEDIA = "p", "m"
+UPSTREAM_DEADLINE = 120
 MAX_SEGMENT_BYTES = 64 * 1024 ** 2
 CHUNK_BYTES = 64 * 1024
 PROXY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -56,7 +56,7 @@ def pick_renditions(info):
     return preview, scan
 
 
-def resolve_vod(vod_url, timeout=90):
+def resolve_vod(vod_url, timeout=45):
     command = [
         sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--skip-download", "--no-warnings",
         "--socket-timeout", "20", "--dump-single-json", "--", vod_url,
@@ -112,7 +112,7 @@ def load_signing_key(work_dir):
 
 
 class UrlSigner:
-    """Stateless proxy grants: an HMAC over an upstream URL prefix, its owner and the usage row it is billed to."""
+    """Stateless proxy grants: an HMAC over one exact upstream URL, its kind, owner, session and expiry."""
 
     def __init__(self, key, clock=time.time):
         self.key = key
@@ -121,8 +121,8 @@ class UrlSigner:
     def _mac(self, body):
         return _b64(hmac.new(self.key, body.encode(), hashlib.sha256).digest()[:18])
 
-    def sign(self, base, owner_id, usage_id, ttl=TOKEN_TTL):
-        body = _b64(json.dumps([base, owner_id, usage_id, int(self.clock() + ttl)], separators=(",", ":")).encode())
+    def sign(self, url, kind, owner_id, session, expires):
+        body = _b64(json.dumps([url, kind, owner_id, session, int(expires)], separators=(",", ":")).encode())
         return f"{body}.{self._mac(body)}"
 
     def verify(self, token):
@@ -130,29 +130,25 @@ class UrlSigner:
         if not body or not hmac.compare_digest(mac, self._mac(body)):
             return None
         try:
-            base, owner_id, usage_id, expires = json.loads(_unb64(body))
+            url, kind, owner_id, session, expires = json.loads(_unb64(body))
         except (ValueError, TypeError):
             return None
-        if expires < self.clock():
+        if kind not in (PLAYLIST, MEDIA) or not isinstance(expires, int) or expires < self.clock():
             return None
-        return {"base": base, "owner_id": owner_id, "usage_id": usage_id}
+        return {"url": url, "kind": kind, "owner_id": owner_id, "session": session, "expires": expires}
 
 
-def upstream_url(base, name):
-    return base + name if base.endswith("/") else base
-
-
-def proxy_path(signer, url, owner_id, usage_id, tokens):
-    """Returns `<token>/<name>`: a directory grant shared by sibling segments, or an exact-URL grant."""
+def proxy_name(url, kind):
     parts = urllib.parse.urlsplit(url)
-    directory, _, name = parts.path.rpartition("/")
+    name = parts.path.rpartition("/")[2]
     if parts.query or parts.fragment or not PROXY_NAME.fullmatch(name):
-        base, name = url, "media.m3u8" if parts.path.endswith(".m3u8") else "media"
-    else:
-        base = urllib.parse.urlunsplit((parts.scheme, parts.netloc, directory + "/", "", ""))
-    if base not in tokens:
-        tokens[base] = signer.sign(base, owner_id, usage_id)
-    return f"{tokens[base]}/{name}"
+        return "media.m3u8" if kind == PLAYLIST else "media"
+    return name
+
+
+def proxy_path(signer, url, kind, owner_id, session, expires):
+    """Returns `<token>/<name>` for exactly one upstream object; `name` must match on the way back in."""
+    return f"{signer.sign(url, kind, owner_id, session, expires)}/{proxy_name(url, kind)}"
 
 
 def rewrite_playlist(text, playlist_url, to_proxy):
@@ -168,61 +164,36 @@ def rewrite_playlist(text, playlist_url, to_proxy):
                 if "METHOD=NONE" not in line:
                     raise StreamFailure("This VOD's stream is encrypted and can't be played.")
             elif line.startswith("#EXT-X-MAP:"):
-                line = MAP_URI.sub(lambda match: f'URI="{to_proxy(https_uri(playlist_url, match[1]))}"', line)
+                line = MAP_URI.sub(lambda match: f'URI="{to_proxy(https_uri(playlist_url, match[1]), MEDIA)}"', line)
             elif line.startswith("#"):
                 if 'URI="' in line:
                     raise StreamFailure("The VOD returned an unsupported stream playlist.")
             else:
-                line = to_proxy(https_uri(playlist_url, line))
+                line = to_proxy(https_uri(playlist_url, line), MEDIA)
             output.append(line)
     except ClipFailure as exc:
         raise StreamFailure(str(exc)) from None
     return "\n".join(output) + "\n"
 
 
-def require_public_host(hostname):
-    try:
-        addresses = {info[4][0] for info in socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)}
-    except OSError as exc:
-        raise StreamFailure("Couldn't reach the VOD host.") from exc
-    for address in addresses:
-        ip = ipaddress.ip_address(address.split("%", 1)[0])
-        if getattr(ip, "ipv4_mapped", None):
-            ip = ip.ipv4_mapped
-        if not ip.is_global:
-            raise StreamFailure("The VOD host is not reachable from this server.")
-
-
-class HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parts = urllib.parse.urlsplit(newurl)
-        if parts.scheme != "https" or not parts.hostname:
-            raise urllib.error.HTTPError(newurl, code, "Refusing a non-HTTPS redirect", headers, fp)
-        require_public_host(parts.hostname)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-_OPENER = urllib.request.build_opener(HttpsOnlyRedirects)
-
-
 def open_upstream(url, byte_range=None, timeout=20):
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
-        raise StreamFailure("The VOD returned an unsupported stream address.")
-    require_public_host(parts.hostname)
     headers = {"User-Agent": USER_AGENT}
     if byte_range:
         headers["Range"] = byte_range
-    return _OPENER.open(urllib.request.Request(url, headers=headers), timeout=timeout)
+    try:
+        return safe_open(url, headers, timeout)
+    except EgressDenied as exc:
+        raise StreamFailure(str(exc)) from None
 
 
 class UpstreamBody:
     """Relays an upstream body in chunks; `close` runs exactly once even if the client never reads."""
 
-    def __init__(self, upstream, on_close, limit=MAX_SEGMENT_BYTES):
+    def __init__(self, upstream, on_close, limit=MAX_SEGMENT_BYTES, deadline=UPSTREAM_DEADLINE):
         self.upstream = upstream
         self.on_close = on_close
         self.limit = limit
+        self.deadline = time.monotonic() + deadline
         self.sent = 0
         self.closed = False
 
@@ -230,11 +201,11 @@ class UpstreamBody:
         return self
 
     def __next__(self):
-        if self.closed or self.sent >= self.limit:
+        if self.closed or self.sent >= self.limit or time.monotonic() > self.deadline:
             raise StopIteration
         try:
             chunk = self.upstream.read(min(CHUNK_BYTES, self.limit - self.sent))
-        except OSError:
+        except (OSError, http.client.HTTPException):
             chunk = b""
         if not chunk:
             raise StopIteration
@@ -252,14 +223,28 @@ class UpstreamBody:
 
 
 class DeliveryGate:
-    def __init__(self, limit):
-        self.slots = BoundedSemaphore(limit)
+    """Bounds concurrent work globally and per account so one account can't hold every worker thread."""
 
-    def acquire(self):
-        return self.slots.acquire(blocking=False)
+    def __init__(self, limit, per_owner=None):
+        self.limit = limit
+        self.per_owner = per_owner or limit
+        self.lock = Lock()
+        self.active = {}
 
-    def release(self):
-        self.slots.release()
+    def acquire(self, owner_id):
+        with self.lock:
+            if sum(self.active.values()) >= self.limit or self.active.get(owner_id, 0) >= self.per_owner:
+                return False
+            self.active[owner_id] = self.active.get(owner_id, 0) + 1
+            return True
+
+    def release(self, owner_id):
+        with self.lock:
+            left = self.active.get(owner_id, 0) - 1
+            if left > 0:
+                self.active[owner_id] = left
+            else:
+                self.active.pop(owner_id, None)
 
 
 def media_type(upstream):
@@ -267,12 +252,12 @@ def media_type(upstream):
     return content_type if content_type in MEDIA_TYPES else "application/octet-stream"
 
 
-def is_playlist(upstream, name):
-    return name.endswith(".m3u8") or "mpegurl" in upstream.headers.get_content_type().lower()
-
-
-def read_playlist(upstream):
-    body = upstream.read(MAX_PLAYLIST_BYTES + 1)
-    if len(body) > MAX_PLAYLIST_BYTES:
+def read_playlist(upstream, limit=MAX_PLAYLIST_BYTES):
+    """Returns (text, bytes read); protocol errors such as a truncated chunked body surface as StreamFailure."""
+    try:
+        body = upstream.read(limit + 1)
+    except (OSError, http.client.HTTPException) as exc:
+        raise StreamFailure("Couldn't read this VOD's stream playlist.") from exc
+    if len(body) > limit:
         raise StreamFailure("This VOD's stream playlist is too large.")
-    return body.decode("utf-8", "replace")
+    return body.decode("utf-8", "replace"), len(body)

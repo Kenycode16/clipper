@@ -1,3 +1,4 @@
+import http.client
 import json
 import logging
 import math
@@ -9,11 +10,12 @@ import subprocess
 import sys
 import time
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, Lock, Thread, Timer
 from uuid import uuid4
+
+from egress import safe_open
 
 LOG = logging.getLogger(__name__)
 MAX_CLIP_SECONDS = 30 * 60
@@ -24,6 +26,8 @@ MIN_FREE_BYTES = 256 * 1024 ** 2
 USER_AGENT = "Mozilla/5.0 (compatible; ClipperVOD/1.0)"
 YT_DLP_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "TMPDIR", "SSL_CERT_FILE")
 MAP_URI = re.compile(r'URI="([^"]*)"')
+MEDIA_SUFFIX = re.compile(r"\.(ts|mp4|m4s|m4v|m4a|aac)$")
+DOWNLOAD_CHUNK = 256 * 1024
 
 
 class ClipFailure(Exception):
@@ -147,16 +151,58 @@ def resolve_stream(vod_url, timeout=90):
 
 
 def fetch_playlist(url, timeout=20):
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with safe_open(url, {"User-Agent": USER_AGENT}, timeout) as response:
             body = response.read(MAX_PLAYLIST_BYTES + 1)
             final_url = response.geturl()
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         raise ClipFailure("Couldn't read this VOD's stream playlist. Try exporting again.") from exc
     if len(body) > MAX_PLAYLIST_BYTES:
         raise ClipFailure("This VOD's stream playlist is too large.")
     return body.decode("utf-8", "replace"), https_uri(final_url, final_url)
+
+
+def download_window(playlist, folder, canceled, *, max_bytes, deadline, report_bytes=None):
+    """Fetches the window's segments over vetted connections so FFmpeg can run with file access only.
+
+    Returns the playlist rewritten to local file names, or None when canceled."""
+    names = {}
+    total = 0
+
+    def fetch(url):
+        nonlocal total
+        if url in names:
+            return names[url]
+        suffix = MEDIA_SUFFIX.search(urllib.parse.urlsplit(url).path)
+        name = f"part{len(names):05d}{suffix[0] if suffix else '.ts'}"
+        try:
+            with safe_open(url, {"User-Agent": USER_AGENT}, 20) as response, (folder / name).open("wb") as out:
+                while chunk := response.read(DOWNLOAD_CHUNK):
+                    total += len(chunk)
+                    if total > max_bytes or shutil.disk_usage(folder).free < MIN_FREE_BYTES:
+                        raise ClipFailure("This clip exceeds the available storage limit. Try a shorter clip.")
+                    if time.monotonic() >= deadline:
+                        raise ClipFailure("The import server timed out while fetching this clip.")
+                    if canceled.is_set():
+                        return None
+                    out.write(chunk)
+        except (OSError, http.client.HTTPException) as exc:
+            raise ClipFailure("Couldn't fetch this clip from Twitch or Kick. Try exporting again.") from exc
+        if report_bytes is not None:
+            report_bytes(total)
+        names[url] = name
+        return name
+
+    lines = []
+    for line in playlist.splitlines():
+        if line.startswith("#EXT-X-MAP:"):
+            line = MAP_URI.sub(lambda match: f'URI="{fetch(match[1])}"', line)
+        elif line and not line.startswith("#"):
+            line = fetch(line)
+        if canceled.is_set():
+            return None
+        lines.append(line)
+    return "\n".join(lines) + "\n"
 
 
 def folder_size(folder):
@@ -169,7 +215,7 @@ def folder_size(folder):
     return total
 
 
-def run_limited(command, folder, canceled, *, max_bytes, timeout, report_bytes=None):
+def run_limited(command, folder, canceled, *, max_bytes, timeout, report_bytes=None, baseline=0):
     deadline = time.monotonic() + timeout
     with subprocess.Popen(
         limit_output_size(command, max_bytes), cwd=folder, env=child_env(),
@@ -187,7 +233,7 @@ def run_limited(command, folder, canceled, *, max_bytes, timeout, report_bytes=N
                     report_bytes(used)
                 if canceled.is_set():
                     return None
-                if used > max_bytes or shutil.disk_usage(folder).free < MIN_FREE_BYTES:
+                if used - baseline > max_bytes or shutil.disk_usage(folder).free < MIN_FREE_BYTES:
                     raise ClipFailure("This clip exceeds the available storage limit. Try a shorter clip.")
                 if time.monotonic() >= deadline:
                     raise ClipFailure("The import server timed out while fetching this clip.")
@@ -227,23 +273,32 @@ def probe_video(path):
 
 
 def fetch_clip(vod_url, start, end, folder, canceled, *, max_bytes, timeout, report_bytes=None):
+    deadline = time.monotonic() + timeout
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ClipFailure("The import server can't export clips right now.")
     stream = resolve_stream(vod_url)
     if canceled.is_set():
         return None
     text, playlist_url = fetch_playlist(stream["url"])
     playlist, segment_start = window_playlist(text, playlist_url, start, end)
-    (folder / "window.m3u8").write_text(playlist, encoding="utf-8")
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise ClipFailure("The import server can't export clips right now.")
+    local = download_window(playlist, folder, canceled, max_bytes=max_bytes, deadline=deadline, report_bytes=report_bytes)
+    if local is None:
+        return None
+    (folder / "window.m3u8").write_text(local, encoding="utf-8")
     command = [
-        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-        "-protocol_whitelist", "file,https,tls,tcp", "-rw_timeout", "20000000",
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file",
         "-i", "window.m3u8", "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
         "-movflags", "+faststart", "-f", "mp4", "clip.mp4",
     ]
-    if not run_limited(command, folder, canceled, max_bytes=max_bytes, timeout=timeout, report_bytes=report_bytes):
+    downloaded = folder_size(folder)
+    remaining = max(1, deadline - time.monotonic())
+    if not run_limited(command, folder, canceled, max_bytes=max_bytes, timeout=remaining,
+                       report_bytes=report_bytes, baseline=downloaded):
         return None
+    for path in folder.iterdir():
+        if path.name != "clip.mp4":
+            path.unlink(missing_ok=True)
     media = folder / "clip.mp4"
     if not media.is_file() or media.stat().st_size == 0:
         raise ClipFailure("Couldn't fetch this clip from Twitch or Kick. Try exporting again.")

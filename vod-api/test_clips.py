@@ -1,3 +1,4 @@
+import io
 import tempfile
 import time
 import unittest
@@ -107,22 +108,47 @@ class WindowPlaylistTests(unittest.TestCase):
 
 
 class ClipFetchTests(unittest.TestCase):
-    def test_fetch_clip_reports_offset_from_segment_boundary(self):
+    def test_fetch_clip_downloads_vetted_segments_then_runs_ffmpeg_offline(self):
+        seen = {}
+        opened = []
+
+        def fake_open(url, headers=None, timeout=20):
+            opened.append(url)
+            return io.BytesIO(url.encode())
+
         def fake_run(command, folder, canceled, **kwargs):
-            self.assertIn("-c", command)
             self.assertEqual(command[command.index("-c") + 1], "copy")
+            self.assertEqual(command[command.index("-protocol_whitelist") + 1], "file")
+            seen["playlist"] = (folder / "window.m3u8").read_text()
+            seen["files"] = sorted(path.name for path in folder.iterdir())
             (folder / "clip.mp4").write_bytes(b"video")
             return True
 
         with tempfile.TemporaryDirectory() as work, \
                 patch.object(clips, "resolve_stream", return_value={"url": "https://vod.twitch.tv/x/index.m3u8"}), \
                 patch.object(clips, "fetch_playlist", return_value=(TWITCH_PLAYLIST, "https://vod.twitch.tv/x/index.m3u8")), \
+                patch.object(clips, "safe_open", side_effect=fake_open), \
                 patch.object(clips, "run_limited", side_effect=fake_run), \
                 patch.object(clips, "probe_video", return_value={"width": 1920, "height": 1080, "fps": 60.0, "start_time": 0.0167}):
             meta = clips.fetch_clip(TWITCH_URL, 12.5, 27, Path(work), Event(), max_bytes=1 << 20, timeout=5)
-            playlist = (Path(work) / "window.m3u8").read_text()
+            left = sorted(path.name for path in Path(work).iterdir())
         self.assertEqual(meta, {"offset": 2.5167, "width": 1920, "height": 1080, "fps": 60.0})
-        self.assertIn("https://vod.twitch.tv/x/1.mp4", playlist)
+        self.assertIn("https://vod.twitch.tv/x/1.mp4", opened)
+        self.assertNotIn("https://", seen["playlist"])
+        self.assertIn('#EXT-X-MAP:URI="part00000.mp4"', seen["playlist"])
+        self.assertIn("window.m3u8", seen["files"])
+        self.assertEqual(left, ["clip.mp4"])
+
+    def test_segment_downloads_respect_the_storage_cap_and_cancel(self):
+        playlist = "#EXTM3U\n#EXTINF:10,\nhttps://vod.twitch.tv/x/0.ts\n#EXTINF:10,\nhttps://vod.twitch.tv/x/1.ts\n"
+        with tempfile.TemporaryDirectory() as work, \
+                patch.object(clips, "safe_open", side_effect=lambda *a, **k: io.BytesIO(b"x" * 1000)):
+            with self.assertRaises(ClipFailure):
+                clips.download_window(playlist, Path(work), Event(), max_bytes=1500, deadline=time.monotonic() + 5)
+            canceled = Event()
+            canceled.set()
+            self.assertIsNone(clips.download_window(playlist, Path(work), canceled, max_bytes=1 << 20,
+                                                    deadline=time.monotonic() + 5))
 
 
 class ClipApiTests(unittest.TestCase):

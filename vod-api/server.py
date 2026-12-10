@@ -1,5 +1,7 @@
+import http.client
 import ipaddress
 import logging
+import shutil
 import os
 import re
 import time
@@ -17,6 +19,7 @@ from auth import (
     USAGE_WINDOW_SECONDS,
     AccountStore,
     GoogleOAuthClient,
+    hash_secret,
     OAuthError,
     OAuthStateLimitError,
     build_return_url,
@@ -25,23 +28,26 @@ from auth import (
 from clips import MAX_CLIP_SECONDS, ClipQueue, fetch_clip, parse_clip_range
 from channels import ChannelWatcher, discover_channel, parse_channel
 from chat_replay import MAX_ANCHORS, MAX_OFFSET, fetch_chat_replay
+from clips import MAX_PLAYLIST_BYTES
 from streams import (
     BYTE_RANGE,
+    GRANT_TTL,
+    MAX_SEGMENT_BYTES,
+    MEDIA,
+    PLAYLIST,
     PLAYLIST_TYPE,
-    PROXY_NAME,
     DeliveryGate,
     StreamFailure,
     UpstreamBody,
     UrlSigner,
-    is_playlist,
     load_signing_key,
     media_type,
     open_upstream,
+    proxy_name,
     proxy_path,
     read_playlist,
     resolve_vod,
     rewrite_playlist,
-    upstream_url,
 )
 from transcription import LANGUAGES, MAX_SECONDS, MAX_WAV_BYTES, WhisperASR, model_settings, read_wav, timed_segments
 
@@ -63,10 +69,6 @@ def parse_vod_url(value):
         return f"https://www.twitch.tv/videos/{twitch_id}", f"twitch-{twitch_id}.mp4"
     kick_id = kick_id.lower()
     return f"https://kick.com/{channel.lower()}/videos/{kick_id}", f"kick-{kick_id}.mp4"
-
-
-class DeliveryBusy(Exception):
-    pass
 
 
 class MediaStream(FileWrapper):
@@ -105,9 +107,9 @@ class VodRegistry:
             window_seconds=self.usage_window,
         )
 
-    def limit_error(self, owner_id):
+    def limit_error(self, owner_id, *, reopen=False):
         usage = self.usage_for(owner_id)
-        if usage["daily_imports_used"] >= self.daily_imports_limit:
+        if not reopen and usage["daily_imports_used"] >= self.daily_imports_limit:
             return f"You’ve reached your daily limit of {self.daily_imports_limit} VODs. Try again later.", 429
         if usage["daily_bytes_used"] >= self.daily_bytes_limit:
             limit_gib = self.daily_bytes_limit / GIB
@@ -123,6 +125,34 @@ class VodRegistry:
             self.store.record_import_start(job_id, owner_id, url, filename, archive_id)
             self.store.record_import_update(job_id, "ready" if archive_id else "completed")
             return job_id, None
+
+
+class TransferBudget:
+    """Reserves daily bytes before a proxied transfer and settles what was actually sent."""
+
+    def __init__(self, store, registry):
+        self.store = store
+        self.registry = registry
+        self.lock = Lock()
+        self.reserved = {}
+
+    def reserve(self, owner_id, want):
+        with self.lock:
+            used = self.registry.usage_for(owner_id)["daily_bytes_used"] + self.reserved.get(owner_id, 0)
+            granted = max(0, min(want, self.registry.daily_bytes_limit - used))
+            if granted:
+                self.reserved[owner_id] = self.reserved.get(owner_id, 0) + granted
+            return granted
+
+    def settle(self, owner_id, granted, sent):
+        if sent:
+            self.store.add_transfer_bytes(owner_id, min(sent, granted))
+        with self.lock:
+            left = self.reserved.get(owner_id, 0) - granted
+            if left > 0:
+                self.reserved[owner_id] = left
+            else:
+                self.reserved.pop(owner_id, None)
 
 
 class RateLimiter:
@@ -192,10 +222,13 @@ def create_app(
         VOD_RETENTION=int(os.environ.get("VOD_RETENTION", 30 * 60)),
         VOD_CHANNEL_POLL_INTERVAL=int(os.environ.get("VOD_CHANNEL_POLL_INTERVAL", 180)),
         VOD_MAX_DELIVERIES=int(os.environ.get("VOD_MAX_DELIVERIES", 6)),
+        VOD_USER_MAX_DELIVERIES=int(os.environ.get("VOD_USER_MAX_DELIVERIES", 3)),
+        VOD_MAX_RESOLVES=int(os.environ.get("VOD_MAX_RESOLVES", 2)),
         VOD_STREAM_RATE_LIMIT=int(os.environ.get("VOD_STREAM_RATE_LIMIT", 60)),
+        VOD_PROXY_RATE_LIMIT=int(os.environ.get("VOD_PROXY_RATE_LIMIT", 1800)),
         VOD_USER_DAILY_IMPORTS=int(os.environ.get("VOD_USER_DAILY_IMPORTS", 5)),
         VOD_USER_DAILY_BYTES=int(os.environ.get("VOD_USER_DAILY_BYTES", 2 * GIB)),
-        VOD_CLIP_MAX_BYTES=int(os.environ.get("VOD_CLIP_MAX_BYTES", 2 * GIB)),
+        VOD_CLIP_MAX_BYTES=int(os.environ.get("VOD_CLIP_MAX_BYTES", 4 * GIB)),
         VOD_CLIP_TIMEOUT=int(os.environ.get("VOD_CLIP_TIMEOUT", 15 * 60)),
         VOD_CLIP_RATE_LIMIT=int(os.environ.get("VOD_CLIP_RATE_LIMIT", 30)),
         VOD_USAGE_WINDOW=int(os.environ.get("VOD_USAGE_WINDOW", USAGE_WINDOW_SECONDS)),
@@ -218,6 +251,8 @@ def create_app(
     origins = {origin.strip() for origin in app.config["VOD_ALLOWED_ORIGINS"].split(",") if origin.strip()}
     work_dir = Path(app.config["VOD_WORK_DIR"])
     work_dir.mkdir(parents=True, exist_ok=True)
+    for legacy in ("jobs", "active-vod"):
+        shutil.rmtree(work_dir / legacy, ignore_errors=True)
     speech = asr if asr is not None else WhisperASR(str(work_dir / "asr-models"))
     speech_slot = Lock()
     speech_limiter = RateLimiter(limit=6, window_seconds=60, clock=clock)
@@ -249,10 +284,13 @@ def create_app(
         usage_window=app.config["VOD_USAGE_WINDOW"],
     )
     signer = UrlSigner(load_signing_key(work_dir), clock=clock)
-    deliveries = DeliveryGate(app.config["VOD_MAX_DELIVERIES"])
+    deliveries = DeliveryGate(app.config["VOD_MAX_DELIVERIES"], app.config["VOD_USER_MAX_DELIVERIES"])
+    resolves = DeliveryGate(app.config["VOD_MAX_RESOLVES"], 1)
+    budget = TransferBudget(store, registry)
     resolve = stream_resolver or resolve_vod
     fetch_upstream = upstream_opener or open_upstream
     stream_limiter = RateLimiter(limit=app.config["VOD_STREAM_RATE_LIMIT"], window_seconds=60 * 60, clock=clock)
+    proxy_limiter = RateLimiter(limit=app.config["VOD_PROXY_RATE_LIMIT"], window_seconds=10 * 60, clock=clock)
 
     def fetch_window(url, start, end, folder, canceled, max_bytes, report_bytes):
         return fetch_clip(url, start, end, folder, canceled, max_bytes=max_bytes,
@@ -509,25 +547,30 @@ def create_app(
             vod = parse_vod_url(body.get("url"))
             if not vod:
                 return {"error": "Paste a public Twitch or Kick VOD link, not a channel, clip, or live stream."}, 400
-            error = registry.limit_error(owner_id)
-            if error:
-                return {"error": error[0], "usage": registry.usage_for(owner_id)}, error[1]
+        error = registry.limit_error(owner_id, reopen=usage_id is not None)
+        if error:
+            return {"error": error[0], "usage": registry.usage_for(owner_id)}, error[1]
         if not stream_limiter.allow(owner_id):
             return {"error": "Too many VODs opened. Try again later."}, 429
+        if not resolves.acquire(owner_id):
+            return {"code": "resolve_busy", "error": "Another VOD is still opening. Try again in a moment."}, 429
         try:
             info = resolve(vod[0])
         except StreamFailure as exc:
             return {"error": str(exc)}, 502
+        finally:
+            resolves.release(owner_id)
         if usage_id is None:
             usage_id, error = registry.start(owner_id, *vod)
             if error:
                 return {"error": error[0], "usage": registry.usage_for(owner_id)}, error[1]
-        tokens = {}
+        session = hash_secret(g.auth_token)
+        expires = int(clock() + GRANT_TTL)
 
         def rendition(fmt):
             return {
                 "url": fmt["url"],
-                "proxy": "/v1/hls/" + proxy_path(signer, fmt["url"], owner_id, usage_id, tokens),
+                "proxy": "/v1/hls/" + proxy_path(signer, fmt["url"], PLAYLIST, owner_id, session, expires),
                 "height": fmt.get("height"),
                 "fps": fmt.get("fps"),
             }
@@ -543,63 +586,87 @@ def create_app(
             "usage": registry.usage_for(owner_id),
         }, 201
 
+    def daily_limit_reached():
+        return {"error": "You’ve reached your daily VOD streaming limit. Try again later."}, 429
+
     @app.get("/v1/hls/<token>/<name>")
     def stream_proxy(token, name):
         grant = signer.verify(token)
-        if not grant or not PROXY_NAME.fullmatch(name):
+        if (not grant or name != proxy_name(grant["url"], grant["kind"])
+                or not store.session_active(grant["session"], grant["owner_id"])):
             return {"error": "This stream link expired. Open the VOD again."}, 404
-        owner_id, usage_id = grant["owner_id"], grant["usage_id"]
+        owner_id = grant["owner_id"]
+        if not proxy_limiter.allow(owner_id):
+            return {"error": "Too many stream requests. Try again in a few minutes."}, 429
         if registry.usage_for(owner_id)["daily_bytes_used"] >= registry.daily_bytes_limit:
-            return {"error": "You’ve reached your daily VOD streaming limit. Try again later."}, 429
-        byte_range = request.headers.get("Range")
+            return daily_limit_reached()
+        byte_range = request.headers.get("Range") if grant["kind"] == MEDIA else None
         if byte_range is not None and not BYTE_RANGE.fullmatch(byte_range):
             byte_range = None
-        if not deliveries.acquire():
+        if not deliveries.acquire(owner_id):
             response = Response('{"code":"delivery_busy","error":"The VOD server is busy. Retrying…"}',
                                 status=503, mimetype="application/json")
             response.headers["Retry-After"] = "1"
             return response
+        upstream = body = None
+        handed_off = False
         try:
-            upstream = fetch_upstream(upstream_url(grant["base"], name), byte_range)
-        except urllib.error.HTTPError as exc:
-            deliveries.release()
-            exc.close()
-            return {"error": "Twitch or Kick refused this stream request."}, 404 if exc.code in (403, 404, 410) else 502
-        except (OSError, StreamFailure, ValueError):
-            deliveries.release()
-            return {"error": "Couldn’t reach Twitch or Kick for this stream."}, 502
-
-        def charge(sent):
-            deliveries.release()
-            if sent:
-                store.add_import_bytes(usage_id, sent)
-
-        if is_playlist(upstream, name):
             try:
-                text = read_playlist(upstream)
-                final_url = upstream.geturl()
-            except (OSError, StreamFailure):
-                upstream.close()
-                charge(0)
-                return {"error": "Couldn’t read this VOD’s stream playlist."}, 502
-            upstream.close()
-            tokens = {}
-            try:
-                playlist = rewrite_playlist(
-                    text, final_url, lambda url: "../" + proxy_path(signer, url, owner_id, usage_id, tokens),
-                )
-            except StreamFailure as exc:
-                charge(0)
-                return {"error": str(exc)}, 502
-            charge(len(text))
-            return Response(playlist, mimetype=PLAYLIST_TYPE)
-        body = UpstreamBody(upstream, charge)
-        response = Response(body, status=upstream.status, mimetype=media_type(upstream), direct_passthrough=True)
-        response.call_on_close(body.close)
-        for header in ("Content-Length", "Content-Range", "Accept-Ranges"):
-            if upstream.headers.get(header):
-                response.headers[header] = upstream.headers[header]
-        return response
+                upstream = fetch_upstream(grant["url"], byte_range)
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                return {"error": "Twitch or Kick refused this stream request."}, 404 if exc.code in (403, 404, 410) else 502
+            except (OSError, StreamFailure, ValueError, http.client.HTTPException):
+                return {"error": "Couldn’t reach Twitch or Kick for this stream."}, 502
+
+            if grant["kind"] == PLAYLIST:
+                granted = budget.reserve(owner_id, MAX_PLAYLIST_BYTES)
+                if not granted:
+                    return daily_limit_reached()
+                sent = 0
+                try:
+                    text, sent = read_playlist(upstream, granted)
+                    playlist = rewrite_playlist(
+                        text, upstream.geturl(),
+                        lambda url, kind: "../" + proxy_path(
+                            signer, url, kind, owner_id, grant["session"], grant["expires"],
+                        ),
+                    )
+                except StreamFailure as exc:
+                    return {"error": str(exc)}, 502
+                finally:
+                    budget.settle(owner_id, granted, sent)
+                return Response(playlist, mimetype=PLAYLIST_TYPE)
+
+            length = upstream.headers.get("Content-Length")
+            length = int(length) if length and length.isdigit() else None
+            if length is not None and length > MAX_SEGMENT_BYTES:
+                return {"error": "This stream chunk is too large to relay."}, 502
+            granted = budget.reserve(owner_id, MAX_SEGMENT_BYTES if length is None else length)
+            if not granted or (length is not None and granted < length):
+                budget.settle(owner_id, granted, 0)
+                return daily_limit_reached()
+
+            def finish(sent):
+                budget.settle(owner_id, granted, sent)
+                deliveries.release(owner_id)
+
+            body = UpstreamBody(upstream, finish, limit=granted)
+            response = Response(body, status=upstream.status, mimetype=media_type(upstream), direct_passthrough=True)
+            response.call_on_close(body.close)
+            for header in ("Content-Length", "Content-Range", "Accept-Ranges"):
+                if upstream.headers.get(header):
+                    response.headers[header] = upstream.headers[header]
+            handed_off = True
+            return response
+        finally:
+            if not handed_off:
+                if body is not None:
+                    body.close()
+                else:
+                    if upstream is not None:
+                        upstream.close()
+                    deliveries.release(owner_id)
 
     @app.post("/v1/clips")
     def start_clip():
@@ -650,12 +717,13 @@ def create_app(
             return {"error": "This clip is not ready or has expired."}, 404
         if media is False:
             return {"error": "This clip is already being downloaded."}, 409
-        if not deliveries.acquire():
+        owner_id = g.user["id"]
+        if not deliveries.acquire(owner_id):
             media[0].close()
             return {"code": "delivery_busy", "error": "The VOD server is busy delivering clips. Try again shortly."}, 503
         stream, size = media
         response = Response(stream, mimetype="video/mp4")
-        response.call_on_close(deliveries.release)
+        response.call_on_close(lambda: deliveries.release(owner_id))
         response.content_length = size
         return response
 

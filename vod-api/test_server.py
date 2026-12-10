@@ -1,14 +1,16 @@
 import tempfile
 import unittest
+import http.client
 import urllib.error
 import urllib.parse
 from email.message import Message
 from pathlib import Path
+from threading import Event, Thread
 
 from auth import GoogleOAuthClient, OAuthError, is_allowed_return_to
 from channels import Archive, Snapshot
 from server import RateLimiter, create_app, parse_vod_url
-from streams import StreamFailure
+from streams import GRANT_TTL, StreamFailure
 
 ORIGIN = "https://kenycode16.github.io"
 RETURN_TO = f"{ORIGIN}/clipper/app/"
@@ -333,17 +335,21 @@ class AuthTests(unittest.TestCase):
 
 
 class FakeUpstream:
-    def __init__(self, url, content_type, body, status=200):
+    def __init__(self, url, content_type, body, status=200, sized=True, truncated=False):
         self.url = url
         self.status = status
         self.headers = Message()
         self.headers["Content-Type"] = content_type
-        self.headers["Content-Length"] = str(len(body))
+        if sized:
+            self.headers["Content-Length"] = str(len(body))
         self.body = body
         self.offset = 0
         self.closed = False
+        self.truncated = truncated
 
     def read(self, size=-1):
+        if self.truncated:
+            raise http.client.IncompleteRead(self.body[:10], len(self.body))
         size = len(self.body) - self.offset if size < 0 else size
         chunk = self.body[self.offset:self.offset + size]
         self.offset += len(chunk)
@@ -372,6 +378,9 @@ class StreamTests(unittest.TestCase):
         self.now = 1_700_000_000
         self.resolved = []
         self.fetched = []
+        self.unsized = set()
+        self.truncated = set()
+        self.resolve_hook = None
         self.upstream = {
             PREVIEW: ("application/vnd.apple.mpegurl", PLAYLIST.encode()),
             "https://cdn.example/vod/480p30/init-0.mp4": ("video/mp4", b"init"),
@@ -385,12 +394,13 @@ class StreamTests(unittest.TestCase):
                 "VOD_ALLOWED_ORIGINS": ORIGIN,
                 "VOD_USER_DAILY_IMPORTS": 2,
                 "VOD_USER_DAILY_BYTES": 256 * 1024,
-                "VOD_MAX_DELIVERIES": 1,
+                "VOD_MAX_DELIVERIES": 3,
+                "VOD_USER_MAX_DELIVERIES": 2,
             },
             oauth_client=FakeGoogleOAuth(),
             clock=lambda: self.now,
             chat_replay=lambda url, anchors: {"available": url == TWITCH_URL and anchors == [60], "spikes": []},
-            stream_resolver=self.resolve,
+            stream_resolver=lambda url: (self.resolve_hook or self.resolve)(url),
             upstream_opener=self.open_upstream,
         )
         self.client = self.app.test_client()
@@ -415,7 +425,7 @@ class StreamTests(unittest.TestCase):
         self.fetched.append((url, byte_range))
         if url not in self.upstream:
             raise urllib.error.HTTPError(url, 403, "Forbidden", Message(), None)
-        return FakeUpstream(url, *self.upstream[url])
+        return FakeUpstream(url, *self.upstream[url], sized=url not in self.unsized, truncated=url in self.truncated)
 
     def post(self, url=TWITCH_URL, headers=None):
         return self.open(url, headers)
@@ -480,19 +490,41 @@ class StreamTests(unittest.TestCase):
                          {"clipper.db", "stream"})
         self.assertFalse((self.work_dir / "jobs").exists() and any((self.work_dir / "jobs").iterdir()))
 
-    def test_proxy_grants_are_signed_scoped_and_expire(self):
+    def segment_paths(self, proxy, headers=None):
+        playlist = self.client.get(proxy, headers=headers or {})
+        self.assertEqual(playlist.status_code, 200, playlist.data)
+        lines = playlist.get_data(as_text=True).splitlines()
+        return ["/v1/hls/" + line[3:] for line in lines if not line.startswith("#")], lines
+
+    def test_proxy_grants_are_exact_session_bound_and_inherit_expiry(self):
         proxy = self.open().json["preview"]["proxy"]
         token, name = proxy.removeprefix("/v1/hls/").split("/")
         body, _, mac = token.partition(".")
         forged = body[:-2] + ("AA" if body[-2:] != "AA" else "BB")
         self.assertEqual(self.client.get(f"/v1/hls/{forged}.{mac}/{name}").status_code, 404)
         self.assertEqual(self.client.get(f"/v1/hls/{token}/..").status_code, 404)
-        self.assertEqual(self.client.get(f"/v1/hls/{token}/%2e%2e%2fsecret").status_code, 404)
-        missing = self.client.get(f"/v1/hls/{token}/missing.mp4")
-        self.assertEqual(missing.status_code, 404)
-        self.assertEqual(self.fetched[-1][0], "https://cdn.example/vod/480p30/missing.mp4")
-        self.now += 12 * 60 * 60 + 1
+        segments, _ = self.segment_paths(proxy)
+        fetched = len(self.fetched)
+        segment_token = segments[0].split("/")[3]
+        for sibling in (f"/v1/hls/{token}/0.mp4", f"/v1/hls/{segment_token}/1.mp4", f"/v1/hls/{token}/missing.mp4"):
+            with self.subTest(sibling=sibling):
+                self.assertEqual(self.client.get(sibling).status_code, 404)
+        self.assertEqual(len(self.fetched), fetched)
+        media = self.client.get(segments[0])
+        self.assertEqual(media.status_code, 200)
+        media.close()
+        self.now += GRANT_TTL - 60
+        self.assertEqual(self.client.get(segments[0]).status_code, 200)
+        self.now += 61
+        self.assertEqual(self.client.get(segments[0]).status_code, 404)
         self.assertEqual(self.client.get(proxy).status_code, 404)
+
+    def test_signing_out_revokes_proxy_links(self):
+        proxy = self.open().json["preview"]["proxy"]
+        segments, _ = self.segment_paths(proxy)
+        self.assertEqual(self.client.post("/v1/auth/logout", headers=self.alice_headers).status_code, 204)
+        self.assertEqual(self.client.get(proxy).status_code, 404)
+        self.assertEqual(self.client.get(segments[0]).status_code, 404)
 
     def test_daily_limits_reopen_from_library_and_isolation(self):
         first = self.open().json["id"]
@@ -509,20 +541,83 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(failed.status_code, 502)
         self.assertEqual(self.client.get("/v1/auth/me", headers=self.bob_headers).json["usage"]["daily_imports_used"], 0)
 
-    def test_byte_limit_and_busy_proxy_slots(self):
+    def test_bytes_are_metered_when_sent_even_for_old_library_items(self):
+        first = self.open().json["id"]
+        self.now += 2 * 24 * 60 * 60
+        usage = self.client.get("/v1/auth/me", headers=self.alice_headers).json["usage"]
+        self.assertEqual((usage["daily_imports_used"], usage["daily_bytes_used"]), (0, 0))
+        proxy = self.open(import_id=first).json["preview"]["proxy"]
+        segments, _ = self.segment_paths(proxy)
+        segment = self.client.get(segments[0])
+        self.assertEqual(len(segment.data), 1200)
+        segment.close()
+        usage = self.client.get("/v1/auth/me", headers=self.alice_headers).json["usage"]
+        self.assertEqual(usage["daily_bytes_used"], len(PLAYLIST) + 1200)
+        self.upstream["https://cdn.example/vod/480p30/0.mp4"] = ("video/mp4", b"x" * 300 * 1024)
+        over = self.client.get(segments[0])
+        self.assertEqual(over.status_code, 429)
+        self.assertEqual(self.client.get("/v1/auth/me", headers=self.alice_headers).json["usage"]["daily_bytes_used"],
+                         len(PLAYLIST) + 1200)
+        self.unsized.add("https://cdn.example/vod/480p30/0.mp4")
+        capped = self.client.get(segments[0])
+        self.assertEqual(capped.status_code, 200)
+        self.assertEqual(len(capped.data), 256 * 1024 - len(PLAYLIST) - 1200)
+        capped.close()
+        self.assertEqual(self.client.get("/v1/auth/me", headers=self.alice_headers).json["usage"]["daily_bytes_used"],
+                         256 * 1024)
+        self.assertEqual(self.client.get(segments[0]).status_code, 429)
+        reopened = self.open(import_id=first)
+        self.assertEqual(reopened.status_code, 429)
+        self.assertIn("streaming limit", reopened.json["error"])
+
+    def test_busy_slots_are_bounded_per_account_and_released_on_truncated_playlists(self):
         proxy = self.open().json["preview"]["proxy"]
-        base = proxy.rsplit("/", 1)[0]
-        held = self.client.get(f"{base}/0.mp4")
-        busy = self.client.get(proxy)
+        bob_proxy = self.open(headers=self.bob_headers).json["preview"]["proxy"]
+        segments, _ = self.segment_paths(proxy)
+        held = [self.client.get(segments[0]), self.client.get(segments[1])]
+        busy = self.client.get(segments[0])
         self.assertEqual(busy.status_code, 503)
         self.assertEqual(busy.json["code"], "delivery_busy")
-        held.close()
+        self.assertEqual(self.client.get(bob_proxy).status_code, 200)
+        for response in held:
+            response.close()
+        self.truncated.add(PREVIEW)
+        for _ in range(4):
+            self.assertEqual(self.client.get(proxy).status_code, 502)
+        self.truncated.clear()
         self.assertEqual(self.client.get(proxy).status_code, 200)
-        self.upstream["https://cdn.example/vod/480p30/big.mp4"] = ("video/mp4", b"x" * 300 * 1024)
-        big = self.client.get(f"{base}/big.mp4")
-        self.assertEqual(len(big.data), 300 * 1024)
-        big.close()
-        self.assertEqual(self.client.get(proxy).status_code, 429)
+        self.assertEqual(self.client.get("/healthz").status_code, 200)
+
+    def test_vod_resolution_is_one_at_a_time_per_account(self):
+        started, release = Event(), Event()
+        resolve = self.resolve
+
+        def slow(url):
+            started.set()
+            release.wait(5)
+            return resolve(url)
+
+        self.resolve_hook = slow
+        results = []
+        worker = Thread(target=lambda: results.append(self.open().status_code))
+        worker.start()
+        self.assertTrue(started.wait(5))
+        self.resolve_hook = None
+        second = self.open(f"https://kick.com/xqc/videos/{KICK_ID}")
+        self.assertEqual((second.status_code, second.json["code"]), (429, "resolve_busy"))
+        self.assertEqual(self.open(headers=self.bob_headers).status_code, 201)
+        release.set()
+        worker.join(5)
+        self.assertEqual(results, [201])
+        self.assertEqual(self.open(f"https://kick.com/xqc/videos/{KICK_ID}").status_code, 201)
+
+    def test_legacy_full_imports_are_removed_on_start(self):
+        legacy = self.work_dir / "jobs" / "old"
+        legacy.mkdir(parents=True)
+        (legacy / "vod.mp4").write_bytes(b"x" * 1024)
+        create_app({"TESTING": True, "VOD_WORK_DIR": str(self.work_dir), "VOD_CHANNEL_POLL_INTERVAL": 0},
+                   oauth_client=FakeGoogleOAuth())
+        self.assertFalse((self.work_dir / "jobs").exists())
 
     def test_automatic_imports_register_without_downloading_and_open_as_streams(self):
         watcher = self.app.extensions["channel_watcher"]

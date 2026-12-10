@@ -193,3 +193,32 @@ test("maps a clip and its timed captions into the fetched window", () => {
   assert.equal(vodSourceUrl({ url: "https://www.twitch.tv/videos/12345" }), twitch);
   assert.equal(vodSourceUrl({ url: "https://example.com/video.mp4" }), null);
 });
+
+test("keeps the mount path of a custom VOD server in proxy links", async () => {
+  const mounted = "https://vod.example/clipper";
+  const stream = await openVodStream(parseVodLink(twitch), mounted, "k", {
+    signal: new AbortController().signal, probe: async () => false, fetcher: async () => streamReply(),
+  });
+  assert.equal(stream.playlistUrl, `${mounted}${proxy}`);
+});
+
+test("waits for a free delivery slot instead of discarding a ready clip", async () => {
+  const calls = [];
+  const busy = () => Response.json({ code: "delivery_busy", error: "busy" }, { status: 503 });
+  const responses = [
+    Response.json({ id }, { status: 202 }), Response.json({ state: "ready", offset: 0, width: 1920, height: 1080, fps: 60 }),
+    busy(), busy(), new Response("clip", { headers: { "Content-Type": "video/mp4" } }), new Response(null, { status: 204 }),
+  ];
+  const result = await fetchClipWindow(twitch, { start: 1, end: 5 }, api, "k", {
+    signal: new AbortController().signal, pollInterval: 0,
+    fetcher: async (url, options) => {
+      calls.push([url.slice(api.length), options.method || "GET"]);
+      return responses.shift();
+    },
+  });
+  assert.equal(await result.file.text(), "clip");
+  assert.deepEqual(calls.map(([url, method]) => `${method} ${url.replace(id, "id")}`), [
+    "POST /v1/clips", "GET /v1/clips/id", "GET /v1/clips/id/video", "GET /v1/clips/id/video", "GET /v1/clips/id/video",
+    "DELETE /v1/clips/id",
+  ]);
+});

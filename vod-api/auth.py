@@ -21,6 +21,7 @@ MAX_OAUTH_STATES = 500
 HANDOFF_TTL = 60
 SESSION_TTL = 30 * 24 * 60 * 60
 USAGE_WINDOW_SECONDS = 24 * 60 * 60
+TRANSFER_RETENTION = 8 * 24 * 60 * 60
 
 
 class OAuthError(Exception):
@@ -223,6 +224,12 @@ class AccountStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_import_usage_user_created
                     ON import_usage (user_id, created_at);
+                CREATE TABLE IF NOT EXISTS transfer_usage (
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    minute INTEGER NOT NULL,
+                    bytes INTEGER NOT NULL,
+                    PRIMARY KEY (user_id, minute)
+                );
                 CREATE TABLE IF NOT EXISTS linked_channels (
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -472,12 +479,24 @@ class AccountStore:
                 (now, "The server restarted before this VOD finished importing."),
             )
 
-    def add_import_bytes(self, job_id, size):
+    def add_transfer_bytes(self, user_id, size):
+        """Meters proxied stream bytes by when they were sent, independent of library rows."""
+        now = self._now()
         with self.lock, self._connect() as conn:
             conn.execute(
-                "UPDATE import_usage SET bytes_size = bytes_size + ?, updated_at = ? WHERE id = ?",
-                (int(size), self._now(), job_id),
+                "INSERT INTO transfer_usage (user_id, minute, bytes) VALUES (?, ?, ?) "
+                "ON CONFLICT (user_id, minute) DO UPDATE SET bytes = bytes + excluded.bytes",
+                (user_id, now - now % 60, int(size)),
             )
+            conn.execute("DELETE FROM transfer_usage WHERE user_id = ? AND minute < ?", (user_id, now - TRANSFER_RETENTION))
+
+    def session_active(self, token_hash, user_id):
+        with self.lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ?",
+                (token_hash, user_id, self._now()),
+            ).fetchone()
+        return row is not None
 
     def get_user_import(self, user_id, job_id):
         with self.lock, self._connect() as conn:
@@ -511,9 +530,15 @@ class AccountStore:
                 """,
                 (user_id, since),
             ).fetchone()
+            transfers = conn.execute(
+                "SELECT COALESCE(SUM(bytes), 0) AS bytes_used, MIN(minute) AS oldest FROM transfer_usage "
+                "WHERE user_id = ? AND minute > ?",
+                (user_id, since - 60),
+            ).fetchone()
         imports_used = int(row["imports_used"]) if row else 0
-        bytes_used = int(row["bytes_used"]) if row else 0
-        oldest = row["oldest_created_at"] if row else None
+        bytes_used = (int(row["bytes_used"]) if row else 0) + int(transfers["bytes_used"])
+        oldest = min((t for t in (row["oldest_created_at"] if row else None, transfers["oldest"]) if t is not None),
+                     default=None)
         resets_at = int(oldest) + window_seconds if oldest is not None else None
         return {
             "daily_imports_used": imports_used,

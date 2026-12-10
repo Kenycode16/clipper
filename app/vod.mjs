@@ -1,4 +1,5 @@
 const vodPattern = /^https?:\/\/(?:www\.)?(?:twitch\.tv\/videos\/([0-9]{1,20})|kick\.com\/([a-z0-9_-]{1,64})\/videos\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))\/?(?:[?#][^\s]*)?$/i;
+const MAX_BUSY_RETRIES = 60;
 
 export function parseVodLink(value) {
   const match = vodPattern.exec(value.trim());
@@ -63,6 +64,7 @@ function apiRequester(key, fetcher, signal) {
 
 function hlsUrl(value, api) {
   if (typeof value !== "string") return null;
+  if (value.startsWith("/v1/hls/")) return `${api}${value}`;
   let url;
   try {
     url = new URL(value, `${api}/`);
@@ -177,7 +179,16 @@ export async function fetchClipWindow(vodUrl, clip, api, key, {
       throw new Error("The import server returned invalid clip details.");
     }
     onStage("downloading");
-    const response = await request(`${job}/video`);
+    let response;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        response = await request(`${job}/video`);
+        break;
+      } catch (error) {
+        if (error.code !== "delivery_busy" || attempt >= MAX_BUSY_RETRIES) throw error;
+        await waitToPoll(pollInterval, signal);
+      }
+    }
     if (response.headers.get("Content-Type") !== "video/mp4") throw new Error("The import server didn’t return an MP4.");
     const blob = await response.blob();
     if (!blob.size) throw new Error("The import server returned an empty clip.");
