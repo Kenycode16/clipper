@@ -704,7 +704,7 @@ def create_app(
                 except StreamFailure as exc:
                     return {"error": str(exc)}, 502
                 if request.method == "HEAD":
-                    return Response(mimetype=PLAYLIST_TYPE)
+                    return Response(playlist, mimetype=PLAYLIST_TYPE)
                 if not budget.charge(owner_id, len(playlist)):
                     return daily_limit_reached()
                 return Response(playlist, mimetype=PLAYLIST_TYPE)

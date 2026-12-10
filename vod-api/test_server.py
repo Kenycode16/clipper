@@ -652,6 +652,7 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(head.data, b"")
         self.assertEqual(self.client.get("/v1/auth/me", headers=self.alice_headers).json["usage"]["daily_bytes_used"], 0)
         self.assert_released()
+        self.assertEqual(head.content_length, len(self.client.get(proxy).data))
 
     def test_busy_slots_are_bounded_per_account_and_released_on_truncated_playlists(self):
         proxy = self.open().json["preview"]["proxy"]
