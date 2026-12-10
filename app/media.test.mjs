@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { drawFrame, framingAxis, resolveVideoDuration, splitFrame } from "./media.mjs";
+import { drawFrame, framingAxis, panRegion, resolveVideoDuration, splitFrame, splitPanes } from "./media.mjs";
 
 function render(sourceWidth, sourceHeight, clip, currentTime = 0) {
   const calls = [];
@@ -24,6 +24,26 @@ test("framing moves along the cropped axis and leaves exact aspect sources alone
   assert.deepEqual(render(1440, 1280, { crop: 100 }), [["image", -720, 0, 1440, 1280]]);
   assert.deepEqual(render(720, 1600, { crop: 75 }), [["image", 0, -240, 720, 1600]]);
   assert.deepEqual(render(360, 640, { crop: 0 }), [["image", 0, 0, 720, 1280]]);
+});
+
+test("single crop zooms and can be dragged along both axes without exposing empty canvas", () => {
+  const canvas = { width: 720, height: 1280 };
+  const initial = { zoom: 200, x: 50, y: 50 };
+  const single = panRegion(canvas, 360, 640, initial, 180, -320);
+  assert.deepEqual(single, { zoom: 200, x: 25, y: 75 });
+  assert.deepEqual(render(360, 640, { single }), [["image", -180, -960, 1440, 2560]]);
+  assert.deepEqual(panRegion(canvas, 360, 640, initial, 900, -1600), { zoom: 200, x: 0, y: 100 });
+  assert.deepEqual(panRegion(canvas, 360, 640, { ...initial, zoom: 100 }, 180, -320), { ...initial, zoom: 100 });
+});
+
+test("dragging the facecam uses that pane's overflow rather than the full portrait canvas", () => {
+  const canvas = { width: 1080, height: 1920 };
+  const { facecam: pane } = splitPanes(canvas);
+  const facecam = panRegion(pane, 1080, 640, { zoom: 200, x: 50, y: 50 }, 270, -160);
+  const gameplay = { zoom: 100, x: 50, y: 50 };
+  const [top, bottom] = splitFrame(canvas, 1080, 640, { facecam, gameplay });
+  assert.deepEqual(top.source, [135, 240, 540, 320]);
+  assert.deepEqual(bottom, splitFrame(canvas, 1080, 640, { facecam: gameplay, gameplay })[1]);
 });
 
 test("caption wraps words and keeps boxed or outlined text inside the crop", () => {
@@ -54,6 +74,18 @@ test("draws the active timed caption in RTL without drawing manual text in gaps"
   video.currentTime = 4;
   drawFrame(canvas, video, clip);
   assert.deepEqual(drawn, [["برشة ça va", "rtl"]]);
+});
+
+test("positions captions in portrait coordinates and keeps their full bounds on-screen", () => {
+  const clip = { caption: "Hello", captionStyle: "box", captionPosition: { x: 70, y: 30 } };
+  assert.deepEqual(render(720, 1280, clip).find(([type]) => type === "text"), ["text", "Hello", 504, 384]);
+  const timed = { ...clip, captionCues: [{ start: 1, end: 2, text: "Timed" }] };
+  assert.deepEqual(render(720, 1280, timed, 1).find(([type]) => type === "text"), ["text", "Timed", 504, 384]);
+  const pinned = { ...clip, caption: "Hello\nAgain", captionPosition: { x: 100, y: 0 } };
+  const [, left, top, width, height] = render(720, 1280, pinned).find(([type]) => type === "box");
+  assert.equal(top, 0);
+  assert.equal(left + width, 720);
+  assert.ok(height > 41);
 });
 
 test("Latin words on a wrapped Arabic caption line keep the paragraph's RTL direction", () => {

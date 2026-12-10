@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readPreferredAudioTrack } from "./audio-track.mjs";
-import { captionManifest, captionTimeline, encodeArgs, primaryAudioIndex } from "./export.mjs";
+import { captionManifest, captionTimeline, encodeArgs, exportClip, primaryAudioIndex } from "./export.mjs";
 import { toI420 } from "./video-pixels.mjs";
 
 const clip = { start: 2.5, end: 8, crop: 75 };
@@ -48,6 +48,48 @@ test("exports a trimmed vertical H.264/AAC MP4 with faststart", () => {
     "-ar": "48000", "-movflags": "+faststart",
   })) assert.equal(option(args, key), expected);
   assert.equal(args.at(-1), "/clip.mp4");
+});
+
+test("compatibility export applies single crop zoom and both saved pan axes", () => {
+  const reframed = { ...clip, single: { zoom: 200, x: 25, y: 75 } };
+  const crop = "crop=max(1\\,min(iw\\,ih*9/(16*sar))*0.5):max(1\\,min(ih\\,iw*sar*16/9)*0.5):(iw-ow)*0.25:(ih-oh)*0.75:exact=1";
+  assert.ok(option(encodeArgs(reframed, false, 1), "-vf").includes(crop));
+  assert.ok(option(encodeArgs(reframed, true, 1), "-filter_complex").includes(crop));
+});
+
+test("manual and timed caption images are sent to the worker at the saved position", async t => {
+  const original = { document: globalThis.document, Worker: globalThis.Worker };
+  t.after(() => {
+    for (const [name, value] of Object.entries(original)) {
+      if (value === undefined) delete globalThis[name];
+      else globalThis[name] = value;
+    }
+  });
+  globalThis.document = {
+    createElement() {
+      const draws = [];
+      const ctx = {
+        measureText: () => ({ width: 100 }),
+        fillText: (...args) => draws.push(args),
+        strokeText() {},
+      };
+      return { getContext: () => ctx, toBlob: callback => callback(new Blob([JSON.stringify(draws)])) };
+    },
+  };
+  const messages = [];
+  globalThis.Worker = class {
+    postMessage(message) {
+      messages.push(message);
+      this.onmessage({ data: { bytes: new Uint8Array([1]) } });
+    }
+    terminate() {}
+  };
+  const positioned = { ...clip, caption: "Manual", captionPosition: { x: 25, y: 40 } };
+  await exportClip(new Blob(), positioned);
+  await exportClip(new Blob(), { ...positioned, captionCues: [{ start: 3, end: 4, text: "Timed" }] });
+  assert.equal(await messages[0].caption.text(), JSON.stringify([["Manual", 270, 768]]));
+  assert.equal(messages[1].caption, null);
+  assert.equal(await messages[1].timedCaptions[0].image.text(), JSON.stringify([["Timed", 270, 768]]));
 });
 
 test("maps the default audio stream ahead of an earlier non-default stream", () => {
