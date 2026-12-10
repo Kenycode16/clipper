@@ -267,7 +267,7 @@ export function bestWindow(weights, from, to, size) {
 }
 
 // Smallest split-pane zoom whose crop fits inside `rect` (source pixels), positioned around the focus point.
-export const MAX_ZOOM = 1600;
+const MAX_ZOOM = 1600;
 const MIN_CAM_SKIN = 0.02;
 
 export function fitRegion(rect, sourceWidth, sourceHeight, pane, focus = {}) {
