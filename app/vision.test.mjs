@@ -75,6 +75,24 @@ test("ignores a bordered box with changing content but no person", () => {
   assert.equal(analyzeFrames(counter, W, H).facecam, null);
 });
 
+test("finds a facecam that has a bordered nameplate inside it", () => {
+  const cam = { x: 8, y: 70, width: 72, height: 66 };
+  const hud = { x: 14, y: 118, width: 60, height: 14 };
+  const plated = Array.from({ length: 10 }, (_, i) => {
+    const pixels = frame(i, { cam });
+    for (let y = hud.y; y < hud.y + hud.height; y++) {
+      for (let x = hud.x; x < hud.x + hud.width; x++) {
+        const border = x < hud.x + 2 || x >= hud.x + hud.width - 2 || y < hud.y + 2 || y >= hud.y + hud.height - 2;
+        pixels.set(border ? [255, 255, 255, 255] : [20, 20, 30, 255], (y * W + x) * 4);
+      }
+    }
+    return pixels;
+  });
+  const { facecam } = analyzeFrames(plated, W, H);
+  assert.equal(facecam?.method, "border");
+  assert.ok(facecam.rect.height * H > 50, "the whole camera, not the nameplate");
+});
+
 test("fitRegion keeps a small facecam crop inside the camera", () => {
   const pane = { width: 1080, height: 640 };
   const rect = { x: 1700, y: 40, width: 150, height: 110 };
