@@ -4,8 +4,9 @@ export function canScanInMemory(bytes, seconds) {
   return bytes <= 256 * 1024 ** 2 && seconds <= 30 * 60;
 }
 
-function scanInWorker(file, duration, onProgress, signal) {
+function scanInWorker(file, duration, onProgress, signal, range) {
   return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
     const worker = new Worker(new URL("./scan-worker.mjs", import.meta.url), { type: "module" });
     const abort = () => finish(reject, signal.reason);
     function finish(callback, value) {
@@ -20,8 +21,34 @@ function scanInWorker(file, duration, onProgress, signal) {
       else if (levels) finish(resolve, levels);
       else onProgress(percent);
     };
-    worker.postMessage({ file, duration });
+    try {
+      worker.postMessage({ file, duration, range });
+    } catch (error) {
+      finish(reject, error);
+    }
   });
+}
+
+async function scanInSegments(file, duration, onProgress, signal, count) {
+  const group = new AbortController();
+  const runSignal = AbortSignal.any([group.signal, signal]);
+  const progress = Array(count).fill(0);
+  try {
+    const levels = await Promise.all(progress.map((_, i) => {
+      const start = Math.floor(duration * i / count);
+      const end = i + 1 === count ? Infinity : Math.floor(duration * (i + 1) / count);
+      return scanInWorker(file, duration, percent => {
+        progress[i] = percent;
+        onProgress(Math.floor(progress.reduce((sum, current) => sum + current) / count));
+      }, runSignal, { start, end }).then(result => {
+        progress[i] = 100;
+        return result;
+      });
+    }));
+    return levels.flat();
+  } finally {
+    group.abort();
+  }
 }
 
 async function waitForAbortable(operation, signal) {
@@ -42,6 +69,15 @@ async function waitForAbortable(operation, signal) {
 
 export async function scanAudio(file, duration, onProgress, signal) {
   signal.throwIfAborted();
+  const count = Math.min(4, globalThis.navigator?.hardwareConcurrency ?? 1);
+  if (count >= 2 && duration >= 60 && Number.isFinite(duration) && file.type === "video/mp4") {
+    try {
+      return await scanInSegments(file, duration, onProgress, signal, count);
+    } catch {
+      signal.throwIfAborted();
+      onProgress(0);
+    }
+  }
   try {
     return await scanInWorker(file, duration, onProgress, signal);
   } catch (error) {
