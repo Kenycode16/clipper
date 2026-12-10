@@ -41,6 +41,17 @@ function waitToPoll(ms, signal) {
 export async function importVod(vod, api, key, {
   signal, onStage, fetcher = fetch, pollInterval,
 }) {
+  return receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval });
+}
+
+export async function openImportedVod(vod, api, key, {
+  signal, onStage, fetcher = fetch, pollInterval,
+}) {
+  if (!/^[0-9a-f]{32}$/.test(vod?.id)) throw new Error("The import server returned an invalid job.");
+  return receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval, existingJob: vod.id });
+}
+
+async function receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval, existingJob }) {
   const imports = `${api}/v1/imports`;
   const headers = { Authorization: `Bearer ${key}` };
   const options = { headers, credentials: "omit", redirect: "error" };
@@ -66,33 +77,37 @@ export async function importVod(vod, api, key, {
   }
   signal.addEventListener("abort", showCanceled, { once: true });
   try {
-    onStage("starting");
     signal.throwIfAborted();
-    const created = await request(imports, {
-      // Keep the receipt readable so a canceled import can still release its server job.
-      signal: undefined,
-      method: "POST", headers: { ...headers, "Content-Type": "application/json" },
-      body: JSON.stringify({ url: vod.url }),
-    });
-    const receipt = await created.json();
-    if (!/^[0-9a-f]{32}$/.test(receipt?.id)) throw new Error("The import server returned an invalid job.");
-    job = `${imports}/${receipt.id}`;
-    signal.throwIfAborted();
-    onStage("fetching");
-    let received = 0;
-    let polls = 0;
-    while (true) {
-      const status = await (await request(job)).json();
+    if (existingJob) {
+      job = `${imports}/${existingJob}`;
+    } else {
+      onStage("starting");
+      const created = await request(imports, {
+        // Keep the receipt readable so a canceled import can still release its server job.
+        signal: undefined,
+        method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ url: vod.url }),
+      });
+      const receipt = await created.json();
+      if (!/^[0-9a-f]{32}$/.test(receipt?.id)) throw new Error("The import server returned an invalid job.");
+      job = `${imports}/${receipt.id}`;
       signal.throwIfAborted();
-      if (status.state === "ready") break;
-      if (status.state === "failed") throw new Error(status.error || "The import server couldn’t fetch this VOD.");
-      if (status.state !== "fetching") throw new Error("The import server returned an unknown job status.");
-      const receivedMiB = Math.floor(status.received_bytes / 1024 ** 2);
-      if (receivedMiB > received) {
-        received = receivedMiB;
-        onStage("fetching", received);
+      onStage("fetching");
+      let received = 0;
+      let polls = 0;
+      while (true) {
+        const status = await (await request(job)).json();
+        signal.throwIfAborted();
+        if (status.state === "ready") break;
+        if (status.state === "failed") throw new Error(status.error || "The import server couldn’t fetch this VOD.");
+        if (status.state !== "fetching") throw new Error("The import server returned an unknown job status.");
+        const receivedMiB = Math.floor(status.received_bytes / 1024 ** 2);
+        if (receivedMiB > received) {
+          received = receivedMiB;
+          onStage("fetching", received);
+        }
+        await waitToPoll(pollInterval ?? initialPollDelays[polls++] ?? 2000, signal);
       }
-      await waitToPoll(pollInterval ?? initialPollDelays[polls++] ?? 2000, signal);
     }
 
     let response;
@@ -103,7 +118,7 @@ export async function importVod(vod, api, key, {
       } catch (error) {
         if (error.status !== 503 || error.code !== "delivery_busy") throw error;
         onStage("waitingForDelivery");
-        await waitToPoll(pollInterval, signal);
+        await waitToPoll(pollInterval ?? 2000, signal);
       }
     }
     onStage("downloading");
@@ -117,6 +132,6 @@ export async function importVod(vod, api, key, {
     return new File([blob], vod.filename, { type: "video/mp4" });
   } finally {
     signal.removeEventListener("abort", showCanceled);
-    if (job) void fetcher(job, { ...options, method: "DELETE", keepalive: true }).catch(() => {});
+    if (job && !existingJob) void fetcher(job, { ...options, method: "DELETE", keepalive: true }).catch(() => {});
   }
 }

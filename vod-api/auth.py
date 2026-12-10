@@ -223,6 +223,30 @@ class AccountStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_import_usage_user_created
                     ON import_usage (user_id, created_at);
+                CREATE TABLE IF NOT EXISTS linked_channels (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    platform TEXT NOT NULL,
+                    handle TEXT NOT NULL,
+                    linked_at INTEGER NOT NULL,
+                    last_checked_at INTEGER,
+                    initialized INTEGER NOT NULL DEFAULT 0,
+                    initial_broadcast TEXT,
+                    live_broadcast TEXT,
+                    check_error TEXT,
+                    UNIQUE(user_id, platform, handle)
+                );
+                CREATE TABLE IF NOT EXISTS channel_archives (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel_id TEXT NOT NULL REFERENCES linked_channels(id) ON DELETE CASCADE,
+                    vod_id TEXT NOT NULL,
+                    vod_url TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    job_id TEXT REFERENCES import_usage(id),
+                    error TEXT,
+                    UNIQUE(channel_id, vod_id)
+                );
                 """
             )
             for table in ("oauth_states", "auth_handoffs"):
@@ -230,6 +254,11 @@ class AccountStore:
                 if "client_nonce_hash" not in cols:
                     conn.execute(f"DELETE FROM {table}")
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN client_nonce_hash TEXT NOT NULL DEFAULT ''")
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(import_usage)")}
+            if "auto_title" not in cols:
+                conn.execute("ALTER TABLE import_usage ADD COLUMN auto_title TEXT")
+            if "error" not in cols:
+                conn.execute("ALTER TABLE import_usage ADD COLUMN error TEXT")
 
     def _now(self):
         return int(self.clock())
@@ -397,18 +426,24 @@ class AccountStore:
             cursor = conn.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_secret(token),))
             return cursor.rowcount > 0
 
-    def record_import_start(self, job_id, user_id, vod_url, filename):
+    def record_import_start(self, job_id, user_id, vod_url, filename, archive_id=None):
         now = self._now()
         with self.lock, self._connect() as conn:
+            archive = conn.execute("SELECT title FROM channel_archives WHERE id = ?", (archive_id,)).fetchone()
             conn.execute(
                 """
-                INSERT INTO import_usage (id, user_id, vod_url, filename, status, bytes_size, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'fetching', 0, ?, ?)
+                INSERT INTO import_usage
+                    (id, user_id, vod_url, filename, status, bytes_size, created_at, updated_at, auto_title)
+                VALUES (?, ?, ?, ?, 'fetching', 0, ?, ?, ?)
                 """,
-                (job_id, user_id, vod_url, filename, now, now),
+                (job_id, user_id, vod_url, filename, now, now, archive["title"] if archive else None),
             )
+            if archive:
+                conn.execute(
+                    "UPDATE channel_archives SET status = 'started', job_id = ? WHERE id = ?", (job_id, archive_id),
+                )
 
-    def record_import_update(self, job_id, status, bytes_size=None):
+    def record_import_update(self, job_id, status, bytes_size=None, error=None):
         now = self._now()
         with self.lock, self._connect() as conn:
             if bytes_size is None:
@@ -418,8 +453,8 @@ class AccountStore:
                 )
             else:
                 conn.execute(
-                    "UPDATE import_usage SET status = ?, bytes_size = ?, updated_at = ? WHERE id = ?",
-                    (status, int(bytes_size), now, job_id),
+                    "UPDATE import_usage SET status = ?, bytes_size = ?, updated_at = ?, error = ? WHERE id = ?",
+                    (status, int(bytes_size), now, error, job_id),
                 )
 
     def fail_interrupted_imports(self, sizes):
@@ -431,9 +466,16 @@ class AccountStore:
                 ((size, job_id) for job_id, size in sizes.items()),
             )
             conn.execute(
-                "UPDATE import_usage SET status = 'failed', updated_at = ? WHERE status = 'fetching'",
-                (now,),
+                "UPDATE import_usage SET status = 'failed', updated_at = ?, error = ? WHERE status = 'fetching'",
+                (now, "The server restarted before this VOD finished importing."),
             )
+
+    def ready_auto_imports(self):
+        with self.lock, self._connect() as conn:
+            return conn.execute(
+                "SELECT id, user_id, vod_url, filename, updated_at FROM import_usage "
+                "WHERE status = 'ready' AND auto_title IS NOT NULL",
+            ).fetchall()
 
     def get_usage(
         self,
@@ -478,12 +520,120 @@ class AccountStore:
         with self.lock, self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, vod_url, filename, status, bytes_size, created_at, updated_at
+                SELECT id, vod_url, filename, status, bytes_size, created_at, updated_at, auto_title, error
                 FROM import_usage
                 WHERE user_id = ?
-                ORDER BY created_at DESC
+                ORDER BY status = 'ready' AND auto_title IS NOT NULL DESC, created_at DESC
                 LIMIT ?
                 """,
                 (user_id, limit),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def link_channel(self, user_id, platform, handle, limit):
+        with self.lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id FROM linked_channels WHERE user_id = ? AND platform = ? AND handle = ?",
+                (user_id, platform, handle),
+            ).fetchone()
+            if row:
+                return row["id"], False
+            count = conn.execute("SELECT COUNT(*) FROM linked_channels WHERE user_id = ?", (user_id,)).fetchone()[0]
+            if count >= limit:
+                return None, False
+            channel_id = uuid4().hex
+            conn.execute(
+                "INSERT INTO linked_channels (id, user_id, platform, handle, linked_at) VALUES (?, ?, ?, ?, ?)",
+                (channel_id, user_id, platform, handle, self._now()),
+            )
+            return channel_id, True
+
+    def unlink_channel(self, user_id, channel_id):
+        with self.lock, self._connect() as conn:
+            return conn.execute("DELETE FROM linked_channels WHERE user_id = ? AND id = ?", (
+                user_id, channel_id,
+            )).rowcount > 0
+
+    def list_channels(self, user_id):
+        with self.lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.id, c.platform, c.handle, c.last_checked_at, c.check_error,
+                    CASE WHEN NOT c.initialized THEN 'checking'
+                         WHEN c.live_broadcast IS NOT NULL THEN 'live' ELSE 'offline' END AS state,
+                    a.title AS latest_title, a.vod_url AS latest_vod_url,
+                    COALESCE(i.status, a.status) AS latest_status,
+                    COALESCE(i.error, a.error) AS latest_error,
+                    (SELECT prior.vod_url FROM channel_archives prior JOIN import_usage job ON prior.job_id = job.id
+                     WHERE prior.channel_id = c.id AND job.status IN ('ready', 'completed')
+                     ORDER BY prior.id DESC LIMIT 1) AS last_imported_vod_url
+                FROM linked_channels c
+                LEFT JOIN channel_archives a ON a.id = (
+                    SELECT id FROM channel_archives WHERE channel_id = c.id AND status != 'seen'
+                    ORDER BY id DESC LIMIT 1
+                )
+                LEFT JOIN import_usage i ON a.job_id = i.id
+                WHERE c.user_id = ?
+                ORDER BY c.linked_at, c.id
+                """,
+                (user_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def due_channels(self, interval):
+        with self.lock, self._connect() as conn:
+            return conn.execute(
+                "SELECT id, platform, handle FROM linked_channels "
+                "WHERE last_checked_at IS NULL OR last_checked_at <= ? ORDER BY last_checked_at",
+                (self._now() - interval,),
+            ).fetchall()
+
+    def record_channel_check(self, channel_id, snapshot, error):
+        now = self._now()
+        with self.lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            channel = conn.execute("SELECT * FROM linked_channels WHERE id = ?", (channel_id,)).fetchone()
+            if not channel:
+                return
+            if error:
+                conn.execute(
+                    "UPDATE linked_channels SET last_checked_at = ?, check_error = ? WHERE id = ?",
+                    (now, error, channel_id),
+                )
+                return
+            first_check = not channel["initialized"]
+            initial_broadcast = snapshot.live_broadcast if first_check else channel["initial_broadcast"]
+            for archive in sorted(snapshot.archives, key=lambda item: item.started_at):
+                status = "seen" if first_check or (
+                    archive.started_at < channel["linked_at"] and archive.broadcast != initial_broadcast
+                ) else "pending"
+                conn.execute(
+                    "INSERT OR IGNORE INTO channel_archives (channel_id, vod_id, vod_url, title, status) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (channel_id, archive.id, archive.url, archive.title[:250], status),
+                )
+            conn.execute(
+                "UPDATE linked_channels SET last_checked_at = ?, check_error = NULL, initialized = 1, "
+                "live_broadcast = ?, initial_broadcast = ? WHERE id = ?",
+                (now, snapshot.live_broadcast, initial_broadcast, channel_id),
+            )
+
+    def pending_archives(self):
+        with self.lock, self._connect() as conn:
+            return conn.execute(
+                "SELECT a.id, a.vod_id, a.vod_url, c.user_id, c.platform FROM channel_archives a "
+                "JOIN linked_channels c ON a.channel_id = c.id WHERE a.status = 'pending' ORDER BY a.id",
+            ).fetchall()
+
+    def archive_pending(self, archive_id):
+        with self.lock, self._connect() as conn:
+            return conn.execute("SELECT 1 FROM channel_archives WHERE id = ? AND status = 'pending'", (
+                archive_id,
+            )).fetchone() is not None
+
+    def fail_archive(self, archive_id, error):
+        with self.lock, self._connect() as conn:
+            conn.execute("UPDATE channel_archives SET status = 'failed', error = ? WHERE id = ?", (
+                error, archive_id,
+            ))

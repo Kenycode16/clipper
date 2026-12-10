@@ -8,7 +8,7 @@ import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
 import { extractClipAudio, fetchCaptionCatalog, requestCaptions } from "./transcription.mjs";
-import { importVod, normalizeVodApi, parseVodLink } from "./vod.mjs";
+import { importVod, normalizeVodApi, openImportedVod, parseVodLink } from "./vod.mjs";
 import {
   DEFAULT_VOD_API,
   authErrorMessage,
@@ -20,6 +20,7 @@ import {
   parseAuthFragment,
   signOutAccount,
   userInitials,
+  vodAccountRequest,
 } from "./auth.mjs";
 
 const $ = id => document.getElementById(id);
@@ -43,6 +44,7 @@ let authApi = null;
 let currentUser = null;
 let currentUsage = null;
 let captionService;
+let vodLibrary;
 
 function formatTime(seconds) {
   const minutes = Math.floor(seconds / 60);
@@ -62,6 +64,7 @@ function updateControls() {
     $(id).disabled = busy;
   }
   $("vod-cancel").hidden = !vodController;
+  updateVodLibraryControls();
   $("scan").disabled = !ready || (busy && operation !== "scan");
   if (operation === "scan") $("scan").setAttribute("aria-disabled", "true");
   else $("scan").removeAttribute("aria-disabled");
@@ -323,8 +326,153 @@ function renderAccount() {
     $("vod-usage").textContent = "";
   }
   syncCaptionCatalog(signedIn ? authApi : null, signedIn ? authToken : null);
+  syncVodLibrary(signedIn ? authApi : null, signedIn ? authToken : null);
   updateControls();
 }
+
+function updateVodLibraryControls() {
+  const busy = Boolean(operation) || Boolean(vodLibrary?.mutating);
+  for (const control of $("vod-library").querySelectorAll("form input, form select, button")) {
+    control.disabled = busy;
+  }
+}
+
+function vodLibraryRow(label, detail, buttonLabel, action) {
+  const row = document.createElement("li");
+  const text = document.createElement("div");
+  const title = document.createElement("strong");
+  title.textContent = label;
+  const metadata = document.createElement("small");
+  metadata.textContent = detail;
+  text.append(title, metadata);
+  row.append(text);
+  if (action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "button small";
+    button.textContent = buttonLabel;
+    button.setAttribute("aria-label", `${buttonLabel}: ${label}`);
+    button.addEventListener("click", action);
+    row.append(button);
+  }
+  return { row, text };
+}
+
+const automaticStatuses = {
+  pending: "Waiting for an import slot",
+  fetching: "Importing…",
+  ready: "Ready to open",
+  completed: "Server copy expired",
+  failed: "Import failed",
+  canceled: "Canceled",
+};
+
+function renderVodLibrary(channels, imports) {
+  const channelRows = channels.map(channel => {
+    const label = `${channel.platform === "twitch" ? "Twitch" : "Kick"} · ${channel.handle}`;
+    const state = channel.check_error || ({ live: "Live", offline: "Offline", checking: "Checking…" })[channel.state];
+    const checked = channel.last_checked_at
+      ? ` · Checked ${new Date(channel.last_checked_at * 1000).toLocaleString()}` : "";
+    const { row, text } = vodLibraryRow(label, state + checked, "Unlink", () => {
+      void changeVodLibrary(`channels/${channel.id}`, { method: "DELETE" });
+    });
+    if (channel.latest_status) {
+      const latest = document.createElement("small");
+      const status = automaticStatuses[channel.latest_status];
+      latest.textContent = [channel.latest_title, status, channel.latest_error].filter(Boolean).join(" · ");
+      text.append(latest);
+    }
+    const previous = channel.last_imported_vod_url && parseVodLink(channel.last_imported_vod_url);
+    if (previous) {
+      const link = document.createElement("a");
+      link.href = previous.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Last auto-imported VOD";
+      const line = document.createElement("small");
+      line.append(link);
+      text.append(line);
+    }
+    return row;
+  });
+  const importRows = imports.map(item => {
+    const label = item.auto_title || item.filename;
+    const status = [automaticStatuses[item.status], item.error].filter(Boolean).join(" · ");
+    const action = item.status === "ready"
+      ? () => void loadPrivateVod(item, true, $("auto-vod-status")) : null;
+    return vodLibraryRow(label, status, "Open VOD", action).row;
+  });
+  $("channel-list").replaceChildren(...(channelRows.length
+    ? channelRows : [vodLibraryRow("No linked channels", "Link a Twitch or Kick channel to get started.").row]));
+  $("auto-vod-list").replaceChildren(...(importRows.length
+    ? importRows : [vodLibraryRow("No automatic imports yet", "A public VOD will appear here once imported.").row]));
+  updateVodLibraryControls();
+}
+
+function syncVodLibrary(api, token) {
+  if (api && token && vodLibrary?.api === api && vodLibrary.token === token) return;
+  clearInterval(vodLibrary?.timer);
+  vodLibrary = undefined;
+  $("vod-library").hidden = !api || !token;
+  $("channel-list").replaceChildren();
+  $("auto-vod-list").replaceChildren();
+  $("channel-form").reset();
+  $("vod-library-status").textContent = "";
+  $("auto-vod-status").textContent = "";
+  if (!api || !token) return;
+  vodLibrary = { api, token, timer: setInterval(() => {
+    if (!document.hidden && !operation && !vodLibrary?.mutating &&
+        !$("vod-library").contains(document.activeElement)) void refreshVodLibrary();
+  }, 30000) };
+  void refreshVodLibrary();
+}
+
+async function refreshVodLibrary() {
+  const library = vodLibrary;
+  if (!library) return;
+  const sequence = library.sequence = (library.sequence || 0) + 1;
+  try {
+    const [channelData, importData] = await Promise.all(["channels", "imports"].map(path =>
+      vodAccountRequest(library.api, library.token, path)));
+    if (library !== vodLibrary || sequence !== library.sequence) return;
+    renderVodLibrary(channelData.channels, importData.imports.filter(item => item.auto_title != null));
+    $("vod-library-status").textContent = "";
+  } catch (error) {
+    if (library !== vodLibrary || sequence !== library.sequence) return;
+    if (error.status === 401) clearSession();
+    else $("vod-library-status").textContent = error.status === 404
+      ? "Linked channels are not supported by this VOD server." : error.message;
+  }
+}
+
+async function changeVodLibrary(path, options) {
+  const library = vodLibrary;
+  if (!library || operation || library.mutating) return;
+  library.sequence = (library.sequence || 0) + 1;
+  library.mutating = true;
+  updateVodLibraryControls();
+  try {
+    await vodAccountRequest(library.api, library.token, path, options);
+    if (library !== vodLibrary) return;
+    if (options.method === "POST") $("channel-input").value = "";
+    await refreshVodLibrary();
+  } catch (error) {
+    if (library !== vodLibrary) return;
+    if (error.status === 401) clearSession();
+    else $("vod-library-status").textContent = error.message;
+  } finally {
+    library.mutating = false;
+    updateVodLibraryControls();
+  }
+}
+
+$("channel-form").addEventListener("submit", event => {
+  event.preventDefault();
+  void changeVodLibrary("channels", {
+    method: "POST", body: { channel: $("channel-input").value.trim(), platform: $("channel-platform").value },
+  });
+});
+$("vod-refresh").addEventListener("click", () => void refreshVodLibrary());
 
 function syncCaptionCatalog(api, token) {
   if (!api || !token) {
@@ -525,6 +673,14 @@ $("vod-import").addEventListener("submit", async event => {
     return;
   }
   saveCustomVodApi();
+  void loadPrivateVod(vod, false, status);
+});
+
+async function loadPrivateVod(vod, automatic, status) {
+  const api = resolveVodApi();
+  if (operation || !currentUser || !authToken || authApi !== api) return;
+  if (automatic) $("vod-status").textContent = "";
+  else $("auto-vod-status").textContent = "";
   $("file-error").textContent = "";
   video.pause();
   vodController = new AbortController();
@@ -532,7 +688,8 @@ $("vod-import").addEventListener("submit", async event => {
   updateControls();
   let recording;
   try {
-    recording = await importVod(vod, api, authToken, {
+    const receive = automatic ? openImportedVod : importVod;
+    recording = await receive(vod, api, authToken, {
       signal: vodController.signal,
       onStage: (stage, receivedMiB) => {
         status.textContent = stage === "fetching" && receivedMiB
@@ -543,7 +700,7 @@ $("vod-import").addEventListener("submit", async event => {
   } catch (error) {
     if (error.status === 401) {
       clearSession();
-      status.textContent = "Your session expired. Sign in with Google to import VODs.";
+      $("vod-status").textContent = "Your session expired. Sign in with Google to import VODs.";
     } else if (!vodController.signal.aborted) {
       if (error.usage) {
         currentUsage = error.usage;
@@ -556,14 +713,14 @@ $("vod-import").addEventListener("submit", async event => {
     vodController = null;
     operation = undefined;
     updateControls();
-    if (canceled) $("vod-submit").focus();
+    if (canceled) $(automatic ? "vod-refresh" : "vod-submit").focus();
   }
   if (recording) {
     loadFile(recording);
-    status.textContent = "Private VOD imported.";
+    status.textContent = automatic ? "Automatic VOD opened." : "Private VOD imported.";
   }
   if (authToken) void refreshAccount();
-});
+}
 
 void initAccount();
 

@@ -10,6 +10,7 @@ from unittest.mock import patch
 from yt_dlp import YoutubeDL, parse_options
 
 from auth import GoogleOAuthClient, OAuthError, is_allowed_return_to
+from channels import Archive, Snapshot
 from server import ImportFailure, RateLimiter, create_app, download_vod, parse_vod_url, vod_download_args
 
 ORIGIN = "https://kenycode16.github.io"
@@ -487,6 +488,102 @@ class ImportTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertIsNone(parse_vod_url(bad))
                 self.assertEqual(self.post(bad).status_code, 400)
+
+    def test_linked_channels_are_private_and_input_is_allowlisted(self):
+        def link(value, platform="twitch"):
+            return self.client.post("/v1/channels", headers=self.alice_headers, json={
+                "channel": value, "platform": platform,
+            })
+
+        self.assertEqual(self.client.get("/v1/channels").status_code, 401)
+        for url in ("http://127.0.0.1/user", "https://twitch.tv.evil.test/user",
+                    "https://user@kick.com/channel", "https://kick.com:443/channel",
+                    "https://www.twitch.tv/videos/123", "https://kick.com/../private"):
+            self.assertEqual(link(url).status_code, 400)
+        response = link(" HTTPS://WWW.KICK.COM/XqC/?ref=profile ")
+        self.assertEqual(response.status_code, 201)
+        channel_id = response.json["id"]
+        self.assertEqual(link("xqc", "kick").json["id"], channel_id)
+        self.assertEqual(self.client.get("/v1/channels", headers=self.bob_headers).json["channels"], [])
+        self.assertEqual(self.client.delete(f"/v1/channels/{channel_id}", headers=self.bob_headers).status_code, 404)
+        self.assertEqual(self.client.delete(f"/v1/channels/{channel_id}", headers=self.alice_headers).status_code, 204)
+
+    def test_automatic_import_baseline_delayed_archive_deduplication_and_playback(self):
+        watcher = self.app.extensions["channel_watcher"]
+        start = self.now
+        old = Archive("123", "old", start - 600, "Old stream", "https://www.twitch.tv/videos/123")
+        delayed = Archive("456", "live", start - 100, "New stream", "https://www.twitch.tv/videos/456")
+        watcher.discover = lambda *_: snapshot
+        snapshot = Snapshot("live", [old])
+        self.client.post("/v1/channels", headers=self.alice_headers, json={
+            "channel": "some_streamer", "platform": "twitch",
+        })
+
+        def channel():
+            return self.client.get("/v1/channels", headers=self.alice_headers).json["channels"][0]
+
+        def imports():
+            return self.client.get("/v1/imports", headers=self.alice_headers).json["imports"]
+
+        watcher.tick()
+        self.assertEqual(channel()["state"], "live")
+        self.assertEqual(channel()["last_checked_at"], self.now)
+        self.assertEqual(imports(), [])
+        self.now += 181
+        snapshot = Snapshot(None, [old])
+        watcher.tick()
+        self.assertEqual(channel()["state"], "offline")
+        self.assertEqual(imports(), [])
+        self.now += 181
+        snapshot = Snapshot(None, [old, delayed])
+        self.allowed_to_download.set()
+        watcher.tick()
+        self.expect(lambda: imports()[0]["status"] == "ready")
+        item = imports()[0]
+        self.assertEqual(item["auto_title"], "New stream")
+        self.assertEqual(channel()["last_imported_vod_url"], delayed.url)
+        path = f"/v1/imports/{item['id']}/video"
+        self.assertEqual(self.client.get(path, headers=self.bob_headers).status_code, 404)
+        video = self.client.get(path, headers=self.alice_headers)
+        self.assertEqual(video.data, self.recording)
+        video.close()
+        self.now += 181
+        watcher.tick()
+        self.assertEqual([job["id"] for job in imports()], [item["id"]])
+
+        # Ready automatic recordings remain available after restart.
+        restored = create_app(dict(self.app.config), clock=lambda: self.now).test_client()
+        video = restored.get(path, headers=self.alice_headers)
+        self.assertEqual(video.data, self.recording)
+        video.close()
+        self.assertEqual(restored.delete(path.removesuffix("/video"), headers=self.alice_headers).status_code, 204)
+
+    def test_automatic_import_reports_limit_and_retries_temporary_busy_slot(self):
+        watcher = self.app.extensions["channel_watcher"]
+        start = self.now
+        watcher.discover = lambda *_: snapshot
+        snapshot = Snapshot(None, [])
+        self.client.post("/v1/channels", headers=self.alice_headers, json={
+            "channel": "some_streamer", "platform": "twitch",
+        })
+        watcher.tick()
+        path, _ = self.start()
+        self.now += 181
+        snapshot = Snapshot(None, [
+            Archive(str(i), str(i), start + i, "", f"https://www.twitch.tv/videos/{i}") for i in (2, 3)
+        ])
+        watcher.tick()
+        self.assertEqual(len(watcher.store.pending_archives()), 2)
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        watcher.tick()
+        self.expect(lambda: self.client.get("/v1/imports", headers=self.alice_headers).json["imports"][0]["status"]
+                    == "ready")
+        watcher.tick()
+        channel = self.client.get("/v1/channels", headers=self.alice_headers).json["channels"][0]
+        self.assertEqual(channel["latest_status"], "failed")
+        self.assertIn("daily limit", channel["latest_error"])
+        self.assertEqual(watcher.store.pending_archives(), [])
 
     def test_preflight_and_auth_required(self):
         response = self.client.options("/v1/imports", headers={"Origin": ORIGIN})
