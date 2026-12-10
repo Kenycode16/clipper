@@ -101,12 +101,14 @@ test("reuses a channel VOD import without releasing the shared server copy", asy
       calls.push([url, options.method, options.body]);
       if (url === imports) return Response.json({ id }, { status: 202 });
       if (url === job) return Response.json({ state: "ready" });
+      if (calls.length === 3) return Response.json({ code: "recording_busy" }, { status: 409 });
       return new Response("whole mp4", { headers: { "Content-Type": "video/mp4" } });
     },
+    pollInterval: 0,
   });
   assert.deepEqual(calls, [
     [imports, "POST", JSON.stringify({ url: twitch, reuse: true })],
-    [job, undefined, undefined], [`${job}/video`, undefined, undefined],
+    [job, undefined, undefined], [`${job}/video`, undefined, undefined], [`${job}/video`, undefined, undefined],
   ]);
   assert.equal(await file.text(), "whole mp4");
 });

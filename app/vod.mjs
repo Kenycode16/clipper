@@ -116,7 +116,8 @@ async function receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterva
         response = await request(`${job}/video`);
         break;
       } catch (error) {
-        if (error.status !== 503 || error.code !== "delivery_busy") throw error;
+        if (!(error.status === 503 && error.code === "delivery_busy") &&
+            !(error.status === 409 && error.code === "recording_busy")) throw error;
         onStage("waitingForDelivery");
         await waitToPoll(pollInterval ?? 2000, signal);
       }

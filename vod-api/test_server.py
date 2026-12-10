@@ -627,6 +627,23 @@ class ImportTests(unittest.TestCase):
         video.close()
         self.assertEqual(restored.delete(path.removesuffix("/video"), headers=self.alice_headers).status_code, 204)
 
+    def test_pasted_import_cleanup_keeps_a_job_shared_with_the_catalog(self):
+        path, job = self.start()
+        body = {"url": TWITCH_URL, "reuse": True}
+        self.assertEqual(self.client.post("/v1/imports", json=body, headers=self.alice_headers).json["id"], job)
+        self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).json["state"], "fetching")
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        with self.client.get(f"{path}/video", headers=self.alice_headers, buffered=False) as reading:
+            self.assertEqual(reading.status_code, 200)
+            busy = self.client.get(f"{path}/video", headers=self.alice_headers)
+            self.assertEqual((busy.status_code, busy.json["code"]), (409, "recording_busy"))
+            self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
+            self.assertEqual(reading.data, self.recording)
+        self.assertEqual(self.client.get(f"{path}/video", headers=self.alice_headers).data, self.recording)
+        self.assertEqual(self.client.post("/v1/imports", json=body, headers=self.alice_headers).json["id"], job)
+
     def test_first_successful_check_imports_archives_started_after_linking(self):
         watcher = self.app.extensions["channel_watcher"]
         linked_at = self.now

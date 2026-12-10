@@ -178,6 +178,7 @@ class ImportJob:
     delivery_wait_until: float = 0
     stream: "MediaStream | None" = None
     automatic: bool = False
+    shared: bool = False
 
     def report_bytes(self, size):
         self.peak_bytes = max(self.peak_bytes, size)
@@ -280,12 +281,14 @@ class ImportQueue:
                     )
                     if existing and not existing.automatic:
                         existing.automatic = True
+                        existing.shared = True
                         if existing.expiry:
                             existing.expiry.cancel()
                             self._schedule_expiry_locked(existing, self.auto_retention)
                     if job_id:
                         return job_id, None
                 elif existing:
+                    existing.shared = True
                     return existing.id, None
             active_user = self._active_count_locked(owner_id)
             if active_user >= self.max_user_concurrent:
@@ -424,6 +427,8 @@ class ImportQueue:
             job = self.jobs.get(job_id)
             if not job or job.owner_id != owner_id:
                 return False
+            if job.shared:
+                return True
             if job.state == "fetching":
                 job.canceled.set()
                 self.store.record_import_update(job.id, "canceled")
@@ -904,7 +909,7 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
             return {"error": "This VOD is not ready or has expired."}, 404
         stream, filename, size = media
         if not head and stream is None:
-            return {"error": "This VOD is already being downloaded."}, 409
+            return {"code": "recording_busy", "error": "This VOD is already being downloaded."}, 409
         response = Response(stream, mimetype="video/mp4")
         if stream is not None:
             response.call_on_close(lambda: queue.release_delivery(stream))
