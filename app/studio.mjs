@@ -32,6 +32,7 @@ let levels;
 let scanController;
 let vodController;
 let authToken = null;
+let authApi = null;
 let currentUser = null;
 let currentUsage = null;
 
@@ -218,10 +219,31 @@ $("drop").addEventListener("drop", event => {
 });
 
 const vodApiStorageKey = "clipper.vodApiUrl";
-const authTokenStorageKey = "clipper.authToken";
+const authTokenPrefix = "clipper.authToken:";
 try {
   $("vod-api-url").value = localStorage.getItem(vodApiStorageKey) || "";
 } catch {}
+
+function authTokenStorageKey(api) {
+  return `${authTokenPrefix}${api}`;
+}
+
+function readStoredToken(api) {
+  if (!api) return null;
+  try {
+    return localStorage.getItem(authTokenStorageKey(api));
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredToken(api, token) {
+  if (!api) return;
+  try {
+    if (token) localStorage.setItem(authTokenStorageKey(api), token);
+    else localStorage.removeItem(authTokenStorageKey(api));
+  } catch {}
+}
 
 function resolveVodApi() {
   const custom = $("vod-api-url").value.trim();
@@ -241,18 +263,17 @@ function saveCustomVodApi() {
   } catch {}
 }
 
-function clearSession() {
+function clearSession(removeStored = true) {
+  if (removeStored && authApi) writeStoredToken(authApi, null);
   authToken = null;
+  authApi = null;
   currentUser = null;
   currentUsage = null;
-  try {
-    localStorage.removeItem(authTokenStorageKey);
-  } catch {}
   renderAccount();
 }
 
 function renderAccount() {
-  const signedIn = Boolean(currentUser && authToken);
+  const signedIn = Boolean(currentUser && authToken && authApi === resolveVodApi());
   $("account-signed-out").hidden = signedIn;
   $("account-signed-in").hidden = !signedIn;
   $("vod-auth-gate").hidden = signedIn;
@@ -277,14 +298,16 @@ function renderAccount() {
 
 async function refreshAccount() {
   const api = resolveVodApi();
-  if (!api || !authToken) return;
+  if (!api || !authToken || authApi !== api) return;
+  const token = authToken;
   try {
-    const data = await fetchAccount(api, authToken);
+    const data = await fetchAccount(api, token);
+    if (resolveVodApi() !== api || authToken !== token) return;
     currentUser = data.user;
     currentUsage = data.usage;
     renderAccount();
   } catch (error) {
-    if (error.status === 401) clearSession();
+    if (error.status === 401 && authApi === api && authToken === token) clearSession(true);
   }
 }
 
@@ -323,11 +346,10 @@ async function initAccount() {
     try {
       const data = await exchangeAuthCode(api, fragment.code);
       authToken = data.token;
+      authApi = api;
       currentUser = data.user;
       currentUsage = data.usage;
-      try {
-        localStorage.setItem(authTokenStorageKey, authToken);
-      } catch {}
+      writeStoredToken(api, authToken);
       $("vod-status").textContent = `Signed in as ${currentUser.display_name || currentUser.email || "your account"}.`;
     } catch (error) {
       clearSession();
@@ -337,10 +359,10 @@ async function initAccount() {
     renderAccount();
     return;
   }
-  try {
-    authToken = localStorage.getItem(authTokenStorageKey);
-  } catch {}
-  if (authToken && api) {
+  const savedToken = readStoredToken(api);
+  if (savedToken && api) {
+    authToken = savedToken;
+    authApi = api;
     await refreshAccount();
   } else {
     renderAccount();
@@ -351,9 +373,9 @@ $("google-signin").addEventListener("click", startGoogleSignIn);
 $("vod-google-signin").addEventListener("click", startGoogleSignIn);
 $("sign-out").addEventListener("click", async () => {
   if (operation) return;
-  const api = resolveVodApi();
+  const api = authApi || resolveVodApi();
   const token = authToken;
-  clearSession();
+  clearSession(true);
   $("vod-status").textContent = "Signed out.";
   if (api && token) {
     await signOutAccount(api, token).catch(() => {});
@@ -361,7 +383,16 @@ $("sign-out").addEventListener("click", async () => {
 });
 $("vod-api-url").addEventListener("change", () => {
   saveCustomVodApi();
-  if (authToken) void refreshAccount();
+  const nextApi = resolveVodApi();
+  if (nextApi !== authApi) {
+    clearSession(false);
+    const savedToken = readStoredToken(nextApi);
+    if (savedToken && nextApi) {
+      authToken = savedToken;
+      authApi = nextApi;
+      void refreshAccount();
+    }
+  }
 });
 
 const vodStages = {
