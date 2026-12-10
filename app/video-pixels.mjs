@@ -1,22 +1,26 @@
 // Convert canvas RGBA to limited-range BT.709 with one chroma sample per 2 × 2 block.
 export function toI420(rgba, width, height, planes) {
+  const words = new DataView(rgba.buffer, rgba.byteOffset, rgba.byteLength);
   const stride = width * 4;
   const lumaSize = width * height;
   let chroma = lumaSize;
   const vOffset = lumaSize / 4;
   for (let y = 0; y < lumaSize; y += width * 2) {
     for (let x = y; x < y + width; x += 2) {
-      const a = x * 4;
-      const b = a + stride;
-      const r0 = rgba[a], g0 = rgba[a + 1], b0 = rgba[a + 2];
-      const r1 = rgba[a + 4], g1 = rgba[a + 5], b1 = rgba[a + 6];
-      const r2 = rgba[b], g2 = rgba[b + 1], b2 = rgba[b + 2];
-      const r3 = rgba[b + 4], g3 = rgba[b + 5], b3 = rgba[b + 6];
-      planes[x] = luma(r0, g0, b0);
-      planes[x + 1] = luma(r1, g1, b1);
-      planes[x + width] = luma(r2, g2, b2);
-      planes[x + width + 1] = luma(r3, g3, b3);
-      const r = r0 + r1 + r2 + r3, g = g0 + g1 + g2 + g3, blue = b0 + b1 + b2 + b3;
+      const offset = x * 4;
+      const a = words.getUint32(offset, true);
+      const b = words.getUint32(offset + 4, true);
+      const c = words.getUint32(offset + stride, true);
+      const d = words.getUint32(offset + stride + 4, true);
+      planes[x] = luma(a);
+      planes[x + 1] = luma(b);
+      planes[x + width] = luma(c);
+      planes[x + width + 1] = luma(d);
+      // Four bytes sum to at most 1020, so the red sum cannot carry into blue.
+      const rb = (a & 0xff00ff) + (b & 0xff00ff) + (c & 0xff00ff) + (d & 0xff00ff);
+      const r = rb & 0xffff;
+      const g = ((a & 0xff00) + (b & 0xff00) + (c & 0xff00) + (d & 0xff00)) >>> 8;
+      const blue = rb >>> 16;
       planes[chroma] = 128 + ((-26 * r - 87 * g + 113 * blue + 512) >> 10);
       planes[chroma + vOffset] = 128 + ((112 * r - 102 * g - 10 * blue + 512) >> 10);
       chroma++;
@@ -24,6 +28,7 @@ export function toI420(rgba, width, height, planes) {
   }
 }
 
-function luma(r, g, b) {
+function luma(rgba) {
+  const r = rgba & 255, g = (rgba >>> 8) & 255, b = (rgba >>> 16) & 255;
   return 16 + ((47 * r + 157 * g + 16 * b + 128) >> 8);
 }

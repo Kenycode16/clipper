@@ -16,6 +16,21 @@ test("converts RGBA to limited-range I420 with averaged 2 × 2 chroma", () => {
   assert.deepEqual([...planes], [16, 235, 32, 32, 184, 123]);
 });
 
+test("converts all I420 planes from an offset canvas byte view", () => {
+  const red = [255, 0, 0, 1], green = [0, 255, 0, 2];
+  const blue = [0, 0, 255, 3], white = [255, 255, 255, 4];
+  const top = [...red, ...red, ...green, ...green];
+  const bottom = [...blue, ...blue, ...white, ...white];
+  const rgba = Uint8ClampedArray.from([0, ...top, ...top, ...bottom, ...bottom]).subarray(1);
+  const planes = new Uint8Array(24);
+  toI420(rgba, 4, 4, planes);
+  assert.deepEqual([...planes], [
+    63, 63, 172, 172, 63, 63, 172, 172,
+    32, 32, 235, 235, 32, 32, 235, 235,
+    102, 41, 241, 128, 240, 26, 118, 128,
+  ]);
+});
+
 test("exports a trimmed vertical H.264/AAC MP4 with faststart", () => {
   const args = encodeArgs(clip, false, 1);
   assert.deepEqual(args.slice(0, 7), ["-copyts", "-start_at_zero", "-ss", "2.5", "-noaccurate_seek", "-i", "/input/source"]);
