@@ -60,13 +60,17 @@ export async function importVod(vod, api, key, {
   }
   try {
     onStage("starting");
+    signal.throwIfAborted();
     const created = await request(imports, {
+      // Keep the receipt readable so a canceled import can still release its server job.
+      signal: undefined,
       method: "POST", headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify({ url: vod.url }),
     });
     const receipt = await created.json();
     if (!/^[0-9a-f]{32}$/.test(receipt?.id)) throw new Error("The import server returned an invalid job.");
     job = `${imports}/${receipt.id}`;
+    signal.throwIfAborted();
     onStage("fetching");
     while (true) {
       const status = await (await request(job)).json();

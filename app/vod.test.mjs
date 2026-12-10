@@ -98,3 +98,30 @@ test("canceling a poll cancels the server job without reusing the aborted signal
   }), { name: "AbortError" });
   assert.deepEqual(calls, [[imports, "POST"], [job, undefined], [job, "DELETE"]]);
 });
+
+test("canceling before the job receipt still releases the accepted server job", async () => {
+  const controller = new AbortController();
+  const calls = [];
+  let finishCreate;
+  const pending = importVod(parseVodLink(twitch), api, "test-key", {
+    signal: controller.signal,
+    onStage: () => {},
+    fetcher: async (url, options) => {
+      calls.push([url, options.method]);
+      if (options.method === "POST") {
+        return new Promise((resolve, reject) => {
+          finishCreate = () => resolve(Response.json({ id }, { status: 202 }));
+          options.signal?.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+        });
+      }
+      assert.equal(options.method, "DELETE");
+      assert.equal(options.signal, undefined);
+      return new Response(null, { status: 204 });
+    },
+  });
+  assert.deepEqual(calls, [[imports, "POST"]]);
+  controller.abort();
+  finishCreate();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.deepEqual(calls, [[imports, "POST"], [job, "DELETE"]]);
+});
