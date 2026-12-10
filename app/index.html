@@ -41,7 +41,7 @@
     <div class="workspace">
       <div class="column">
         <section class="panel source-panel">
-          <div class="section-head"><span class="step">01</span><div><h2>CHOOSE A RECORDING</h2><p>Your video stays in this browser.</p></div><span class="panel-mark" aria-hidden="true">↗</span></div>
+          <div class="section-head"><span class="step">01</span><div><h2>CHOOSE A RECORDING</h2><p>Open a local file or import a saved stream.</p></div><span class="panel-mark" aria-hidden="true">↗</span></div>
           <label class="upload" id="drop" for="file">
             <input id="file" type="file" accept="video/*,.mkv" aria-describedby="file-info">
             <span class="upload-orbit" aria-hidden="true"><svg class="upload-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 16V4m-4 4 4-4 4 4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
@@ -51,13 +51,29 @@
             <span class="upload-corner" aria-hidden="true"></span>
           </label>
           <p id="file-error" class="feedback" role="status"></p>
+          <form id="vod-import" class="vod-import" novalidate>
+            <label for="vod-link">OR PASTE A TWITCH OR KICK VOD LINK</label>
+            <div class="vod-row">
+              <input id="vod-link" type="url" placeholder="https://www.twitch.tv/videos/…" aria-describedby="vod-help">
+              <button type="submit" id="vod-submit" class="button">Import VOD</button>
+            </div>
+            <p id="vod-help" class="feedback">Imports the full public recording through your VOD server.</p>
+            <details id="vod-settings" class="vod-settings">
+              <summary>VOD server settings</summary>
+              <label for="vod-api-url">VOD SERVER URL<input id="vod-api-url" type="url" placeholder="https://your-vod-server.example"></label>
+              <label for="vod-api-key">VOD SERVER ACCESS KEY<input id="vod-api-key" type="password" autocomplete="off"></label>
+              <p class="feedback">Only use a server you trust. The URL is remembered in this browser; the key is not saved.</p>
+            </details>
+            <p id="vod-status" class="feedback" role="status"></p>
+            <button type="button" id="vod-cancel" class="button small" hidden>Cancel import</button>
+          </form>
           <div class="scan-row">
             <label for="length">TARGET LENGTH<select id="length"><option value="15">15 seconds</option><option value="30" selected>30 seconds</option><option value="60">60 seconds</option></select></label>
             <button type="button" id="scan" class="button primary" disabled><span aria-hidden="true">✦</span> Find highlights</button>
           </div>
           <p id="source-status" class="feedback" role="status"></p>
           <button type="button" id="cancel-scan" class="button small" hidden>Cancel scan</button>
-          <div class="source-note"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M8 1.5 13 4v4c0 3-5 6-5 6S3 11 3 8V4Z"/><path d="m5.5 7.5 1.8 1.8 3.3-3.6"/></svg> Your footage never leaves this browser.</div>
+          <div class="source-note"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M8 1.5 13 4v4c0 3-5 6-5 6S3 11 3 8V4Z"/><path d="m5.5 7.5 1.8 1.8 3.3-3.6"/></svg> Local files and clip editing stay in this browser.</div>
         </section>
 
         <section class="panel highlights-panel">

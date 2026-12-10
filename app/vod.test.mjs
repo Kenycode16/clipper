@@ -1,0 +1,100 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { importVod, normalizeVodApi, parseVodLink } from "./vod.mjs";
+
+const twitch = "https://www.twitch.tv/videos/12345";
+const kickId = "ccc6eadf-b085-439b-8a69-9897830a348d";
+const api = "https://vod.example";
+const imports = `${api}/v1/imports`;
+const id = "a".repeat(32);
+const job = `${imports}/${id}`;
+
+test("recognizes and canonicalizes Twitch and Kick VOD URLs only", () => {
+  assert.deepEqual(parseVodLink(" HTTP://TWITCH.TV/videos/12345/?t=1h#foo "), {
+    url: twitch, filename: "twitch-12345.mp4",
+  });
+  assert.deepEqual(parseVodLink(`https://www.kick.com/XqC/videos/${kickId.toUpperCase()}`), {
+    url: `https://kick.com/xqc/videos/${kickId}`, filename: `kick-${kickId}.mp4`,
+  });
+  for (const bad of ["", "https://twitch.tv/somechannel", "https://twitch.tv/clips/12345",
+    "https://twitch.tv.evil.example/videos/12345", "https://a@twitch.tv/videos/12345",
+    "https://twitch.tv:8080/videos/12345", "https://www.twitch.tv/videos/12345\n6",
+    "https://kick.com/user", "https://kick.com/xqc/videos/not-a-uuid"]) {
+    assert.equal(parseVodLink(bad), null, bad);
+  }
+});
+
+test("requires HTTPS for hosted import servers and accepts HTTP loopback for development", () => {
+  assert.equal(normalizeVodApi("  https://vod.example/base/ "), "https://vod.example/base");
+  assert.equal(normalizeVodApi("http://127.0.0.1:8080/"), "http://127.0.0.1:8080");
+  assert.equal(normalizeVodApi("http://[::1]:8080/"), "http://[::1]:8080");
+  for (const bad of ["", "http://vod.example", "https://u:p@vod.example", "https://vod.example/?key=1",
+    "https://vod.example/#foo", "file:///tmp/file", "//vod.example/"]) {
+    assert.equal(normalizeVodApi(bad), null, bad);
+  }
+});
+
+test("polls for a full VOD, returns a File, and releases the server job", async () => {
+  const stages = [];
+  const calls = [];
+  const responses = [
+    Response.json({ id }, { status: 202 }), Response.json({ state: "fetching" }),
+    Response.json({ state: "ready" }), new Response("whole mp4", { headers: { "Content-Type": "video/mp4" } }),
+    new Response(null, { status: 204 }),
+  ];
+  const file = await importVod(parseVodLink(twitch), api, "test-key", {
+    signal: new AbortController().signal,
+    onStage: stage => stages.push(stage),
+    pollInterval: 0,
+    fetcher: async (url, options) => {
+      assert.equal(options.headers.Authorization, "Bearer test-key");
+      assert.equal(options.redirect, "error");
+      calls.push([url, options.method || "GET", options.body]);
+      return responses.shift();
+    },
+  });
+  assert.deepEqual(stages, ["starting", "fetching", "downloading"]);
+  assert.deepEqual(calls, [
+    [imports, "POST", JSON.stringify({ url: twitch })], [job, "GET", undefined],
+    [job, "GET", undefined], [`${job}/video`, "GET", undefined], [job, "DELETE", undefined],
+  ]);
+  assert.ok(file instanceof File);
+  assert.equal(file.name, "twitch-12345.mp4");
+  assert.equal(file.type, "video/mp4");
+  assert.equal(await file.text(), "whole mp4");
+});
+
+test("surfaces a server failure and cleans it up without requesting video", async () => {
+  const calls = [];
+  await assert.rejects(importVod(parseVodLink(twitch), api, "test-key", {
+    signal: new AbortController().signal,
+    onStage: () => {},
+    fetcher: async (url, options) => {
+      calls.push([url, options.method]);
+      if (options.method === "POST") return Response.json({ id }, { status: 202 });
+      if (options.method === "DELETE") return new Response(null, { status: 204 });
+      return Response.json({ state: "failed", error: "This VOD is unavailable." });
+    },
+  }), /This VOD is unavailable/);
+  assert.deepEqual(calls, [[imports, "POST"], [job, undefined], [job, "DELETE"]]);
+});
+
+test("canceling a poll cancels the server job without reusing the aborted signal", async () => {
+  const controller = new AbortController();
+  const calls = [];
+  await assert.rejects(importVod(parseVodLink(twitch), api, "test-key", {
+    signal: controller.signal,
+    onStage: () => {},
+    fetcher: async (url, options) => {
+      calls.push([url, options.method]);
+      if (options.method === "POST") return Response.json({ id }, { status: 202 });
+      if (options.method === "DELETE") {
+        assert.equal(options.signal, undefined);
+        return new Response(null, { status: 204 });
+      }
+      controller.abort();
+      return Response.json({ state: "fetching" });
+    },
+  }), { name: "AbortError" });
+  assert.deepEqual(calls, [[imports, "POST"], [job, undefined], [job, "DELETE"]]);
+});

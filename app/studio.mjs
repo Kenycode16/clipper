@@ -3,6 +3,7 @@ import { drawFrame, framingAxis, resolveVideoDuration } from "./media.mjs";
 import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
+import { importVod, normalizeVodApi, parseVodLink } from "./vod.mjs";
 
 const $ = id => document.getElementById(id);
 const video = $("video");
@@ -18,6 +19,7 @@ let validTrim = false;
 let animation;
 let levels;
 let scanController;
+let vodController;
 
 function formatTime(seconds) {
   const minutes = Math.floor(seconds / 60);
@@ -33,7 +35,9 @@ function updateControls() {
   const ready = file && Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0 && !video.error;
   const busy = Boolean(operation);
   $("file").disabled = busy;
-  $("scan").disabled = !ready || operation === "export";
+  for (const id of ["vod-link", "vod-submit", "vod-api-url", "vod-api-key"]) $(id).disabled = busy;
+  $("vod-cancel").hidden = !vodController;
+  $("scan").disabled = !ready || (busy && operation !== "scan");
   if (operation === "scan") $("scan").setAttribute("aria-disabled", "true");
   else $("scan").removeAttribute("aria-disabled");
   $("cancel-scan").hidden = !scanController;
@@ -46,7 +50,7 @@ function updateControls() {
   $("editor").disabled = !selected || busy;
   $("play").disabled = !validTrim || busy;
   $("scrub").disabled = !validTrim || busy;
-  $("export").disabled = !validTrim || !supportsExport || operation === "scan";
+  $("export").disabled = !validTrim || !supportsExport || (busy && operation !== "export");
   if (operation === "export") $("export").setAttribute("aria-disabled", "true");
   else $("export").removeAttribute("aria-disabled");
   updateDownloadControls();
@@ -157,6 +161,7 @@ function loadFile(next) {
     return;
   }
   $("file-error").textContent = "";
+  $("vod-status").textContent = "";
   video.pause();
   video.removeAttribute("src");
   if (sourceUrl) URL.revokeObjectURL(sourceUrl);
@@ -195,6 +200,68 @@ $("drop").addEventListener("drop", event => {
   $("drop").classList.remove("drag");
   loadFile(event.dataTransfer.files[0]);
 });
+
+const vodApiStorageKey = "clipper.vodApiUrl";
+try {
+  $("vod-api-url").value = localStorage.getItem(vodApiStorageKey) || "";
+} catch {}
+
+const vodStages = {
+  starting: "Starting import…",
+  fetching: "Fetching the full VOD on the server. Long recordings may take a while…",
+  downloading: "Downloading the full recording into this browser…",
+};
+
+$("vod-import").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (operation) return;
+  const status = $("vod-status");
+  const vod = parseVodLink($("vod-link").value);
+  if (!vod) {
+    status.textContent = "Paste a public Twitch or Kick VOD link, not a channel, clip, or live stream.";
+    $("vod-link").focus();
+    return;
+  }
+  const api = normalizeVodApi($("vod-api-url").value);
+  const key = $("vod-api-key").value.trim();
+  if (!api || !key) {
+    $("vod-settings").open = true;
+    status.textContent = !api
+      ? "Set your VOD server URL in VOD server settings. Use HTTPS for a hosted server."
+      : "Enter your VOD server access key.";
+    $(!api ? "vod-api-url" : "vod-api-key").focus();
+    return;
+  }
+  try {
+    localStorage.setItem(vodApiStorageKey, api);
+  } catch {}
+  $("file-error").textContent = "";
+  video.pause();
+  vodController = new AbortController();
+  operation = "import";
+  updateControls();
+  let recording;
+  try {
+    recording = await importVod(vod, api, key, {
+      signal: vodController.signal,
+      onStage: stage => { status.textContent = vodStages[stage]; },
+    });
+  } catch (error) {
+    status.textContent = vodController.signal.aborted ? "VOD import canceled." : error.message;
+  } finally {
+    const canceled = document.activeElement === $("vod-cancel");
+    vodController = null;
+    operation = undefined;
+    updateControls();
+    if (canceled) $("vod-submit").focus();
+  }
+  if (recording) {
+    loadFile(recording);
+    status.textContent = "VOD imported.";
+  }
+});
+
+$("vod-cancel").addEventListener("click", () => vodController?.abort());
 
 video.addEventListener("loadedmetadata", async () => {
   const openingUrl = sourceUrl;
