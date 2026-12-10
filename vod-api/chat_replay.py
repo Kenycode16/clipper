@@ -133,7 +133,7 @@ def fetch_chat_replay(url, anchors):
             with YoutubeDL() as ydl:
                 client_id = TwitchBaseIE(ydl)._CLIENT_ID
             pending = {start: pool.submit(read, twitch_window, client_id, video_id, start, start + 20) for start in starts}
-            windows = [(start, future.result()) for start, future in pending.items()]
+            windows = [(start, start + 20, future.result()) for start, future in pending.items()]
         else:
             channel, _, video_id = url.split("/")[-3:]
             try:
@@ -141,16 +141,18 @@ def fetch_chat_replay(url, anchors):
                     metadata = kick_metadata(client, channel, video_id)
             except LOOKUP_ERRORS:
                 return {"available": False, "spikes": []}
-            offsets = {offset for start in starts for offset in range(start, start + 20, 5)}
+            duration = metadata[2]
+            offsets = {offset for start in starts for offset in range(start, min(start + 20, duration), 5)}
             pending = {offset: pool.submit(read, kick_window, metadata, offset) for offset in offsets}
             pages = {offset: future.result() for offset, future in pending.items()}
             windows = []
             for start in starts:
-                parts = [pages[offset] for offset in range(start, start + 20, 5)]
-                windows.append((start, None if None in parts else [msg for part in parts for msg in part]))
+                end = min(start + 20, duration)
+                parts = [pages[offset] for offset in range(start, end, 5)]
+                windows.append((start, end, None if None in parts else [msg for part in parts for msg in part]))
     spikes = {}
-    for start, messages in windows:
-        if messages and (spike := chat_spikes(messages, start, start + 20)):
+    for start, end, messages in windows:
+        if messages and (spike := chat_spikes(messages, start, end)):
             if spike["strength"] > spikes.get(spike["time"], {}).get("strength", 0):
                 spikes[spike["time"]] = spike
-    return {"available": any(messages for _, messages in windows), "spikes": list(spikes.values())}
+    return {"available": any(messages for _, _, messages in windows), "spikes": list(spikes.values())}

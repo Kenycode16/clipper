@@ -2,7 +2,7 @@ import unittest
 from datetime import datetime
 from unittest.mock import patch
 
-from chat_replay import chat_spikes, kick_window, twitch_window
+from chat_replay import chat_spikes, fetch_chat_replay, kick_window, twitch_window
 
 
 def comment(id, second, *fragments):
@@ -46,3 +46,16 @@ class ChatReplayTests(unittest.TestCase):
         self.assertGreater(spike["end"], spike["time"])
         self.assertEqual(spike["messages"], 15)
         self.assertEqual(spike["strength"], 1)
+
+    def test_kick_tail_does_not_treat_time_after_the_vod_as_silent_chat(self):
+        start = datetime.fromisoformat("2026-12-09T23:55:14Z")
+        counts = [3, 6, 2, 6, 3, 5, 5, 6]
+
+        def read_page(session, metadata, offset):
+            self.assertLess(offset, len(counts))
+            return [(second, False) for second in range(offset, min(offset + 5, len(counts))) for _ in range(counts[second])]
+
+        with patch("chat_replay.kick_metadata", return_value=(668, start, len(counts))), \
+                patch("chat_replay.kick_window", side_effect=read_page):
+            replay = fetch_chat_replay("https://kick.com/xqc/videos/example", [4])
+        self.assertEqual(replay, {"available": True, "spikes": []})
