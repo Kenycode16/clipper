@@ -94,6 +94,27 @@
             <p id="vod-status" class="feedback" role="status"></p>
             <button type="button" id="vod-cancel" class="button small" hidden>Cancel import</button>
           </form>
+          <section id="vod-library" aria-labelledby="linked-channels-title" hidden>
+            <h3 id="linked-channels-title">Linked channels</h3>
+            <p class="feedback" id="channel-help">Clipper checks for new public VODs after your stream ends, even when Studio is closed. Saved broadcasts must be enabled on your channel.</p>
+            <form id="channel-form">
+              <label for="channel-platform">PLATFORM</label>
+              <select id="channel-platform"><option value="twitch">Twitch</option><option value="kick">Kick</option></select>
+              <label for="channel-input">CHANNEL URL OR USERNAME</label>
+              <div class="vod-row">
+                <input id="channel-input" type="text" placeholder="Channel URL or username" maxlength="256" required aria-describedby="channel-help">
+                <button id="channel-link" class="button small" type="submit">Link channel</button>
+              </div>
+            </form>
+            <ul id="channel-list" class="vod-list"></ul>
+            <div class="vod-library-heading">
+              <h3>Automatic VOD imports</h3>
+              <button id="vod-refresh" class="button small" type="button">Refresh</button>
+            </div>
+            <ul id="auto-vod-list" class="vod-list"></ul>
+            <p id="vod-library-status" class="feedback" role="status"></p>
+            <p id="auto-vod-status" class="feedback" role="status"></p>
+          </section>
           <div class="scan-row">
             <label for="length">TARGET LENGTH<select id="length"><option value="15">15 seconds</option><option value="30" selected>30 seconds</option><option value="60">60 seconds</option></select></label>
             <button type="button" id="scan" class="button primary" disabled><span aria-hidden="true">✦</span> Find highlights</button>

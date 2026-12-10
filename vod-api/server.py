@@ -26,6 +26,7 @@ from auth import (
     build_return_url,
     is_allowed_return_to,
 )
+from channels import ChannelWatcher, discover_channel, parse_channel
 from transcription import LANGUAGES, MAX_SECONDS, MAX_WAV_BYTES, WhisperASR, model_settings, read_wav, timed_segments
 
 GIB = 1024 ** 3
@@ -176,6 +177,7 @@ class ImportJob:
     expiry: Timer | None = None
     delivery_wait_until: float = 0
     stream: "MediaStream | None" = None
+    automatic: bool = False
 
     def report_bytes(self, size):
         self.peak_bytes = max(self.peak_bytes, size)
@@ -205,6 +207,7 @@ class ImportQueue:
         store,
         *,
         retention,
+        auto_retention,
         max_bytes,
         max_concurrent=2,
         max_user_concurrent=1,
@@ -216,6 +219,7 @@ class ImportQueue:
         self.downloader = downloader
         self.store = store
         self.retention = retention
+        self.auto_retention = auto_retention
         self.max_bytes = max_bytes
         self.max_concurrent = max_concurrent
         self.max_user_concurrent = max_user_concurrent
@@ -228,15 +232,26 @@ class ImportQueue:
         legacy = work_dir / "active-vod"
         if legacy.exists():
             shutil.rmtree(legacy)
-        interrupted_sizes = {}
-        if self.jobs_root.exists():
-            interrupted_sizes = {
-                folder.name: workspace_size(folder) for folder in self.jobs_root.iterdir() if folder.is_dir()
-            }
-        self.store.fail_interrupted_imports(interrupted_sizes)
-        if self.jobs_root.exists():
-            shutil.rmtree(self.jobs_root)
         self.jobs_root.mkdir(parents=True, exist_ok=True)
+        restored = {}
+        for row in self.store.ready_auto_imports():
+            folder = self.jobs_root / row["id"]
+            delay = row["updated_at"] + self.auto_retention - self.store.clock()
+            if delay > 0 and (folder / "recording.mp4").is_file():
+                job = ImportJob(row["user_id"], row["vod_url"], row["filename"], folder, 0,
+                                id=row["id"], state="ready", automatic=True)
+                self.jobs[job.id] = job
+                restored[job.id] = delay
+            else:
+                self.store.record_import_update(row["id"], "completed")
+        interrupted_sizes = {}
+        for folder in self.jobs_root.iterdir():
+            if folder.name not in restored and folder.is_dir():
+                interrupted_sizes[folder.name] = workspace_size(folder)
+                shutil.rmtree(folder)
+        self.store.fail_interrupted_imports(interrupted_sizes)
+        for job_id, delay in restored.items():
+            self._schedule_expiry_locked(self.jobs[job_id], delay)
 
     def _active_count_locked(self, owner_id):
         return sum(1 for job in self.jobs.values() if job.owner_id == owner_id and job.state == "fetching")
@@ -253,7 +268,7 @@ class ImportQueue:
             window_seconds=self.usage_window,
         )
 
-    def start(self, owner_id, url, filename):
+    def start(self, owner_id, url, filename, *, archive_id=None):
         with self.lock:
             active_user = self._active_count_locked(owner_id)
             if active_user >= self.max_user_concurrent:
@@ -300,9 +315,10 @@ class ImportQueue:
                 folder=folder,
                 max_bytes=min(self.max_bytes, remaining_bytes * 2, available_bytes),
                 id=job_id,
+                automatic=archive_id is not None,
             )
+            self.store.record_import_start(job.id, owner_id, url, filename, archive_id)
             self.jobs[job.id] = job
-            self.store.record_import_start(job.id, owner_id, url, filename)
             Thread(target=self.run, args=(job,), daemon=True).start()
             return job.id, None
 
@@ -327,7 +343,9 @@ class ImportQueue:
                 self.store.record_import_update(job.id, "canceled", bytes_size=job.peak_bytes)
                 self._remove_locked(job.id)
                 return
-            if error is None and media_size > 0:
+            if error is None and not media_size:
+                error = "The import server couldn’t fetch this VOD."
+            if error is None:
                 usage = self.store.get_usage(
                     job.owner_id,
                     daily_imports_limit=self.daily_imports_limit,
@@ -341,10 +359,12 @@ class ImportQueue:
                     error = f"This VOD exceeds your remaining daily download limit ({limit_gib:.1f} GiB)."
             job.state = "failed" if error else "ready"
             job.error = error
-            self.store.record_import_update(job.id, job.state, bytes_size=max(media_size, job.peak_bytes) if error else media_size)
+            self.store.record_import_update(
+                job.id, job.state, bytes_size=max(media_size, job.peak_bytes) if error else media_size, error=error,
+            )
             if error and job.folder.exists():
                 shutil.rmtree(job.folder)
-            self._schedule_expiry_locked(job, self.retention)
+            self._schedule_expiry_locked(job, self.auto_retention if job.automatic and not error else self.retention)
 
     def _schedule_expiry_locked(self, job, delay):
         job.expiry = Timer(delay, self._expire, args=(job.id,))
@@ -490,7 +510,7 @@ def _extract_bearer_token(header_value):
     return token or None
 
 
-def create_app(config=None, downloader=None, oauth_client=None, clock=time.time, asr=None):
+def create_app(config=None, downloader=None, oauth_client=None, clock=time.time, asr=None, channel_discovery=None):
     app = Flask(__name__)
     app.config.from_mapping(
         MAX_CONTENT_LENGTH=4096,
@@ -499,6 +519,8 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
         VOD_MAX_BYTES=int(os.environ.get("VOD_MAX_BYTES", 2 * GIB)),
         VOD_TIMEOUT=int(os.environ.get("VOD_TIMEOUT", 3 * 60 * 60)),
         VOD_RETENTION=int(os.environ.get("VOD_RETENTION", 30 * 60)),
+        VOD_AUTO_RETENTION=int(os.environ.get("VOD_AUTO_RETENTION", 24 * 60 * 60)),
+        VOD_CHANNEL_POLL_INTERVAL=int(os.environ.get("VOD_CHANNEL_POLL_INTERVAL", 180)),
         VOD_MAX_CONCURRENT=int(os.environ.get("VOD_MAX_CONCURRENT", 2)),
         VOD_USER_MAX_CONCURRENT=int(os.environ.get("VOD_USER_MAX_CONCURRENT", 1)),
         VOD_USER_DAILY_IMPORTS=int(os.environ.get("VOD_USER_DAILY_IMPORTS", 5)),
@@ -558,6 +580,7 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
         wrapped_downloader,
         store,
         retention=app.config["VOD_RETENTION"],
+        auto_retention=app.config["VOD_AUTO_RETENTION"],
         max_bytes=app.config["VOD_MAX_BYTES"],
         max_concurrent=app.config["VOD_MAX_CONCURRENT"],
         max_user_concurrent=app.config["VOD_USER_MAX_CONCURRENT"],
@@ -568,6 +591,13 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
 
     app.extensions["account_store"] = store
     app.extensions["import_queue"] = queue
+    watcher = ChannelWatcher(
+        store, queue, work_dir, poll_interval=app.config["VOD_CHANNEL_POLL_INTERVAL"],
+        discover=channel_discovery or discover_channel,
+    )
+    app.extensions["channel_watcher"] = watcher
+    if app.config["VOD_CHANNEL_POLL_INTERVAL"] > 0 and not app.testing:
+        watcher.start()
 
     public_api_paths = {"/healthz", "/v1/auth/providers", "/v1/auth/exchange"}
     browser_redirect_paths = {"/v1/auth/google/start", "/v1/auth/google/callback"}
@@ -750,9 +780,33 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time,
     @app.get("/v1/imports")
     def list_imports():
         return {
-            "imports": store.list_user_imports(g.user["id"]),
+            "imports": store.list_user_imports(g.user["id"], automatic_only=request.args.get("automatic") == "1"),
             "usage": queue.usage_for(g.user["id"]),
         }
+
+    @app.get("/v1/channels")
+    def list_channels():
+        return {"channels": store.list_channels(g.user["id"])}
+
+    @app.post("/v1/channels")
+    def link_channel():
+        if app.config["VOD_CHANNEL_POLL_INTERVAL"] <= 0:
+            return {"error": "Automatic VOD imports are disabled on this server."}, 503
+        body = request.get_json(silent=True)
+        channel = parse_channel(body.get("channel"), body.get("platform")) if isinstance(body, dict) else None
+        if not channel:
+            return {"error": "Enter a Twitch or Kick channel URL, or select a platform and enter its username."}, 400
+        channel_id, created = store.link_channel(g.user["id"], *channel, limit=5)
+        if not channel_id:
+            return {"error": "You can link up to 5 channels. Unlink one to add another."}, 409
+        watcher.wake.set()
+        return {"id": channel_id}, 201 if created else 200
+
+    @app.delete("/v1/channels/<channel_id>")
+    def unlink_channel(channel_id):
+        if not watcher.unlink(g.user["id"], channel_id):
+            return {"error": "This channel is not linked to your account."}, 404
+        return "", 204
 
     @app.post("/v1/imports")
     def start():

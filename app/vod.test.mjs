@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { importVod, normalizeVodApi, parseVodLink } from "./vod.mjs";
+import { importVod, normalizeVodApi, openImportedVod, parseVodLink } from "./vod.mjs";
 
 const twitch = "https://www.twitch.tv/videos/12345";
 const kickId = "ccc6eadf-b085-439b-8a69-9897830a348d";
@@ -89,6 +89,21 @@ test("surfaces a server failure and cleans it up without requesting video", asyn
     },
   }), /This VOD is unavailable/);
   assert.deepEqual(calls, [[imports, "POST"], [job, undefined], [job, "DELETE"]]);
+});
+
+test("opens an automatic recording without creating or releasing its import job", async () => {
+  const calls = [];
+  const file = await openImportedVod({ id, filename: "twitch-12345.mp4" }, api, "test-key", {
+    signal: new AbortController().signal,
+    onStage: () => {},
+    fetcher: async (url, options) => {
+      calls.push([url, options.method, options.headers.Authorization]);
+      return new Response("whole mp4", { headers: { "Content-Type": "video/mp4" } });
+    },
+  });
+  assert.deepEqual(calls, [[`${job}/video`, undefined, "Bearer test-key"]]);
+  assert.equal(file.name, "twitch-12345.mp4");
+  assert.equal(await file.text(), "whole mp4");
 });
 
 test("waits for a server delivery slot without releasing the recording", async () => {

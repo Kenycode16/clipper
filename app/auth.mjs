@@ -68,6 +68,12 @@ export function fetchAccount(api, token, { fetcher = fetch } = {}) {
   );
 }
 
+export function vodAccountRequest(api, token, path, { method = "GET", body, fetcher = fetch } = {}) {
+  const headers = { Authorization: `Bearer ${token}` };
+  if (body) headers["Content-Type"] = "application/json";
+  return authRequest(`${api}/v1/${path}`, { method, headers, body: JSON.stringify(body) }, fetcher);
+}
+
 export function signOutAccount(api, token, { fetcher = fetch } = {}) {
   return authRequest(
     `${api}/v1/auth/logout`,
