@@ -1,3 +1,4 @@
+import ipaddress
 import logging
 import os
 import re
@@ -8,7 +9,6 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from tempfile import TemporaryFile
 from threading import Event, Lock, Thread, Timer
 from uuid import uuid4
 
@@ -80,7 +80,13 @@ def vod_format(max_bytes):
     ))
 
 
-def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120):
+def capture_diagnostic_tail(pipe, tail):
+    while chunk := pipe.read1(4096):
+        tail.extend(chunk)
+        del tail[:-4096]
+
+
+def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120, report_bytes=None):
     command = [
         sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
         "--no-progress", "--socket-timeout", "20", "--abort-on-unavailable-fragments",
@@ -90,47 +96,55 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120
     ]
     last_growth = time.monotonic()
     deadline = last_growth + timeout
-    peak_bytes = 0
+    previous_bytes = 0
     env = {
         key: value
         for key, value in os.environ.items()
         if key in YT_DLP_ENV_ALLOWLIST
     }
-    with TemporaryFile(dir=folder) as diagnostic, subprocess.Popen(
+    diagnostic = bytearray()
+    with subprocess.Popen(
         limit_output_size(command, max_bytes), cwd=folder, env=env,
-        stdout=subprocess.DEVNULL, stderr=diagnostic, start_new_session=True,
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
     ) as process:
+        reader = Thread(target=capture_diagnostic_tail, args=(process.stderr, diagnostic), daemon=True)
+        reader.start()
         try:
             while True:
+                # Keep the group leader's PID reserved until its children have been stopped.
+                exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                used_bytes = workspace_size(folder)
+                if report_bytes is not None:
+                    report_bytes(used_bytes)
                 if canceled.is_set():
                     return
-                result = process.poll()
-                used_bytes = workspace_size(folder)
-                if used_bytes > max_bytes or (result not in (None, 0) and used_bytes == max_bytes) or (
+                if used_bytes > max_bytes or (exited and exited.si_status and used_bytes == max_bytes) or (
                     shutil.disk_usage(folder).free < 256 * 1024 ** 2
                 ):
                     raise ImportFailure("This VOD exceeds the available storage limit.")
-                if result is not None:
+                if exited:
                     break
                 now = time.monotonic()
                 if now >= deadline:
                     raise ImportFailure("The import server timed out while fetching this VOD.")
-                if used_bytes > peak_bytes:
-                    peak_bytes = used_bytes
+                if used_bytes > previous_bytes:
                     last_growth = now
+                previous_bytes = used_bytes
                 if now - last_growth >= stall_timeout:
                     raise ImportFailure("The VOD stopped downloading on the server. Try again later.")
                 canceled.wait(min(1, stall_timeout))
         finally:
-            if process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            result = process.wait()
+            reader.join()
+            if report_bytes is not None:
+                report_bytes(workspace_size(folder))
         media = folder / "recording.mp4"
         if result != 0 or not media.is_file() or media.stat().st_size == 0:
-            diagnostic.seek(max(0, diagnostic.seek(0, os.SEEK_END) - 4096))
-            if b"Requested format is not available" in diagnostic.read(4096):
+            if b"Requested format is not available" in diagnostic:
                 raise ImportFailure("No available quality fits this import’s storage or remaining daily download limit. Try a shorter VOD.")
             LOG.warning("VOD downloader did not produce an MP4 (exit status %s)", result)
             raise ImportFailure("Couldn’t fetch this VOD. Check that it is public and still available.")
@@ -147,8 +161,12 @@ class ImportJob:
     canceled: Event = field(default_factory=Event)
     state: str = "fetching"
     error: str | None = None
+    peak_bytes: int = 0
     expiry: Timer | None = None
     stream: "MediaStream | None" = None
+
+    def report_bytes(self, size):
+        self.peak_bytes = max(self.peak_bytes, size)
 
 
 class MediaStream(FileWrapper):
@@ -197,13 +215,18 @@ class ImportQueue:
         legacy = work_dir / "active-vod"
         if legacy.exists():
             shutil.rmtree(legacy)
+        interrupted_sizes = {}
+        if self.jobs_root.exists():
+            interrupted_sizes = {
+                folder.name: workspace_size(folder) for folder in self.jobs_root.iterdir() if folder.is_dir()
+            }
+        self.store.fail_interrupted_imports(interrupted_sizes)
         if self.jobs_root.exists():
             shutil.rmtree(self.jobs_root)
         self.jobs_root.mkdir(parents=True, exist_ok=True)
-        self.store.fail_interrupted_imports()
 
     def _active_count_locked(self, owner_id):
-        return sum(1 for job in self.jobs.values() if job.owner_id == owner_id and not job.canceled.is_set())
+        return sum(1 for job in self.jobs.values() if job.owner_id == owner_id)
 
     def usage_for(self, owner_id):
         with self.lock:
@@ -267,7 +290,7 @@ class ImportQueue:
         error = None
         media_size = 0
         try:
-            self.downloader(job.url, job.folder, job.canceled, job.max_bytes)
+            self.downloader(job.url, job.folder, job.canceled, job.max_bytes, job.report_bytes)
             if not job.canceled.is_set():
                 media = job.folder / "recording.mp4"
                 if media.is_file():
@@ -278,13 +301,12 @@ class ImportQueue:
             LOG.exception("Unexpected VOD import error")
             error = "The import server couldn’t finish the download."
         with self.lock:
+            if (job.canceled.is_set() or error is not None) and job.folder.exists():
+                job.report_bytes(workspace_size(job.folder))
             if job.canceled.is_set():
-                canceled_bytes = workspace_size(job.folder) if job.folder.exists() else 0
-                self.store.record_import_update(job.id, "canceled", bytes_size=canceled_bytes)
+                self.store.record_import_update(job.id, "canceled", bytes_size=job.peak_bytes)
                 self._remove_locked(job.id)
                 return
-            if error is not None and media_size == 0 and job.folder.exists():
-                media_size = workspace_size(job.folder)
             if error is None and media_size > 0:
                 usage = self.store.get_usage(
                     job.owner_id,
@@ -299,7 +321,7 @@ class ImportQueue:
                     error = f"This VOD exceeds your remaining daily download limit ({limit_gib:.1f} GiB)."
             job.state = "failed" if error else "ready"
             job.error = error
-            self.store.record_import_update(job.id, job.state, bytes_size=media_size)
+            self.store.record_import_update(job.id, job.state, bytes_size=max(media_size, job.peak_bytes) if error else media_size)
             if error and job.folder.exists():
                 shutil.rmtree(job.folder)
             job.expiry = Timer(self.retention, self._expire, args=(job.id,))
@@ -392,8 +414,7 @@ class RateLimiter:
                 for k in stale:
                     del self.hits[k]
                 if len(self.hits) >= self.max_keys:
-                    oldest_key = min(self.hits, key=lambda k: self.hits[k][-1])
-                    del self.hits[oldest_key]
+                    return False
             recent = [stamp for stamp in self.hits.get(key, ()) if stamp > cutoff]
             if len(recent) >= self.limit:
                 self.hits[key] = recent
@@ -403,14 +424,21 @@ class RateLimiter:
             return True
 
 
-def _client_ip():
-    fly_ip = (request.headers.get("Fly-Client-IP") or "").strip()
-    if fly_ip:
-        return fly_ip
-    forwarded = (request.headers.get("X-Forwarded-For") or "").strip()
-    if forwarded:
-        return forwarded.split(",", 1)[0].strip()
-    return request.remote_addr or "unknown"
+def _client_ip(trust_fly_proxy):
+    candidates = [request.remote_addr]
+    if trust_fly_proxy:
+        candidates.insert(0, request.headers.get("Fly-Client-IP"))
+    for candidate in candidates:
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        if isinstance(address, ipaddress.IPv6Address):
+            if address.ipv4_mapped:
+                return str(address.ipv4_mapped)
+            return str(ipaddress.ip_network((address, 64), strict=False))
+        return str(address)
+    return "unknown"
 
 
 def _extract_bearer_token(header_value):
@@ -440,6 +468,7 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
         VOD_MAX_OAUTH_STATES=int(os.environ.get("VOD_MAX_OAUTH_STATES", MAX_OAUTH_STATES)),
         VOD_AUTH_START_RATE_LIMIT=int(os.environ.get("VOD_AUTH_START_RATE_LIMIT", 20)),
         VOD_AUTH_START_RATE_WINDOW=int(os.environ.get("VOD_AUTH_START_RATE_WINDOW", 60)),
+        VOD_TRUST_FLY_PROXY=os.environ.get("VOD_TRUST_FLY_PROXY") == "1",
         VOD_PUBLIC_BASE_URL=os.environ.get("VOD_PUBLIC_BASE_URL", ""),
         GOOGLE_CLIENT_ID=os.environ.get("GOOGLE_CLIENT_ID", ""),
         GOOGLE_CLIENT_SECRET=os.environ.get("GOOGLE_CLIENT_SECRET", ""),
@@ -471,11 +500,11 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
         userinfo_url=app.config["GOOGLE_USERINFO_URL"],
     )
 
-    def fetch(url, folder, canceled, max_bytes):
-        download_vod(url, folder, canceled, max_bytes=max_bytes, timeout=app.config["VOD_TIMEOUT"])
+    def fetch(url, folder, canceled, max_bytes, report_bytes):
+        download_vod(url, folder, canceled, max_bytes=max_bytes, timeout=app.config["VOD_TIMEOUT"], report_bytes=report_bytes)
 
     if downloader is not None:
-        def wrapped_downloader(url, folder, canceled, max_bytes):
+        def wrapped_downloader(url, folder, canceled, max_bytes, report_bytes):
             return downloader(url, folder, canceled)
     else:
         wrapped_downloader = fetch
@@ -548,7 +577,7 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
 
     @app.get("/v1/auth/google/start")
     def google_start():
-        if not auth_start_limiter.allow(_client_ip()):
+        if not auth_start_limiter.allow(_client_ip(app.config["VOD_TRUST_FLY_PROXY"])):
             return {"error": "Too many sign-in attempts. Wait a minute and try again."}, 429
         return_to = (request.args.get("return_to") or "").strip()
         if not is_allowed_return_to(return_to, origins):
@@ -580,6 +609,8 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
                 mimetype="text/plain",
             )
         code_verifier, return_to, client_nonce_hash = saved
+        if not is_allowed_return_to(return_to, origins):
+            return {"error": "Invalid return URL for sign-in."}, 400
         if request.args.get("error"):
             reason = "canceled" if request.args.get("error") == "access_denied" else "failed"
             return redirect(build_return_url(return_to, {"auth_error": reason}), code=302)

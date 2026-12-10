@@ -6,6 +6,7 @@ table inet clipper_egress {
         type filter hook output priority filter; policy accept;
 
         ct direction reply accept
+        oifname "lo" counter reject with icmpx type admin-prohibited
         ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
         ip6 daddr fdaa::3 udp dport 53 accept
         ip6 daddr fdaa::3 tcp dport 53 accept

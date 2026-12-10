@@ -34,7 +34,7 @@ Create a Google OAuth 2.0 **Web application** client in Google Cloud Console wit
 https://YOUR_APP_NAME.fly.dev/v1/auth/google/callback
 ```
 
-**Fly.io:** From the repository root, create an app with an available name and a volume in the configured region, then set your Google OAuth secrets:
+**Fly.io:** From the repository root, create an app with an available name and a volume in the configured region, then set your Google OAuth secrets. For your own app, replace the pinned `VOD_PUBLIC_BASE_URL` in `fly.toml` with your app's public URL. Only enable `VOD_TRUST_FLY_PROXY` behind Fly Proxy and do not expose the backend listener directly to untrusted clients.
 
 ```sh
 fly apps create YOUR_APP_NAME
@@ -66,6 +66,8 @@ docker run --rm -p 127.0.0.1:8080:8080 \
 ```
 
 Use `http://127.0.0.1:8080` and `local-dev-only` in the editor. For a server bound to IPv6 loopback, use `http://localhost:<port>` rather than an IPv6 literal; the browser policy does not accept literal IPv6 hosts in its HTTP allowlist.
+
+When testing Google sign-in locally, serve the directory containing the `clipper` checkout instead of the repository root, and open `http://localhost:8000/clipper/app/`. OAuth return URLs must be under `/clipper/` on an allowed origin.
 
 For backend unit tests, use Python 3.11+ and run `python3 -m pip install -r vod-api/requirements.txt` in a virtual environment, then `python3 -m unittest discover -s vod-api` from the repository root. Run the browser logic tests with `node --test`.
 
