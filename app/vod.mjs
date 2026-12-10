@@ -43,6 +43,7 @@ export async function importVod(vod, api, key, {
   const imports = `${api}/v1/imports`;
   const headers = { Authorization: `Bearer ${key}` };
   const options = { headers, credentials: "omit", redirect: "error" };
+  const showCanceled = () => onStage("canceled");
   let job;
   async function request(url, init) {
     let response;
@@ -58,6 +59,7 @@ export async function importVod(vod, api, key, {
     }
     return response;
   }
+  signal.addEventListener("abort", showCanceled, { once: true });
   try {
     onStage("starting");
     signal.throwIfAborted();
@@ -74,6 +76,7 @@ export async function importVod(vod, api, key, {
     onStage("fetching");
     while (true) {
       const status = await (await request(job)).json();
+      signal.throwIfAborted();
       if (status.state === "ready") break;
       if (status.state === "failed") throw new Error(status.error || "The import server couldn’t fetch this VOD.");
       if (status.state !== "fetching") throw new Error("The import server returned an unknown job status.");
@@ -91,6 +94,7 @@ export async function importVod(vod, api, key, {
     if (!blob.size) throw new Error("The import server returned an empty recording.");
     return new File([blob], vod.filename, { type: "video/mp4" });
   } finally {
+    signal.removeEventListener("abort", showCanceled);
     if (job) void fetcher(job, { ...options, method: "DELETE", keepalive: true }).catch(() => {});
   }
 }

@@ -210,6 +210,7 @@ const vodStages = {
   starting: "Starting import…",
   fetching: "Fetching the full VOD on the server. Long recordings may take a while…",
   downloading: "Downloading the full recording into this browser…",
+  canceled: "VOD import canceled.",
 };
 
 $("vod-import").addEventListener("submit", async event => {
@@ -247,7 +248,7 @@ $("vod-import").addEventListener("submit", async event => {
       onStage: stage => { status.textContent = vodStages[stage]; },
     });
   } catch (error) {
-    status.textContent = vodController.signal.aborted ? "VOD import canceled." : error.message;
+    if (!vodController.signal.aborted) status.textContent = error.message;
   } finally {
     const canceled = document.activeElement === $("vod-cancel");
     vodController = null;
