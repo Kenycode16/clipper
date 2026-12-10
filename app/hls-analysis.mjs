@@ -21,9 +21,9 @@ export function hlsAudioWindows(spikes, duration) {
   return windows.sort((a, b) => a.start - b.start);
 }
 
-async function openInput({ playlistUrl, fetcher }, signal) {
+async function openInput({ playlistUrl, fetcher }, signal, loadMedia = () => import("./vendor/mediabunny/mediabunny.min.mjs")) {
   signal?.throwIfAborted();
-  const media = await import("./vendor/mediabunny/mediabunny.min.mjs");
+  const media = await loadMedia();
   signal?.throwIfAborted();
   const input = new media.Input({
     formats: media.HLS_FORMATS,
@@ -36,44 +36,56 @@ async function openInput({ playlistUrl, fetcher }, signal) {
       parallelism: 1,
     }),
   });
+  let closed = false;
   function close() {
-    input.dispose();
+    if (closed) return;
+    closed = true;
     signal?.removeEventListener("abort", close);
+    input.dispose();
   }
   signal?.addEventListener("abort", close, { once: true });
   return { input, media, close };
 }
 
-export async function scanHlsAudio(source, windows, onProgress, signal) {
+export async function scanHlsAudio(source, windows, onProgress, signal, loadMedia) {
   const levels = [];
   let lastError;
-  for (const [index, { start, end }] of windows.entries()) {
-    const { input, media, close } = await openInput(source, signal);
-    try {
-      const track = await input.getPrimaryAudioTrack();
-      if (!track || !await track.canDecode()) throw new Error("Could not decode HLS audio.");
-      const meter = createLevelMeter();
-      let buffer = new Float32Array(0);
-      for await (const sample of new media.AudioSampleSink(track).samples(start, end)) {
-        try {
-          signal?.throwIfAborted();
-          const size = sample.numberOfFrames * sample.numberOfChannels;
-          if (buffer.length < size) buffer = new Float32Array(size);
-          sample.copyTo(buffer, { format: "f32", planeIndex: 0 });
-          const frames = Math.min(sample.numberOfFrames, Math.floor((end - sample.timestamp) * sample.sampleRate));
-          meter.add(sample.timestamp - start, sample.sampleRate, sample.numberOfChannels, frames, buffer);
-        } finally {
-          sample.close();
-        }
-      }
-      levels.push(...meter.levels().map(level => ({ ...level, time: start + level.time })));
-    } catch (error) {
+  let opened;
+  try {
+    for (const [index, { start, end }] of windows.entries()) {
       signal?.throwIfAborted();
-      lastError = error;
-    } finally {
-      close();
+      opened ??= await openInput(source, signal, loadMedia);
+      const { input, media } = opened;
+      try {
+        const track = await input.getPrimaryAudioTrack();
+        if (!track || !await track.canDecode()) throw new Error("Could not decode HLS audio.");
+        const meter = createLevelMeter();
+        let buffer = new Float32Array(0);
+        for await (const sample of new media.AudioSampleSink(track).samples(start, end)) {
+          try {
+            signal?.throwIfAborted();
+            const size = sample.numberOfFrames * sample.numberOfChannels;
+            if (buffer.length < size) buffer = new Float32Array(size);
+            sample.copyTo(buffer, { format: "f32", planeIndex: 0 });
+            const frames = Math.min(sample.numberOfFrames, Math.floor((end - sample.timestamp) * sample.sampleRate));
+            meter.add(sample.timestamp - start, sample.sampleRate, sample.numberOfChannels, frames, buffer);
+          } finally {
+            sample.close();
+          }
+        }
+        signal?.throwIfAborted();
+        levels.push(...meter.levels().map(level => ({ ...level, time: start + level.time })));
+      } catch (error) {
+        signal?.throwIfAborted();
+        opened.close();
+        opened = undefined;
+        lastError = error;
+      }
+      onProgress?.(Math.round((index + 1) * 100 / windows.length));
+      signal?.throwIfAborted();
     }
-    onProgress?.(Math.round((index + 1) * 100 / windows.length));
+  } finally {
+    opened?.close();
   }
   if (!levels.length && lastError) throw lastError;
   return levels;
