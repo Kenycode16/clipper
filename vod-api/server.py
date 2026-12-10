@@ -334,9 +334,12 @@ class ImportQueue:
             self.store.record_import_update(job.id, job.state, bytes_size=max(media_size, job.peak_bytes) if error else media_size)
             if error and job.folder.exists():
                 shutil.rmtree(job.folder)
-            job.expiry = Timer(self.retention, self._expire, args=(job.id,))
-            job.expiry.daemon = True
-            job.expiry.start()
+            self._schedule_expiry_locked(job)
+
+    def _schedule_expiry_locked(self, job):
+        job.expiry = Timer(self.retention, self._expire, args=(job.id,))
+        job.expiry.daemon = True
+        job.expiry.start()
 
     def _remove_locked(self, job_id):
         job = self.jobs.pop(job_id, None)
@@ -354,6 +357,9 @@ class ImportQueue:
         with self.lock:
             job = self.jobs.get(job_id)
             if not job:
+                return
+            if job.stream is not None and not job.stream.file.closed:
+                self._schedule_expiry_locked(job)
                 return
             if job.state == "fetching":
                 job.canceled.set()

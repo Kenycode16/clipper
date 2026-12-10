@@ -811,3 +811,23 @@ class ImportTests(unittest.TestCase):
             self.assertEqual(list(response.response), [])
             next_path, _ = self.start()
             self.expect(lambda: self.client.get(next_path, headers=self.alice_headers).json["state"] == "ready")
+
+    def test_retention_defers_cleanup_until_video_transfer_closes(self):
+        self.recording = b"x" * (128 * 1024)
+        path, job_id = self.start()
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        queue = self.app.extensions["import_queue"]
+        job = queue.jobs[job_id]
+        with self.client.get(f"{path}/video", headers=self.alice_headers, buffered=False) as response:
+            self.assertEqual(response.status_code, 200)
+            expiry = job.expiry
+            expiry.cancel()
+            queue._expire(job_id)
+            self.assertIsNot(job.expiry, expiry)
+            self.assertEqual(response.get_data(), self.recording)
+
+        job.expiry.cancel()
+        queue._expire(job_id)
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).status_code, 404)
+        self.assertFalse(job.folder.exists())
