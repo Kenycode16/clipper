@@ -533,8 +533,13 @@ class ImportTests(unittest.TestCase):
                 "duration": 42, "thumbnail": first.thumbnail, "status": "new",
             }])
             self.assertEqual(page["next_cursor"], cursor_token)
+            completion = self.client.post("/v1/vod-completion", headers=self.alice_headers, json={
+                "url": second.url, "done": True,
+            })
+            self.assertEqual(completion.json["status"], "done")
             next_page = self.client.get(path, query_string={"cursor": cursor_token}, headers=self.alice_headers).json
             self.assertEqual(next_page["vods"][0]["id"], second.id)
+            self.assertEqual(next_page["vods"][0]["status"], "done")
             self.assertIsNone(next_page["next_cursor"])
             self.assertEqual(seen, [("twitch", "test", True, None), ("twitch", "test", True, cursor_token)])
             job, _ = self.start()

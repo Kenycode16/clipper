@@ -885,8 +885,7 @@ async function loadPrivateVod(vod, automatic, status, { reuse = false } = {}) {
   }
   if (recording) {
     const url = parseVodLink(vod.url ?? vod.vod_url ?? "")?.url;
-    const track = reuse || automatic || library?.catalog?.vods.some(item => item.url === url);
-    loadFile(recording, url && track ? { library, url, status, catalogOpen: reuse } : null);
+    loadFile(recording, url ? { library, url, status, catalogOpen: reuse } : null);
     status.textContent = reuse ? "Opening VOD for clipping…" : automatic ? "Automatic VOD opened." : "Private VOD imported.";
   }
   if (authToken) void refreshAccount();
