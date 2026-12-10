@@ -3,6 +3,7 @@ from datetime import datetime
 from unittest.mock import patch
 
 from chat_replay import chat_spikes, fetch_chat_replay, kick_window, twitch_window
+from channels import TwitchBaseIE, YoutubeDL
 
 
 def comment(id, second, *fragments):
@@ -12,6 +13,22 @@ def comment(id, second, *fragments):
 
 
 class ChatReplayTests(unittest.TestCase):
+    def test_twitch_replay_uses_default_client_id_without_loading_extractors(self):
+        with YoutubeDL() as ydl:
+            client_id = TwitchBaseIE(ydl)._CLIENT_ID
+        page = {"data": {"video": {"comments": {
+            "edges": [comment(1, 12, {"text": "POG"})], "pageInfo": {"hasNextPage": False},
+        }}}}
+
+        with patch("chat_replay.YoutubeDL", wraps=YoutubeDL) as downloader, \
+                patch("chat_replay.replay_json", return_value=page) as fetch:
+            replay = fetch_chat_replay("https://www.twitch.tv/videos/123", [15])
+
+        self.assertEqual(replay, {"available": True, "spikes": []})
+        downloader.assert_called_once_with(auto_init=False)
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.kwargs["headers"], {"Client-ID": client_id})
+
     def test_twitch_follows_cursor_and_filters_to_window(self):
         def page(edges):
             return {"data": {"video": {"comments": {"edges": edges, "pageInfo": {"hasNextPage": True}}}}}
