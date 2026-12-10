@@ -641,6 +641,14 @@ class StreamTests(unittest.TestCase):
             self.client.get(proxy)
         self.assert_released()
 
+    def test_playlist_head_requests_are_free(self):
+        proxy = self.open().json["preview"]["proxy"]
+        head = self.client.head(proxy)
+        self.assertEqual(head.status_code, 200)
+        self.assertEqual(head.data, b"")
+        self.assertEqual(self.client.get("/v1/auth/me", headers=self.alice_headers).json["usage"]["daily_bytes_used"], 0)
+        self.assert_released()
+
     def test_busy_slots_are_bounded_per_account_and_released_on_truncated_playlists(self):
         proxy = self.open().json["preview"]["proxy"]
         bob_proxy = self.open(headers=self.bob_headers).json["preview"]["proxy"]

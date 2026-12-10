@@ -703,6 +703,8 @@ def create_app(
                     ).encode()
                 except StreamFailure as exc:
                     return {"error": str(exc)}, 502
+                if request.method == "HEAD":
+                    return Response(mimetype=PLAYLIST_TYPE)
                 if not budget.charge(owner_id, len(playlist)):
                     return daily_limit_reached()
                 return Response(playlist, mimetype=PLAYLIST_TYPE)
@@ -792,30 +794,37 @@ def create_app(
             return {"error": "This clip is already being downloaded."}, 409
         owner_id = g.user["id"]
         stream, size = media
-        granted = budget.reserve(owner_id, size)
-        if granted < size:
-            try:
-                stream.close()
-            finally:
-                budget.settle(owner_id, granted, 0)
-            return daily_limit_reached()
-        if not deliveries.acquire(owner_id):
-            try:
-                stream.close()
-            finally:
-                budget.settle(owner_id, granted, 0)
-            return {"code": "delivery_busy", "error": "The VOD server is busy delivering clips. Try again shortly."}, 503
+        granted = 0
+        acquired = handed_off = False
+        try:
+            granted = budget.reserve(owner_id, size)
+            if granted < size:
+                return daily_limit_reached()
+            if not deliveries.acquire(owner_id):
+                return {"code": "delivery_busy", "error": "The VOD server is busy delivering clips. Try again shortly."}, 503
+            acquired = True
 
-        def finish(sent):
-            try:
-                budget.settle(owner_id, granted, sent)
-            finally:
-                deliveries.release(owner_id)
+            def finish(sent):
+                try:
+                    budget.settle(owner_id, granted, sent)
+                finally:
+                    deliveries.release(owner_id)
 
-        body = UpstreamBody(stream.file, finish, limit=size, deadline=CLIP_DELIVERY_DEADLINE)
-        response = Response(body, mimetype="video/mp4", direct_passthrough=True)
-        response.call_on_close(body.close)
-        response.content_length = size
-        return response
+            body = UpstreamBody(stream.file, finish, limit=size, deadline=CLIP_DELIVERY_DEADLINE)
+            response = Response(body, mimetype="video/mp4", direct_passthrough=True)
+            response.call_on_close(body.close)
+            response.content_length = size
+            handed_off = True
+            return response
+        finally:
+            if not handed_off:
+                try:
+                    stream.close()
+                finally:
+                    try:
+                        budget.settle(owner_id, granted, 0)
+                    finally:
+                        if acquired:
+                            deliveries.release(owner_id)
 
     return app

@@ -1,4 +1,5 @@
 import io
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -290,6 +291,20 @@ class ClipApiTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"{path}/video", headers=self.alice).status_code, 429)
         budget.settle(owner, held, 0)
         self.assertEqual(self.app.extensions["delivery_gate"].active, {})
+        self.assertEqual(self.client.get(f"{path}/video", headers=self.alice).data, b"native clip")
+
+    def test_reservation_failure_closes_the_clip_file(self):
+        self.release.set()
+        response = self.client.post("/v1/clips", json={"url": TWITCH_URL, "start": 0, "end": 5}, headers=self.alice)
+        path = f"/v1/clips/{response.json['id']}"
+        self.wait_for(path, self.alice, "ready")
+        budget = self.app.extensions["transfer_budget"]
+        with patch.object(budget, "reserve", side_effect=sqlite3.OperationalError("database is locked")), \
+                self.assertRaises(sqlite3.OperationalError):
+            self.client.get(f"{path}/video", headers=self.alice)
+        self.assertEqual((budget.reserved, self.app.extensions["delivery_gate"].active), ({}, {}))
+        job = self.app.extensions["clip_queue"].jobs[response.json["id"]]
+        self.assertTrue(job.stream.file.closed)
         self.assertEqual(self.client.get(f"{path}/video", headers=self.alice).data, b"native clip")
 
     def test_canceled_clip_disappears(self):
