@@ -294,7 +294,7 @@ function activityFocus(analysis, crop, sourceWidth, avoid) {
   const size = crop / sourceWidth * cells;
   let weights = analysis.activity;
   if (avoid) {
-    const penalty = -Math.max(1, ...weights);
+    const penalty = -1 - weights.reduce((sum, weight) => sum + Math.max(0, weight), 0);
     const margin = Math.ceil(cells * 0.01);
     const start = Math.floor(avoid.x * cells) - margin, end = Math.ceil((avoid.x + avoid.width) * cells) + margin;
     weights = weights.map((weight, i) => i >= start && i < end ? penalty : weight);
