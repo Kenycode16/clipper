@@ -80,7 +80,7 @@
             <div class="stage">
               <div class="stage-label"><span>LIVE PREVIEW</span><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="4.5"/><path d="M8 0v5m0 6v5M0 8h5m6 0h5"/></svg></div>
               <div class="portrait">
-                <canvas id="preview" width="720" height="1280" aria-label="Vertical clip preview" hidden></canvas>
+                <canvas id="preview" width="1080" height="1920" aria-label="Vertical clip preview" hidden></canvas>
                 <div id="empty-preview" class="empty-preview">
                   <div class="frame-corner corner-tl" aria-hidden="true"></div><div class="frame-corner corner-tr" aria-hidden="true"></div><div class="frame-corner corner-bl" aria-hidden="true"></div><div class="frame-corner corner-br" aria-hidden="true"></div>
                   <div class="preview-reticle" aria-hidden="true"><span>↗</span></div>
@@ -90,7 +90,7 @@
                 </div>
               </div>
               <div id="playback" class="playback" hidden><button type="button" id="play" class="button small">▶ Play</button><input type="range" id="scrub" step="0.01" aria-label="Preview position"><span id="position" aria-hidden="true">0:00.00</span></div>
-              <div class="stage-bottom"><span>PORTRAIT CANVAS</span><span>720 × 1280</span></div>
+              <div class="stage-bottom"><span>PORTRAIT CANVAS</span><span>1080 × 1920</span></div>
             </div>
             <div class="preview-note"><span aria-hidden="true">↳</span> Made for shorts. Ready for the feed.</div>
           </div>
@@ -104,7 +104,29 @@
               <label>CLIP TITLE (ALSO THE FILE NAME)<input type="text" id="title" maxlength="80" placeholder="Name your next big moment"></label>
               <label>ON-SCREEN CAPTION (OPTIONAL)<textarea id="caption" rows="3" maxlength="140" placeholder="Type text to show on the video"></textarea></label>
               <label>CAPTION STYLE<select id="caption-style"><option value="outline">Outlined text</option><option value="box">Solid background</option></select></label>
+              <label>VERTICAL LAYOUT<select id="layout"><option value="single">Single crop</option><option value="split">Facecam + gameplay</option></select></label>
               <div id="framing" class="framing-control framing" hidden><label for="crop"><span id="crop-axis">Shift the frame left or right</span> <span id="crop-value" aria-hidden="true">50%</span></label><input type="range" id="crop" min="0" max="100" value="50"><div class="range-labels"><span id="crop-min">Left</span><span>CENTER</span><span id="crop-max">Right</span></div></div>
+              <div id="split-framing" class="split-framing" hidden>
+                <p class="feedback">Zoom in to isolate each region, then move the crop around the recording.</p>
+                <fieldset class="framing framing-control">
+                  <legend>FACECAM · TOP</legend>
+                  <label for="facecam-zoom">Zoom <span class="framing-value" id="facecam-zoom-value" aria-hidden="true"></span></label>
+                  <input type="range" id="facecam-zoom" min="100" max="800" step="5">
+                  <label for="facecam-x">Left ↔ right <span class="framing-value" id="facecam-x-value" aria-hidden="true"></span></label>
+                  <input type="range" id="facecam-x" min="0" max="100">
+                  <label for="facecam-y">Top ↕ bottom <span class="framing-value" id="facecam-y-value" aria-hidden="true"></span></label>
+                  <input type="range" id="facecam-y" min="0" max="100">
+                </fieldset>
+                <fieldset class="framing framing-control">
+                  <legend>GAMEPLAY · BOTTOM</legend>
+                  <label for="gameplay-zoom">Zoom <span class="framing-value" id="gameplay-zoom-value" aria-hidden="true"></span></label>
+                  <input type="range" id="gameplay-zoom" min="100" max="800" step="5">
+                  <label for="gameplay-x">Left ↔ right <span class="framing-value" id="gameplay-x-value" aria-hidden="true"></span></label>
+                  <input type="range" id="gameplay-x" min="0" max="100">
+                  <label for="gameplay-y">Top ↕ bottom <span class="framing-value" id="gameplay-y-value" aria-hidden="true"></span></label>
+                  <input type="range" id="gameplay-y" min="0" max="100">
+                </fieldset>
+              </div>
               <p id="trim-status" class="feedback" role="status"></p>
               <p id="export-hint" class="feedback">Preparing the download takes about as long as the clip. Keep this tab visible.</p>
             </fieldset>

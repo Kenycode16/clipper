@@ -49,6 +49,29 @@ export function coverFrame({ width, height }, sourceWidth, sourceHeight, crop) {
   ];
 }
 
+export function splitFrame({ width, height }, sourceWidth, sourceHeight, { facecam, gameplay }) {
+  const boundary = Math.round(height / 3);
+  return [[0, boundary, facecam], [boundary, height - boundary, gameplay]].map(([top, paneHeight, region]) => {
+    const scale = Math.max(width / sourceWidth, paneHeight / sourceHeight) * region.zoom / 100;
+    const w = Math.min(sourceWidth, width / scale);
+    const h = Math.min(sourceHeight, paneHeight / scale);
+    return {
+      source: [(sourceWidth - w) * region.x / 100, (sourceHeight - h) * region.y / 100, w, h],
+      destination: [0, top, width, paneHeight],
+    };
+  });
+}
+
+export function drawLayout(canvas, sourceWidth, sourceHeight, clip, draw) {
+  if (clip.layout === "split") {
+    for (const { source, destination } of splitFrame(canvas, sourceWidth, sourceHeight, clip)) {
+      draw(...source, ...destination);
+    }
+  } else {
+    draw(...coverFrame(canvas, sourceWidth, sourceHeight, clip.crop));
+  }
+}
+
 export function drawCaption(canvas, caption, captionStyle = "outline") {
   const { width, height } = canvas;
   const ctx = canvas.getContext("2d");
@@ -82,11 +105,11 @@ export function drawCaption(canvas, caption, captionStyle = "outline") {
   });
 }
 
-export function drawFrame(canvas, video, { crop, caption, captionStyle }) {
+export function drawFrame(canvas, video, clip) {
   const ctx = canvas.getContext("2d");
   if (video.readyState < 2) return;
-  ctx.drawImage(video, ...coverFrame(canvas, video.videoWidth, video.videoHeight, crop));
-  drawCaption(canvas, caption, captionStyle);
+  drawLayout(canvas, video.videoWidth, video.videoHeight, clip, (...rect) => ctx.drawImage(video, ...rect));
+  drawCaption(canvas, clip.caption, clip.captionStyle);
 }
 
 function waitForVideo(video, event) {

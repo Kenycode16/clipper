@@ -55,3 +55,20 @@ test("burns captions in and adds silent AAC only when audio is absent", () => {
   assert.deepEqual(mappings(silent), ["[v]", "2:a:0"]);
   assert.deepEqual(mappings(encodeArgs(clip, false, null)), ["0:v:0", "1:a:0"]);
 });
+
+test("compatibility export stacks the facecam over gameplay before adding captions", () => {
+  const split = {
+    ...clip,
+    layout: "split",
+    facecam: { zoom: 200, x: 100, y: 0 },
+    gameplay: { zoom: 100, x: 0, y: 100 },
+  };
+  const sourceSize = { width: 1280, height: 720 };
+  const captioned = encodeArgs(split, true, 1, sourceSize);
+  const graph = option(captioned, "-filter_complex");
+  assert.match(graph, /crop=max\(1\\,iw\*0\.474609375\):max\(1\\,ih\*0\.5\):iw\*0\.525390625:ih\*0:exact=1,scale=1080:640/);
+  assert.match(graph, /crop=max\(1\\,iw\*0\.474609375\):max\(1\\,ih\*1\):iw\*0:ih\*0:exact=1,scale=1080:1280/);
+  assert.ok(graph.endsWith("[pane0][pane1]vstack[portrait];[portrait][1:v:0]overlay[v]"));
+  assert.deepEqual(mappings(captioned), ["[v]", "0:1"]);
+  assert.deepEqual(mappings(encodeArgs(split, false, null, sourceSize)), ["[portrait]", "1:a:0"]);
+});
