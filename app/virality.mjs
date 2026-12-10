@@ -20,6 +20,22 @@ export function replayAnchors(moments, duration) {
   return anchors;
 }
 
+export async function sampleStreamHighlights(source, duration, length, getReplay, onProgress, signal) {
+  const { hlsAudioWindows, scanHlsAudio } = await import("./hls-analysis.mjs");
+  const replay = await getReplay(replayAnchors([], duration));
+  let levels = [];
+  let audioError;
+  try {
+    levels = await scanHlsAudio(source, hlsAudioWindows(replay?.spikes ?? [], duration), onProgress, signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    audioError = error;
+  }
+  const audio = audioCandidates(levels, duration, length);
+  const candidates = replay?.spikes.length ? fuseCandidates(audio, replay.spikes, duration, length) : audio;
+  return { replay, levels, audioError, candidates };
+}
+
 export async function fetchReplaySpikes(api, token, url, anchors, { signal, fetcher = fetch } = {}) {
   const response = await fetcher(`${api}/v1/chat-replay`, {
     method: "POST", credentials: "omit", redirect: "error", signal,

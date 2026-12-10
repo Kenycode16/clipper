@@ -24,6 +24,14 @@ test("scores stay within 0–100, explain themselves and fall back to audio only
     { score: 6, reasons: [] });
 });
 
+test("gaps between sampled audio windows don't count as loud time", () => {
+  const levels = [
+    { time: 0.25, rms: 0.4 }, { time: 0.75, rms: 0.4 },
+    { time: 20.25, rms: 0.4 }, { time: 20.75, rms: 0.4 },
+  ];
+  assert.equal(audioFeatures(levels, { start: 0, end: 21, sustained: 0.4, background: 0.1 }).sustain, 1 / 3);
+});
+
 test("ranking orders by score and keeps scan order on ties", () => {
   const moments = [{ id: "a", score: 40 }, { id: "b", score: 90 }, { id: "c", score: 40 }];
   assert.deepEqual(rankMoments(moments, 2).map(({ id }) => id), ["b", "a"]);

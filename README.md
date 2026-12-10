@@ -28,6 +28,8 @@ For imported Twitch and Kick VODs, **Find highlights** samples public replay cha
 
 If the existing keyless Whisper engine below is enabled, **Analyze spoken hooks** opts the imported recording into sending the audio around up to three candidate peaks (up to 16 seconds each) for transcription. Spoken reactions can improve the score, and speech and replay timing can tighten the suggested bounds within the target length. The scanner does not attach transcripts as captions. Captions remain a separate action.
 
+For HLS sources, the scanner reads a resolved low-resolution playlist and optionally uses the playback source's fetch function for proxy fallback. It probes chat across the VOD, decodes audio around up to six chat spikes and at a few evenly spaced offsets (at most eight 20-second windows total), and samples frames inside the shortlisted clips. The browser requests only the segments needed to decode those windows, discards the media buffers, and sends only opted-in candidate WAVs to the in-memory transcription endpoint. The HLS playback source must be supplied by the streaming import flow.
+
 ### Enable server-side recognition
 
 - Install the optional engine alongside the server requirements with `python3 -m pip install faster-whisper==1.2.1`, or build the VOD Docker image with `--build-arg ENABLE_ASR=1`. Keep Google OAuth and allowed origins configured as for VOD imports. Images built without the optional engine still support imports.

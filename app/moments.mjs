@@ -12,7 +12,7 @@ export function audioFeatures(levels, moment) {
   const background = Math.max(moment.background, floor);
   const gainDb = 20 * Math.log10(Math.max(moment.sustained, background) / background);
   const inside = levels.filter(({ time }) => time >= moment.start && time < moment.end);
-  const spacing = inside.length > 1 ? (inside.at(-1).time - inside[0].time) / (inside.length - 1) : 0.5;
+  const spacing = inside.length > 1 ? Math.min(0.5, (inside.at(-1).time - inside[0].time) / (inside.length - 1)) : 0.5;
   const loudSeconds = inside.filter(({ rms }) => rms > background * 1.6).length * spacing;
   return { gainDb, spike: clamp(gainDb / 12), sustain: clamp(loudSeconds / 6) };
 }

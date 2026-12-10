@@ -25,47 +25,52 @@ export function pcmWav(samples) {
 }
 
 export async function extractClipAudio(file, { start, end }, signal) {
-  const { ALL_FORMATS, AudioSampleSink, BlobSource, Input } =
+  const { ALL_FORMATS, BlobSource, Input } =
     await import("./vendor/mediabunny/mediabunny.min.mjs");
   const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
   try {
-    signal?.throwIfAborted();
-    const track = await readPreferredAudioTrack(input);
-    if (!track) throw new Error("This recording has no audio track.");
-    if (!await track.canDecode()) throw new Error("This browser cannot decode this recording’s audio.");
-    const rate = await track.getSampleRate();
-    const context = new OfflineAudioContext(1, Math.max(1, Math.round((end - start) * sampleRate)), sampleRate);
-    const buffer = context.createBuffer(1, Math.ceil((end - start) * rate), rate);
-    const mono = buffer.getChannelData(0);
-    let hasAudio = false;
-    for await (const sample of new AudioSampleSink(track).samples(start, end)) {
-      try {
-        signal?.throwIfAborted();
-        const offset = Math.round((sample.timestamp - start) * rate);
-        const from = Math.max(0, -offset);
-        const count = Math.min(sample.numberOfFrames - from, mono.length - offset - from);
-        if (count <= 0) continue;
-        if (sample.sampleRate !== rate) throw new Error("This recording’s audio sample rate changed.");
-        const channelData = new Float32Array(count);
-        for (let channel = 0; channel < sample.numberOfChannels; channel++) {
-          sample.copyTo(channelData, { planeIndex: channel, frameOffset: from, frameCount: count, format: "f32-planar" });
-          for (let i = 0; i < count; i++) mono[offset + from + i] += channelData[i] / sample.numberOfChannels;
-        }
-        hasAudio = true;
-      } finally {
-        sample.close();
-      }
-    }
-    if (!hasAudio) throw new Error("There is no audio in this clip.");
-    signal?.throwIfAborted();
-    const source = context.createBufferSource();
-    source.buffer = buffer;
-    source.connect(context.destination);
-    source.start();
-    return pcmWav((await context.startRendering()).getChannelData(0));
+    return await extractInputAudio(input, { start, end }, signal);
   } finally {
     input.dispose();
   }
+}
+
+export async function extractInputAudio(input, { start, end }, signal) {
+  const { AudioSampleSink } = await import("./vendor/mediabunny/mediabunny.min.mjs");
+  signal?.throwIfAborted();
+  const track = await readPreferredAudioTrack(input);
+  if (!track) throw new Error("This recording has no audio track.");
+  if (!await track.canDecode()) throw new Error("This browser cannot decode this recording’s audio.");
+  const rate = await track.getSampleRate();
+  const context = new OfflineAudioContext(1, Math.max(1, Math.round((end - start) * sampleRate)), sampleRate);
+  const buffer = context.createBuffer(1, Math.ceil((end - start) * rate), rate);
+  const mono = buffer.getChannelData(0);
+  let hasAudio = false;
+  for await (const sample of new AudioSampleSink(track).samples(start, end)) {
+    try {
+      signal?.throwIfAborted();
+      const offset = Math.round((sample.timestamp - start) * rate);
+      const from = Math.max(0, -offset);
+      const count = Math.min(sample.numberOfFrames - from, mono.length - offset - from);
+      if (count <= 0) continue;
+      if (sample.sampleRate !== rate) throw new Error("This recording’s audio sample rate changed.");
+      const channelData = new Float32Array(count);
+      for (let channel = 0; channel < sample.numberOfChannels; channel++) {
+        sample.copyTo(channelData, { planeIndex: channel, frameOffset: from, frameCount: count, format: "f32-planar" });
+        for (let i = 0; i < count; i++) mono[offset + from + i] += channelData[i] / sample.numberOfChannels;
+      }
+      hasAudio = true;
+    } finally {
+      sample.close();
+    }
+  }
+  if (!hasAudio) throw new Error("There is no audio in this clip.");
+  signal?.throwIfAborted();
+  const source = context.createBufferSource();
+  source.buffer = buffer;
+  source.connect(context.destination);
+  source.start();
+  return pcmWav((await context.startRendering()).getChannelData(0));
 }
 
 async function captionRequest(api, token, path, init, fetcher) {
