@@ -9,7 +9,7 @@ function random(seed) {
   return () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32;
 }
 
-function frame(index, { cam, hud, bars = 0, action = [0, W] } = {}) {
+function frame(index, { cam, hud, bars = 0, action = [0, W], tone = [210, 150, 120] } = {}) {
   const rand = random(index + 1);
   const pixels = new Uint8ClampedArray(W * H * 4);
   const blocks = Array.from({ length: (W / 8 + 1) * (H / 8 + 1) }, () => [rand() * 200, rand() * 200, rand() * 200]);
@@ -26,7 +26,7 @@ function frame(index, { cam, hud, bars = 0, action = [0, W] } = {}) {
       if (cam && x >= cam.x && x < cam.x + cam.width && y >= cam.y && y < cam.y + cam.height) {
         const border = x < cam.x + 2 || x >= cam.x + cam.width - 2 || y < cam.y + 2 || y >= cam.y + cam.height - 2;
         const head = Math.hypot(x - (cam.x + cam.width / 2 + (index % 5) * 2 - 4), y - (cam.y + cam.height / 2)) < cam.height / 3;
-        color = border ? [250, 250, 250] : head ? [210, 150, 120] : [40 + index * 3, 40, 50];
+        color = border ? [250, 250, 250] : head ? tone : [40 + index * 3, 40, 50];
       }
       pixels.set([...color, 255], p);
     }
@@ -61,6 +61,13 @@ test("skips a static bordered HUD panel and finds the live facecam", () => {
   const { facecam } = analyzeFrames(frames({ cam, hud }), W, H);
   assert.equal(facecam.method, "border");
   assert.equal(describeCorner(facecam.rect), "bottom-left");
+});
+
+test("finds a bordered facecam with a darker skin tone", () => {
+  const cam = { x: 8, y: 80, width: 64, height: 56 };
+  const { facecam } = analyzeFrames(frames({ cam, tone: [80, 50, 35] }), W, H);
+  assert.equal(facecam?.method, "border");
+  assert.ok(facecam.confidence >= 0.6);
 });
 
 test("ignores a bordered box with changing content but no person", () => {
