@@ -27,7 +27,7 @@ from auth import (
 )
 from clips import MAX_CLIP_SECONDS, ClipQueue, fetch_clip, parse_clip_range
 from channels import ChannelNotFound, ChannelWatcher, discover_channel, parse_channel
-from chat_replay import MAX_ANCHORS, MAX_OFFSET, fetch_chat_replay
+from chat_replay import MAX_ANCHORS, MAX_OFFSET, ReplayBusy, ReplayDeadlineExceeded, fetch_chat_replay
 from streams import (
     BYTE_RANGE,
     GRANT_TTL,
@@ -772,6 +772,10 @@ def create_app(
             return {"error": "Chat replay is busy. Try again in a moment."}, 429
         try:
             return chat_replay(vod[0], anchors)
+        except ReplayBusy:
+            return {"error": "Chat replay is busy. Try again in a moment."}, 429
+        except ReplayDeadlineExceeded:
+            return {"error": "Chat replay timed out. Try again in a moment."}, 503
         finally:
             chat_slot.release()
 

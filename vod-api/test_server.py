@@ -1,6 +1,6 @@
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import http.client
 import sqlite3
 import urllib.error
@@ -11,6 +11,7 @@ from threading import Event, Thread
 
 from auth import GoogleOAuthClient, OAuthError, is_allowed_return_to
 from channels import Archive, Snapshot
+from chat_replay import ReplayBusy, ReplayDeadlineExceeded
 from server import RateLimiter, create_app, parse_vod_url
 from streams import GRANT_TTL, StreamFailure
 
@@ -394,6 +395,9 @@ class StreamTests(unittest.TestCase):
             "https://cdn.example/vod/480p30/0.mp4": ("video/mp4", b"segment-zero" * 100),
             "https://other.example/seg/1.mp4": ("text/html", b"segment-one"),
         }
+        self.chat_replay = Mock(
+            side_effect=lambda url, anchors: {"available": url == TWITCH_URL and anchors == [60], "spikes": []},
+        )
         self.app = create_app(
             {
                 "TESTING": True,
@@ -407,7 +411,7 @@ class StreamTests(unittest.TestCase):
             oauth_client=FakeGoogleOAuth(),
             clock=lambda: self.now,
             channel_catalog=lambda *args, **kwargs: self.channel_catalog(*args, **kwargs),
-            chat_replay=lambda url, anchors: {"available": url == TWITCH_URL and anchors == [60], "spikes": []},
+            chat_replay=self.chat_replay,
             stream_resolver=lambda url: (self.resolve_hook or self.resolve)(url),
             upstream_opener=self.open_upstream,
         )
@@ -865,6 +869,15 @@ class StreamTests(unittest.TestCase):
             response = self.client.post(path, json=body, headers=self.alice_headers)
             self.assertEqual(response.json, {"available": True, "spikes": []})
         self.assertEqual(self.client.post(path, json=body, headers=self.alice_headers).status_code, 429)
+
+    def test_chat_replay_returns_retryable_errors_and_releases_slot(self):
+        body = {"url": TWITCH_URL, "anchors": [60]}
+        self.chat_replay.side_effect = [ReplayBusy, ReplayDeadlineExceeded, {"available": True, "spikes": []}]
+        for expected in (429, 503, 200):
+            response = self.client.post("/v1/chat-replay", json=body, headers=self.alice_headers)
+            self.assertEqual(response.status_code, expected)
+            if expected != 200:
+                self.assertIn("Try again", response.json["error"])
 
 
 if __name__ == "__main__":
