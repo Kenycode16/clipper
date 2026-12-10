@@ -39,9 +39,9 @@ function waitToPoll(ms, signal) {
 }
 
 export async function importVod(vod, api, key, {
-  signal, onStage, fetcher = fetch, pollInterval,
+  signal, onStage, fetcher = fetch, pollInterval, reuse = false,
 }) {
-  return receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval });
+  return receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval, reuse });
 }
 
 export async function openImportedVod(vod, api, key, {
@@ -51,7 +51,7 @@ export async function openImportedVod(vod, api, key, {
   return receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval, existingJob: vod.id });
 }
 
-async function receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval, existingJob }) {
+async function receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterval, existingJob, reuse }) {
   const imports = `${api}/v1/imports`;
   const headers = { Authorization: `Bearer ${key}` };
   const options = { headers, credentials: "omit", redirect: "error" };
@@ -86,7 +86,7 @@ async function receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterva
         // Keep the receipt readable so a canceled import can still release its server job.
         signal: undefined,
         method: "POST", headers: { ...headers, "Content-Type": "application/json" },
-        body: JSON.stringify({ url: vod.url }),
+        body: JSON.stringify(reuse ? { url: vod.url, reuse } : { url: vod.url }),
       });
       const receipt = await created.json();
       if (!/^[0-9a-f]{32}$/.test(receipt?.id)) throw new Error("The import server returned an invalid job.");
@@ -116,7 +116,8 @@ async function receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterva
         response = await request(`${job}/video`);
         break;
       } catch (error) {
-        if (error.status !== 503 || error.code !== "delivery_busy") throw error;
+        if (!(error.status === 503 && error.code === "delivery_busy") &&
+            !(error.status === 409 && error.code === "recording_busy")) throw error;
         onStage("waitingForDelivery");
         await waitToPoll(pollInterval ?? 2000, signal);
       }
@@ -132,6 +133,18 @@ async function receiveVod(vod, api, key, { signal, onStage, fetcher, pollInterva
     return new File([blob], vod.filename, { type: "video/mp4" });
   } finally {
     signal.removeEventListener("abort", showCanceled);
-    if (job && !existingJob) void fetcher(job, { ...options, method: "DELETE", keepalive: true }).catch(() => {});
+    if (job && !existingJob && !reuse) {
+      void fetcher(job, { ...options, method: "DELETE", keepalive: true }).catch(() => {});
+    }
+  }
+}
+
+export function channelVodThumbnail(value) {
+  try {
+    const url = new URL(value);
+    return ["https://static-cdn.jtvnw.net", "https://web.kick.com"].includes(url.origin) &&
+      !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
   }
 }
