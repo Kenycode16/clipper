@@ -39,6 +39,23 @@ test("caption wraps words and keeps boxed or outlined text inside the crop", () 
   assert.ok(y > 1280 * 0.1 && y + boxHeight < 1280 * 0.8);
 });
 
+test("draws the active timed caption in RTL without drawing manual text in gaps", () => {
+  const drawn = [];
+  const ctx = {
+    drawImage() {},
+    measureText: () => ({ width: 30 }),
+    fillText: text => drawn.push([text, ctx.direction]),
+    strokeText() {},
+  };
+  const canvas = { width: 720, height: 1280, getContext: () => ctx };
+  const video = { videoWidth: 720, videoHeight: 1280, readyState: 2, currentTime: 3 };
+  const clip = { caption: "Manual", captionCues: [{ start: 3, end: 4, text: "برشة ça va" }] };
+  drawFrame(canvas, video, clip);
+  video.currentTime = 4;
+  drawFrame(canvas, video, clip);
+  assert.deepEqual(drawn, [["برشة ça va", "rtl"]]);
+});
+
 const split = {
   layout: "split",
   facecam: { zoom: 300, x: 100, y: 0 },

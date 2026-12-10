@@ -1,8 +1,10 @@
 import { findHighlights } from "./highlights.mjs";
+import { clipCues } from "./captions.mjs";
 import { drawFrame, framingAxis, resolveVideoDuration } from "./media.mjs";
 import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
+import { extractClipAudio, fetchCaptionCatalog, requestCaptions } from "./transcription.mjs";
 import { importVod, normalizeVodApi, parseVodLink } from "./vod.mjs";
 import {
   DEFAULT_VOD_API,
@@ -36,6 +38,7 @@ let authToken = null;
 let authApi = null;
 let currentUser = null;
 let currentUsage = null;
+let captionService;
 
 function formatTime(seconds) {
   const minutes = Math.floor(seconds / 60);
@@ -66,6 +69,7 @@ function updateControls() {
     : "Choose a recording to get started.";
   $("length").disabled = busy;
   $("editor").disabled = !selected || busy;
+  updateCaptionControls();
   $("play").disabled = !validTrim || busy;
   $("scrub").disabled = !validTrim || busy;
   $("export").disabled = !validTrim || !supportsExport || (busy && operation !== "export");
@@ -139,6 +143,7 @@ function selectClip(clip) {
   $("end").value = clip.end;
   $("title").value = clip.title;
   $("caption").value = clip.caption;
+  $("caption-status").textContent = "";
   $("caption-style").value = clip.captionStyle;
   syncFraming();
   showTrimError(false, false);
@@ -294,7 +299,55 @@ function renderAccount() {
     $("account-quota").textContent = "";
     $("vod-usage").textContent = "";
   }
+  syncCaptionCatalog(signedIn ? authApi : null, signedIn ? authToken : null);
   updateControls();
+}
+
+function syncCaptionCatalog(api, token) {
+  if (!api || !token) {
+    captionService = undefined;
+    return;
+  }
+  if (captionService?.api === api && captionService.token === token) return;
+  const service = { api, token };
+  captionService = service;
+  void (async () => {
+    try {
+      service.catalog = await fetchCaptionCatalog(api, token);
+    } catch (error) {
+      service.error = error.message;
+    } finally {
+      if (captionService === service) updateCaptionControls();
+    }
+  })();
+}
+
+function updateCaptionControls() {
+  const { catalog, error } = captionService ?? {};
+  const picker = $("caption-language");
+  if (picker.catalog !== catalog) {
+    const languages = catalog?.languages ?? [{ code: "auto", label: "Auto-detect language" }];
+    picker.replaceChildren(...languages.map(({ code, label }) => new Option(label, code)));
+    picker.catalog = catalog;
+  }
+  picker.value = selected?.captionLanguage ?? "auto";
+  if (picker.selectedIndex < 0) picker.value = "auto";
+  picker.disabled = !catalog?.available;
+  const generated = Boolean(selected?.captionCues?.length);
+  $("clear-auto-caption").hidden = !generated;
+  $("caption").readOnly = generated;
+  const reason = !resolveVodApi() ? "Configure a valid VOD server URL to generate captions."
+    : !captionService ? "Sign in with Google to generate captions."
+    : error || (!catalog ? "Checking caption server availability…"
+    : !catalog.available ? "This VOD server does not offer auto-captions."
+    : !validTrim ? "Choose a valid clip trim to generate captions."
+    : selected.end - selected.start > catalog.max_seconds + 1e-6
+      ? `Shorten the clip to ${catalog.max_seconds} seconds or less to generate captions.`
+      : !globalThis.OfflineAudioContext || !globalThis.AudioDecoder ? "This browser does not support audio extraction."
+      : "");
+  $("auto-caption").disabled = Boolean(reason);
+  $("caption-help").textContent = reason ||
+    "Generating sends only this clip’s audio to your VOD server. Auto-captions take the place of the manual caption until removed.";
 }
 
 async function refreshAccount() {
@@ -596,6 +649,10 @@ function updateTrim() {
   validTrim = !startInvalid && !endInvalid;
   showTrimError(startInvalid, endInvalid);
   if (validTrim) {
+    if (selected.captionCues && (start !== selected.start || end !== selected.end)) {
+      delete selected.captionCues;
+      $("caption-status").textContent = "Clip timing changed. Generate auto-captions again for the new trim.";
+    }
     Object.assign(selected, { start, end, edited: true });
     syncTrim();
     const position = Math.max(start, Math.min(end, video.currentTime));
@@ -631,6 +688,52 @@ for (const [id, property] of [["caption", "caption"], ["caption-style", "caption
     paint();
   });
 }
+
+$("caption-language").addEventListener("change", event => {
+  selected.captionLanguage = event.target.value;
+});
+
+$("clear-auto-caption").addEventListener("click", () => {
+  delete selected.captionCues;
+  selected.edited = true;
+  clearDownload(true);
+  updateCaptionControls();
+  $("caption").focus();
+  $("caption-status").textContent = "Auto-captions removed.";
+  paint();
+});
+
+$("auto-caption").addEventListener("click", async () => {
+  if (operation || $("auto-caption").disabled) return;
+  const { api, token } = captionService;
+  const language = $("caption-language").value;
+  const status = $("caption-status");
+  operation = "caption";
+  video.pause();
+  updateControls();
+  status.textContent = "Extracting the audio for this clip…";
+  try {
+    const audio = await extractClipAudio(file, selected);
+    status.textContent = "Recognizing speech…";
+    const result = await requestCaptions(api, token, audio, language);
+    const cues = clipCues(result.segments, selected);
+    if (!cues.length) {
+      status.textContent = "No speech was recognized. Existing captions were kept.";
+      return;
+    }
+    selected.captionCues = cues;
+    selected.edited = true;
+    clearDownload(true);
+    status.textContent = `Generated ${cues.length} timed caption${cues.length === 1 ? "" : "s"}. Review them before exporting.`;
+    paint();
+  } catch (error) {
+    if (error.status === 401) clearSession(true);
+    status.textContent = error.message;
+  } finally {
+    operation = undefined;
+    updateControls();
+  }
+});
 
 function defaultFraming() {
   return {

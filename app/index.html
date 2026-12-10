@@ -145,7 +145,14 @@
               <div class="trim"><label>IN POINT <span>sec</span><input type="number" min="0" step="any" id="start" placeholder="0.00" aria-describedby="trim-hint"></label><label>OUT POINT <span>sec</span><input type="number" min="0" step="any" id="end" placeholder="0.00" aria-describedby="trim-hint"></label></div>
               <small id="trim-hint">Use ↑ and ↓ to nudge by 0.1 seconds.</small>
               <label>CLIP TITLE (ALSO THE FILE NAME)<input type="text" id="title" maxlength="80" placeholder="Name your next big moment"></label>
-              <label>ON-SCREEN CAPTION (OPTIONAL)<textarea id="caption" rows="3" maxlength="140" placeholder="Type text to show on the video"></textarea></label>
+              <label>MANUAL CAPTION (OPTIONAL)<textarea id="caption" dir="auto" rows="3" maxlength="140" placeholder="Type text to show on the video"></textarea></label>
+              <label>CAPTION LANGUAGE<select id="caption-language" disabled><option value="auto">Auto-detect language</option></select></label>
+              <div>
+                <button id="auto-caption" class="button" type="button" aria-describedby="caption-help" disabled>Generate auto-captions</button>
+                <button id="clear-auto-caption" class="button" type="button" hidden>Remove auto-captions</button>
+                <p id="caption-help" class="feedback">Sign in with Google to generate captions.</p>
+                <p id="caption-status" class="feedback" role="status"></p>
+              </div>
               <label>CAPTION STYLE<select id="caption-style"><option value="outline">Outlined text</option><option value="box">Solid background</option></select></label>
               <label>VERTICAL LAYOUT<select id="layout"><option value="single">Single crop</option><option value="split">Facecam + gameplay</option></select></label>
               <div id="framing" class="framing-control framing" hidden><label for="crop"><span id="crop-axis">Shift the frame left or right</span> <span id="crop-value" aria-hidden="true">50%</span></label><input type="range" id="crop" min="0" max="100" value="50"><div class="range-labels"><span id="crop-min">Left</span><span>CENTER</span><span id="crop-max">Right</span></div></div>

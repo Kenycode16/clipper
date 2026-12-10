@@ -1,3 +1,5 @@
+import { captionAt, captionDirection } from "./captions.mjs";
+
 export function framingAxis(sourceWidth, sourceHeight, width, height) {
   const difference = sourceWidth * height - sourceHeight * width;
   return difference > 0 ? "horizontal" : difference < 0 ? "vertical" : null;
@@ -78,7 +80,7 @@ export function drawCaption(canvas, caption, captionStyle = "outline") {
   if (!caption.trim()) return;
 
   const font = Math.round(width * 0.057);
-  ctx.font = `800 ${font}px system-ui, sans-serif`;
+  ctx.font = `800 ${font}px system-ui, "Noto Sans Arabic", "Segoe UI", "DejaVu Sans", Arial, sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.lineJoin = "round";
@@ -100,6 +102,7 @@ export function drawCaption(canvas, caption, captionStyle = "outline") {
   ctx.fillStyle = "#fff";
   lines.forEach((text, i) => {
     const y = firstBaseline + i * spacing;
+    ctx.direction = captionDirection(text);
     if (captionStyle !== "box") ctx.strokeText(text, width / 2, y);
     ctx.fillText(text, width / 2, y);
   });
@@ -109,7 +112,7 @@ export function drawFrame(canvas, video, clip) {
   const ctx = canvas.getContext("2d");
   if (video.readyState < 2) return;
   drawLayout(canvas, video.videoWidth, video.videoHeight, clip, (...rect) => ctx.drawImage(video, ...rect));
-  drawCaption(canvas, clip.caption, clip.captionStyle);
+  drawCaption(canvas, captionAt(clip, video.currentTime), clip.captionStyle);
 }
 
 function waitForVideo(video, event) {

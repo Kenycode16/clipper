@@ -16,6 +16,18 @@ Choose a recording and a target length, then find suggestions ranked by audio sp
 
 Files and edits stay in the browser and are not saved by the app across reloads. Playback and audio decoding depend on browser codec support. The scanner reads the primary audio track incrementally in a background worker using WebCodecs, without loading the whole recording into memory. For formats the worker cannot decode, files up to 256 MiB and 30 minutes can still use the browser's in-memory decoder. Manual editing is available for any playable file. The studio does not sign in to or post to social platforms.
 
+## Generate captions from speech
+
+After signing into an ASR-enabled VOD server with Google, select a clip (up to 60 seconds), choose **Caption language**, and select **Generate auto-captions**. This sends only the selected clip's primary audio to that server as mono 16 kHz WAV, even for a local recording. The server processes it in memory and returns timed text. Review the cues in preview before exporting. The MP4 burns in the active cue; **Remove auto-captions** restores any manual caption. Changing the trim requires generating captions again. Manual editing and export still work without a server.
+
+Choose **Auto-detect language** or explicitly select English, French, Spanish, German, Italian, Portuguese, Turkish, Modern Standard Arabic, or an Arabic dialect (Tunisian, Algerian, Moroccan, Egyptian, Levantine, or Gulf). Auto-detect identifies a base language, not an Arabic dialect. Captions transcribe the speech rather than translate it.
+
+### Enable server-side recognition
+
+- Install the optional engine alongside the server requirements with `python3 -m pip install faster-whisper==1.2.1`, or build the VOD Docker image with `--build-arg ENABLE_ASR=1`. Keep Google OAuth and allowed origins configured as for VOD imports. Images built without the optional engine still support imports.
+- The default is the multilingual Whisper `small` model (CPU, INT8). Set `CLIPPER_ASR_MODEL` to a supported faster-whisper model name, Hub repository, or a local CTranslate2 model directory. The server caches downloads under `VOD_WORK_DIR/asr-models`; allow bandwidth and time for the first model download or provide a preloaded, readable model directory. The server runs one transcription at a time; provision CPU/RAM and request timeouts appropriate to the model.
+- **Tunisian Derja:** the Tunisian choice starts from Whisper Arabic with a Derja prompt that includes French code-switching. This is a hint, not a dedicated dialect recognizer or an Arabizi converter. For better results, evaluate a Tunisian-fine-tuned multilingual Whisper checkpoint, convert it to faster-whisper's CTranslate2 format if needed, and set `CLIPPER_ASR_MODEL_AR_TN` to that directory. Other dialect overrides use the same naming convention (for example `CLIPPER_ASR_MODEL_AR_MA`). For fine-tuning/evaluation, use consented, transcribed Tunisian speech from multiple speakers and regions, including French code-switching, streamer slang, and game/chat noise. Measure word/character error on a held-out set with a consistent spelling convention and separately review mixed-language words and cue timing. Prompts and larger models do not guarantee accuracy; review generated text.
+
 ## Import a Twitch or Kick VOD
 
 In **Choose a recording**, sign in with Google, paste a public, finished VOD link, and select **Import VOD**. Use the URL for the recording itself: `https://www.twitch.tv/videos/<id>` or `https://kick.com/<channel>/videos/<uuid>`. Channel pages, clips, live streams and private or subscriber-only videos are not supported. Only import recordings you have permission to use.

@@ -1,11 +1,11 @@
-import { encodeArgs, primaryAudioIndex } from "./export.mjs";
+import { captionManifest, encodeArgs, height, primaryAudioIndex, width } from "./export.mjs";
 
-self.onmessage = async ({ data: { file, clip, caption, sourceSize } }) => {
+self.onmessage = async ({ data: { file, clip, caption, timedCaptions, sourceSize } }) => {
   try {
     if (typeof VideoEncoder === "function" && typeof VideoDecoder === "function" && typeof OffscreenCanvas === "function") {
       try {
         const { encodeWithWebCodecs } = await import("./export-fast.mjs");
-        const buffer = await encodeWithWebCodecs(file, clip, caption, reportProgress);
+        const buffer = await encodeWithWebCodecs(file, clip, caption, timedCaptions, reportProgress);
         self.postMessage({ bytes: buffer }, [buffer]);
         return;
       } catch {
@@ -30,12 +30,25 @@ self.onmessage = async ({ data: { file, clip, caption, sourceSize } }) => {
     const audioIndex = primaryAudioIndex(JSON.parse(metadata.join("\n")).streams);
     ffmpeg.reset();
     if (caption) FS.writeFile("/caption.png", new Uint8Array(await caption.arrayBuffer()));
+    if (timedCaptions.length) {
+      FS.mkdir("/captions");
+      // Use a transparent PNG of the same dimensions for every gap in the caption track.
+      if (ffmpeg.exec("-loglevel", "error", "-f", "lavfi", "-i",
+        `color=black@0:s=${width}x${height},format=rgba`, "-frames:v", "1", "/captions/blank.png") !== 0) {
+        throw new Error(diagnostic || "Could not prepare the timed captions.");
+      }
+      ffmpeg.reset();
+      for (const [index, { image }] of timedCaptions.entries()) {
+        FS.writeFile(`/captions/${index}.png`, new Uint8Array(await image.arrayBuffer()));
+      }
+      FS.writeFile("/captions/timeline.ffconcat", captionManifest(timedCaptions));
+    }
     const duration = clip.end - clip.start;
     ffmpeg.setProgress(({ time }) => {
       if (time >= 0) reportProgress(Math.min(1, time / 1e6 / duration));
     });
     diagnostic = "";
-    if (ffmpeg.exec("-loglevel", "error", ...encodeArgs(clip, Boolean(caption), audioIndex, sourceSize)) !== 0) {
+    if (ffmpeg.exec("-loglevel", "error", ...encodeArgs(clip, Boolean(caption), audioIndex, sourceSize, timedCaptions.length > 0)) !== 0) {
       throw new Error(diagnostic || "Could not encode the source recording.");
     }
     const bytes = FS.readFile("/clip.mp4");
