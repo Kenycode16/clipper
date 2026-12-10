@@ -41,7 +41,9 @@ Use `https://YOUR_APP_NAME.fly.dev` in the editor. Keep the single machine runni
 
 **Render:** Create a Blueprint from this repository. The included `render.yaml` creates a Docker web service, a generated `VOD_API_KEY`, and a 30 GB persistent disk on a paid plan. Use the web service's HTTPS URL and copy the generated key from its environment settings.
 
-Both hosts can check `/healthz` without the key. The scratch directory is set via `VOD_WORK_DIR`. The default disk budget (`VOD_MAX_BYTES`) is 24 GiB, including temporary and remuxed files; the fetch timeout (`VOD_TIMEOUT`) is 10,800 seconds; and completed jobs expire after `VOD_RETENTION` seconds (1,800 by default). Set the disk budget below available space. Update the pinned yt-dlp release and rebuild if upstream site changes break extraction.
+Both hosts can check `/healthz` without the key. The scratch directory is set via `VOD_WORK_DIR`. The default disk budget (`VOD_MAX_BYTES`) is 24 GiB: the server caps individual downloader files at this size and samples aggregate scratch usage (including temporary and remuxed files). Use a dedicated scratch volume and leave headroom for writes between samples. The fetch timeout (`VOD_TIMEOUT`) defaults to 10,800 seconds. One client can download the finished file at a time; expiry (`VOD_RETENTION`, default 1,800 seconds) or cancellation ends any active transfer and releases the scratch files.
+
+Run the importer separately from private services. The app validates only the initial Twitch or Kick URL; yt-dlp and FFmpeg can make additional requests to fetch media. Before exposing the service, enforce network egress controls that prevent access to private services and cloud metadata while permitting the public provider and CDN endpoints. Update the pinned yt-dlp release and rebuild if upstream site changes break extraction.
 
 ### Run and test the VOD server locally
 
