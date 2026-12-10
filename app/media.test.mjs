@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { drawFrame, framingAxis, resolveVideoDuration, splitFrame } from "./media.mjs";
+import { cornerZoom, dragCaptionPosition, drawCaption, drawFrame, framingAxis, panRegion, resolveVideoDuration, splitFrame, splitPanes, zoomRegion } from "./media.mjs";
 
 function render(sourceWidth, sourceHeight, clip, currentTime = 0) {
   const calls = [];
@@ -24,6 +24,57 @@ test("framing moves along the cropped axis and leaves exact aspect sources alone
   assert.deepEqual(render(1440, 1280, { crop: 100 }), [["image", -720, 0, 1440, 1280]]);
   assert.deepEqual(render(720, 1600, { crop: 75 }), [["image", 0, -240, 720, 1600]]);
   assert.deepEqual(render(360, 640, { crop: 0 }), [["image", 0, 0, 720, 1280]]);
+});
+
+test("single crop zooms and can be dragged along both axes without exposing empty canvas", () => {
+  const canvas = { width: 720, height: 1280 };
+  const initial = { zoom: 200, x: 50, y: 50 };
+  const single = panRegion(canvas, 360, 640, initial, 180, -320);
+  assert.deepEqual(single, { zoom: 200, x: 25, y: 75 });
+  assert.deepEqual(render(360, 640, { single }), [["image", -180, -960, 1440, 2560]]);
+  assert.deepEqual(panRegion(canvas, 360, 640, initial, 900, -1600), { zoom: 200, x: 0, y: 100 });
+  assert.deepEqual(panRegion(canvas, 360, 640, { ...initial, zoom: 100 }, 180, -320), { ...initial, zoom: 100 });
+});
+
+test("dragging the facecam uses that pane's overflow rather than the full portrait canvas", () => {
+  const canvas = { width: 1080, height: 1920 };
+  const { facecam: pane } = splitPanes(canvas);
+  const facecam = panRegion(pane, 1080, 640, { zoom: 200, x: 50, y: 50 }, 270, -160);
+  const gameplay = { zoom: 100, x: 50, y: 50 };
+  const [top, bottom] = splitFrame(canvas, 1080, 640, { facecam, gameplay });
+  assert.deepEqual(top.source, [135, 240, 540, 320]);
+  assert.deepEqual(bottom, splitFrame(canvas, 1080, 640, { facecam: gameplay, gameplay })[1]);
+});
+
+test("wheel zoom preserves the source point under the pointer, with per-pane limits", () => {
+  const pane = { width: 720, height: 1280 };
+  const base = { zoom: 100, x: 50, y: 50 };
+  const anchor = { x: 180, y: 960 };
+  const single = zoomRegion(pane, 360, 640, base, 200, 400, anchor);
+  assert.deepEqual(single, { zoom: 200, x: 25, y: 75 });
+  assert.deepEqual(render(360, 640, { single }), [["image", -180, -960, 1440, 2560]]);
+  assert.equal(zoomRegion(pane, 360, 640, single, 800, 400, anchor).zoom, 400);
+  assert.equal(zoomRegion(pane, 360, 640, single, 50, 400, anchor).zoom, 100);
+  const { facecam } = splitPanes({ width: 1080, height: 1920 });
+  assert.deepEqual(
+    zoomRegion(facecam, 1080, 640, base, 2000, 1600, { x: 810, y: 320 }),
+    { zoom: 1600, x: 75, y: 50 },
+  );
+});
+
+test("corner resize follows the outward diagonal in that pane and preserves its aspect ratio", () => {
+  const canvas = { width: 1080, height: 1920 };
+  const { facecam: pane } = splitPanes(canvas);
+  const initial = { zoom: 200, x: 50, y: 50 };
+  assert.equal(cornerZoom(pane, 200, "nw", -270, -160), 300);
+  assert.equal(cornerZoom(pane, 200, "ne", 270, -160), 300);
+  assert.equal(cornerZoom(pane, 200, "sw", 270, -160), 100);
+  assert.equal(cornerZoom(pane, 200, "se", -270, -160), 100);
+  const facecam = zoomRegion(pane, 1080, 640, initial, cornerZoom(pane, 200, "se", 270, 160), 1600, { x: 540, y: 320 });
+  const gameplay = { zoom: 100, x: 50, y: 50 };
+  const [top, bottom] = splitFrame(canvas, 1080, 640, { facecam, gameplay });
+  assert.ok(Math.abs(top.source[2] / top.source[3] - pane.width / pane.height) < 1e-12);
+  assert.deepEqual(bottom, splitFrame(canvas, 1080, 640, { facecam: initial, gameplay })[1]);
 });
 
 test("caption wraps words and keeps boxed or outlined text inside the crop", () => {
@@ -54,6 +105,59 @@ test("draws the active timed caption in RTL without drawing manual text in gaps"
   video.currentTime = 4;
   drawFrame(canvas, video, clip);
   assert.deepEqual(drawn, [["برشة ça va", "rtl"]]);
+});
+
+test("positions captions in portrait coordinates and keeps their full bounds on-screen", () => {
+  const clip = { caption: "Hello", captionStyle: "box", captionPosition: { x: 70, y: 30 } };
+  assert.deepEqual(render(720, 1280, clip).find(([type]) => type === "text"), ["text", "Hello", 504, 384]);
+  const timed = { ...clip, captionCues: [{ start: 1, end: 2, text: "Timed" }] };
+  assert.deepEqual(render(720, 1280, timed, 1).find(([type]) => type === "text"), ["text", "Timed", 504, 384]);
+  const pinned = { ...clip, caption: "Hello\nAgain", captionPosition: { x: 100, y: 0 } };
+  const [, left, top, width, height] = render(720, 1280, pinned).find(([type]) => type === "box");
+  assert.equal(top, 0);
+  assert.equal(left + width, 720);
+  assert.ok(height > 41);
+});
+
+test("dragging a wide cue past the edge does not move the shared anchor for narrower cues", () => {
+  const ctx = { measureText: text => ({ width: text.length * 40 }), fillRect() {}, fillText() {} };
+  const canvas = { width: 720, height: 1280, getContext: () => ctx };
+  const initial = { x: 50, y: 77 };
+  const wide = drawCaption(canvas, "12345678901234", "box", initial);
+  const edge = dragCaptionPosition(canvas, wide, initial, 72, 0);
+  const overshoot = dragCaptionPosition(canvas, wide, initial, 360, 0);
+  assert.deepEqual(overshoot, edge);
+  const edgeAnchor = drawCaption(canvas, "12345678901234", "box", overshoot);
+  const narrow = drawCaption(canvas, "Hi", "box", overshoot);
+  assert.equal(edgeAnchor.left + edgeAnchor.width, canvas.width);
+  assert.equal(narrow.x, edgeAnchor.x);
+  assert.equal(narrow.y, wide.y);
+
+  const multiLine = drawCaption(canvas, "Hello\nAgain", "box", initial);
+  const top = dragCaptionPosition(canvas, multiLine, initial, 0, -940);
+  const pastTop = dragCaptionPosition(canvas, multiLine, initial, 0, -1500);
+  assert.deepEqual(pastTop, top);
+  const pinned = drawCaption(canvas, "Hello\nAgain", "box", pastTop);
+  assert.equal(pinned.top, 0);
+  assert.equal(drawCaption(canvas, "Hi", "box", pastTop).y, pinned.y);
+});
+
+test("nudging or dragging an already pinned cue outward never moves the shared anchor backward", () => {
+  const ctx = { measureText: text => ({ width: text.length * 40 }), fillRect() {}, fillText() {} };
+  const canvas = { width: 720, height: 1280, getContext: () => ctx };
+  const saved = { x: 90, y: 3 };
+  const text = "12345678901234\nSecond line";
+  const pinned = drawCaption(canvas, text, "box", saved);
+  assert.equal(pinned.left + pinned.width, canvas.width);
+  assert.equal(pinned.top, 0);
+  const narrow = drawCaption(canvas, "Hi", "box", saved);
+  for (const [dx, dy] of [[canvas.width / 100, 0], [0, -canvas.height / 100], [360, -640]]) {
+    const next = dragCaptionPosition(canvas, pinned, saved, dx, dy);
+    assert.deepEqual(next, saved);
+    assert.deepEqual(drawCaption(canvas, "Hi", "box", next), narrow);
+  }
+  const inward = dragCaptionPosition(canvas, pinned, saved, -20, 20);
+  assert.ok(inward.x < saved.x && inward.y > saved.y);
 });
 
 test("Latin words on a wrapped Arabic caption line keep the paragraph's RTL direction", () => {

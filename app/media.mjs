@@ -38,14 +38,81 @@ function wrapCaption(caption, fits) {
   });
 }
 
-export function coverFrame({ width, height }, sourceWidth, sourceHeight, crop) {
-  const scale = Math.max(width / sourceWidth, height / sourceHeight);
-  const w = sourceWidth * scale;
-  const h = sourceHeight * scale;
-  const axis = framingAxis(sourceWidth, sourceHeight, width, height);
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+export const defaultCaptionPosition = { x: 50, y: 77 };
+
+export function dragCaptionPosition(canvas, bounds, initial, dx, dy) {
+  const move = (anchor, start, size, length, saved, delta) => {
+    if (!delta) return saved;
+    const min = anchor - start;
+    const max = length - size + min;
+    const percent = pixels => pixels * 100 / length;
+    const next = clamp(Math.round(percent(anchor + delta)), percent(min), percent(max));
+    return delta > 0 ? Math.max(saved, next) : Math.min(saved, next);
+  };
+  return {
+    x: move(bounds.x, bounds.left, bounds.width, canvas.width, initial.x, dx),
+    y: move(bounds.y, bounds.top, bounds.height, canvas.height, initial.y, dy),
+  };
+}
+
+export function singleRegion(canvas, sourceWidth, sourceHeight, clip) {
+  if (clip.single) return clip.single;
+  const axis = framingAxis(sourceWidth, sourceHeight, canvas.width, canvas.height);
+  return {
+    zoom: 100,
+    x: axis === "horizontal" ? clip.crop : 50,
+    y: axis === "vertical" ? clip.crop : 50,
+  };
+}
+
+function scaledSize({ width, height }, sourceWidth, sourceHeight, zoom) {
+  const scale = Math.max(width / sourceWidth, height / sourceHeight) * zoom / 100;
+  return [sourceWidth * scale, sourceHeight * scale];
+}
+
+export function panRegion(pane, sourceWidth, sourceHeight, region, dx, dy) {
+  const [w, h] = scaledSize(pane, sourceWidth, sourceHeight, region.zoom);
+  const pan = (position, delta, overflow) => overflow > 1e-6
+    ? clamp(position - delta * 100 / overflow, 0, 100)
+    : position;
+  return {
+    ...region,
+    x: pan(region.x, dx, w - pane.width),
+    y: pan(region.y, dy, h - pane.height),
+  };
+}
+
+export function zoomRegion(pane, sourceWidth, sourceHeight, region, requestedZoom, maxZoom, anchor) {
+  const zoom = clamp(requestedZoom, 100, maxZoom);
+  if (zoom === region.zoom) return region;
+  const [w, h] = scaledSize(pane, sourceWidth, sourceHeight, region.zoom);
+  const ratio = zoom / region.zoom;
+  const place = (position, point, size, viewport) => {
+    const overflow = size * ratio - viewport;
+    if (overflow <= 1e-6) return position;
+    const offset = Math.max(0, size - viewport) * position / 100;
+    return clamp(((offset + point) * ratio - point) * 100 / overflow, 0, 100);
+  };
+  return {
+    zoom,
+    x: place(region.x, anchor.x, w, pane.width),
+    y: place(region.y, anchor.y, h, pane.height),
+  };
+}
+
+export function cornerZoom(pane, zoom, corner, dx, dy) {
+  const x = pane.width / 2 * (corner.endsWith("e") ? 1 : -1);
+  const y = pane.height / 2 * (corner.startsWith("s") ? 1 : -1);
+  return zoom * (1 + (x * dx + y * dy) / (x * x + y * y));
+}
+
+function coverFrame({ width, height }, sourceWidth, sourceHeight, { zoom, x, y }) {
+  const [w, h] = scaledSize({ width, height }, sourceWidth, sourceHeight, zoom);
   return [
-    axis === "horizontal" ? (width - w) * crop / 100 : (width - w) / 2,
-    axis === "vertical" ? (height - h) * crop / 100 : (height - h) / 2,
+    (width - w) * x / 100 || 0,
+    (height - h) * y / 100 || 0,
     w,
     h,
   ];
@@ -79,11 +146,11 @@ export function drawLayout(canvas, sourceWidth, sourceHeight, clip, draw) {
       draw(...source, ...destination);
     }
   } else {
-    draw(...coverFrame(canvas, sourceWidth, sourceHeight, clip.crop));
+    draw(...coverFrame(canvas, sourceWidth, sourceHeight, singleRegion(canvas, sourceWidth, sourceHeight, clip)));
   }
 }
 
-export function drawCaption(canvas, caption, captionStyle = "outline") {
+export function drawCaption(canvas, caption, captionStyle = "outline", position = defaultCaptionPosition) {
   const { width, height } = canvas;
   const ctx = canvas.getContext("2d");
   if (!caption.trim()) return;
@@ -98,10 +165,9 @@ export function drawCaption(canvas, caption, captionStyle = "outline") {
   ctx.textBaseline = "middle";
   ctx.lineJoin = "round";
   ctx.strokeStyle = "#11121a";
-  const lastBaseline = height * 0.77;
   const fits = text => ctx.measureText(text).width <= width * 0.8;
   let lines = wrapCaption(caption, fits);
-  const fitsVertically = () => font * ((lines.length - 1) * 1.25 + 0.75) <= lastBaseline - height * 0.1;
+  const fitsVertically = () => font * ((lines.length - 1) * 1.25 + 0.75) <= height * 0.67;
   if (!fitsVertically()) {
     const reflowed = caption.replace(/\n/g, " ");
     lines = wrapCaption(reflowed, fits);
@@ -113,25 +179,31 @@ export function drawCaption(canvas, caption, captionStyle = "outline") {
   }
   ctx.lineWidth = font * 0.17;
   const spacing = font * 1.25;
+  const boxWidth = Math.max(...lines.map(text => ctx.measureText(text).width)) + font;
+  const boxHeight = (lines.length - 1) * spacing + font * 1.5;
+  const x = clamp(width * position.x / 100, boxWidth / 2, width - boxWidth / 2);
+  const lastBaseline = clamp(height * position.y / 100, boxHeight - font * 0.75, height - font * 0.75);
   const firstBaseline = lastBaseline - (lines.length - 1) * spacing;
+  const left = x - boxWidth / 2;
+  const top = firstBaseline - font * 0.75;
   if (captionStyle === "box") {
-    const boxWidth = Math.max(...lines.map(text => ctx.measureText(text).width)) + font;
     ctx.fillStyle = "#11121a";
-    ctx.fillRect((width - boxWidth) / 2, firstBaseline - font * 0.75, boxWidth, lastBaseline - firstBaseline + font * 1.5);
+    ctx.fillRect(left, top, boxWidth, boxHeight);
   }
   ctx.fillStyle = "#fff";
   lines.forEach((text, i) => {
     const y = firstBaseline + i * spacing;
-    if (captionStyle !== "box") ctx.strokeText(text, width / 2, y);
-    ctx.fillText(text, width / 2, y);
+    if (captionStyle !== "box") ctx.strokeText(text, x, y);
+    ctx.fillText(text, x, y);
   });
+  return { x, y: lastBaseline, left, top, width: boxWidth, height: boxHeight };
 }
 
 export function drawFrame(canvas, video, clip) {
   const ctx = canvas.getContext("2d");
   if (video.readyState < 2) return;
   drawLayout(canvas, video.videoWidth, video.videoHeight, clip, (...rect) => ctx.drawImage(video, ...rect));
-  drawCaption(canvas, captionAt(clip, video.currentTime), clip.captionStyle);
+  return drawCaption(canvas, captionAt(clip, video.currentTime), clip.captionStyle, clip.captionPosition);
 }
 
 function waitForVideo(video, event) {

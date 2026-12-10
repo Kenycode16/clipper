@@ -3,7 +3,7 @@ import { findMoments } from "./highlights.mjs";
 import { analyzeLayout, measureMotion, openFrameSampler } from "./frames.mjs";
 import { audioFeatures, momentScore, rankMoments, visualFeatures } from "./moments.mjs";
 import { autoFraming, describeCorner } from "./vision.mjs";
-import { drawFrame, framingAxis, resolveVideoDuration, splitPanes } from "./media.mjs";
+import { cornerZoom, defaultCaptionPosition, dragCaptionPosition, drawFrame, panRegion, resolveVideoDuration, singleRegion, splitPanes, zoomRegion } from "./media.mjs";
 import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
@@ -26,6 +26,8 @@ import {
 const $ = id => document.getElementById(id);
 const video = $("video");
 const canvas = $("preview");
+const framingPortrait = $("framing-portrait");
+const framingRoute = "#framing";
 const supportsExport = canExport(canvas);
 const clips = [];
 let selected;
@@ -35,6 +37,9 @@ let downloadUrl;
 let operation;
 let validTrim = false;
 let animation;
+let captionBounds;
+let previewDrag;
+let framingOpen = false;
 let levels;
 let layoutAnalysis;
 let scanController;
@@ -76,6 +81,8 @@ function updateControls() {
     : "Choose a recording to get started.";
   $("length").disabled = busy;
   $("editor").disabled = !selected || busy;
+  $("open-framing").disabled = !validTrim || busy;
+  $("open-framing").hidden = !selected;
   updateCaptionControls();
   $("play").disabled = !validTrim || busy;
   $("scrub").disabled = !validTrim || busy;
@@ -88,7 +95,7 @@ function updateControls() {
 
 function paint() {
   if (!selected || !validTrim || video.seeking) return;
-  drawFrame(canvas, video, selected);
+  captionBounds = drawFrame(canvas, video, selected);
   $("scrub").value = video.currentTime;
   describeScrubPosition();
   $("position").textContent = formatTrimTime(video.currentTime);
@@ -168,7 +175,7 @@ function selectClip(clip) {
   $("caption").value = clip.caption;
   $("caption-status").textContent = "";
   $("caption-style").value = clip.captionStyle;
-  syncFraming();
+  $("layout").value = clip.layout;
   $("frame-status").textContent = "";
   showTrimError(false, false);
   $("empty-preview").hidden = true;
@@ -862,12 +869,13 @@ $("auto-frame").addEventListener("click", async () => {
     }
     const framing = detectedFraming(0);
     Object.assign(clip, structuredClone(framing), { edited: true });
+    if (framing.layout === "single") delete clip.single;
     const facecam = layoutAnalysis.facecam;
     status.textContent = framing.layout === "split"
-      ? `Facecam ${facecam.method === "border" ? "found" : "estimated"} ${describeCorner(facecam.rect)} (${Math.round(facecam.confidence * 100)}% confidence). Adjust the sliders if needed.`
+      ? `Facecam ${facecam.method === "border" ? "found" : "estimated"} ${describeCorner(facecam.rect)} (${Math.round(facecam.confidence * 100)}% confidence). Fine-tune it in the framing editor.`
       : "No facecam found. The crop now follows the gameplay action.";
   } catch {
-    status.textContent = "Couldn’t read frames from this recording. Frame it with the sliders instead.";
+    status.textContent = "Couldn’t read frames from this recording. Try framing it manually in the editor.";
   } finally {
     sampler?.close();
     operation = undefined;
@@ -875,7 +883,7 @@ $("auto-frame").addEventListener("click", async () => {
   }
   if (selected === clip) {
     clearDownload(true);
-    syncFraming();
+    $("layout").value = clip.layout;
     paint();
   }
 });
@@ -1011,32 +1019,13 @@ function defaultFraming() {
   };
 }
 
-const splitControls = ["facecam", "gameplay"].flatMap(region =>
-  ["zoom", "x", "y"].map(property => ({ region, property, id: `${region}-${property}` })));
-
-function syncRange(id, value) {
-  $(id).value = value;
-  $(id).setAttribute("aria-valuetext", `${value} percent`);
-  $(`${id}-value`).textContent = `${value}%`;
-}
-
-function syncFraming() {
-  const split = selected.layout === "split";
-  const axis = framingAxis(video.videoWidth, video.videoHeight, canvas.width, canvas.height);
-  $("layout").value = selected.layout;
-  $("split-framing").hidden = !split;
-  $("framing").hidden = split || !axis;
-  $("crop-axis").textContent = axis === "vertical" ? "Shift the frame up or down" : "Shift the frame left or right";
-  $("crop-min").textContent = axis === "vertical" ? "Top" : "Left";
-  $("crop-max").textContent = axis === "vertical" ? "Bottom" : "Right";
-  syncRange("crop", selected.crop);
-  for (const { region, property, id } of splitControls) syncRange(id, selected[region][property]);
+function currentRegion(region) {
+  return region === "single" ? singleRegion(canvas, video.videoWidth, video.videoHeight, selected) : selected[region];
 }
 
 function framingEdited() {
   selected.edited = true;
   clearDownload(true);
-  syncFraming();
   paint();
 }
 
@@ -1044,16 +1033,175 @@ $("layout").addEventListener("input", event => {
   selected.layout = event.target.value;
   framingEdited();
 });
-$("crop").addEventListener("input", event => {
-  selected.crop = event.target.valueAsNumber;
-  framingEdited();
+const framingGuides = Object.fromEntries(Object.entries({
+  single: "Video",
+  facecam: "Facecam",
+  gameplay: "Gameplay",
+}).map(([region, label]) => {
+  const guide = $("framing-guide").content.firstElementChild.cloneNode(true);
+  guide.dataset.region = region;
+  guide.setAttribute("aria-label", `${label} frame`);
+  guide.querySelector(".framing-guide-label").textContent = label;
+  framingPortrait.append(guide);
+  return [region, guide];
+}));
+
+function clearFramingRoute() {
+  history.replaceState(null, "", location.pathname + location.search);
+  syncFramingRoute();
+}
+
+function syncFramingRoute() {
+  const open = location.hash === framingRoute;
+  if (open && (!validTrim || operation)) {
+    clearFramingRoute();
+    return;
+  }
+  if (open === framingOpen) return;
+  framingOpen = open;
+  video.pause();
+  if (previewDrag && canvas.hasPointerCapture(previewDrag.id)) canvas.releasePointerCapture(previewDrag.id);
+  previewDrag = undefined;
+  $("studio-view").hidden = open;
+  $("framing-editor").hidden = !open;
+  if (open) {
+    framingPortrait.prepend(canvas);
+    $("framing-playback").append($("playback"));
+    const split = selected.layout === "split";
+    for (const [region, guide] of Object.entries(framingGuides)) guide.hidden = split === (region === "single");
+    $("framing-clip-name").textContent = selected.title.trim() || "Untitled clip";
+    $("framing-status").textContent = "";
+    $("framing-title").focus();
+  } else {
+    $("review-portrait").prepend(canvas);
+    $("review-portrait").after($("playback"));
+    $("open-framing").focus();
+  }
+  paint();
+}
+
+$("open-framing").addEventListener("click", () => {
+  if (!validTrim || operation) return;
+  history.pushState({ framing: true }, "", framingRoute);
+  syncFramingRoute();
 });
-for (const { region, property, id } of splitControls) {
-  $(id).addEventListener("input", event => {
-    selected[region][property] = event.target.valueAsNumber;
-    framingEdited();
+$("close-framing").addEventListener("click", () => {
+  if (history.state?.framing) history.back();
+  else clearFramingRoute();
+});
+window.addEventListener("popstate", syncFramingRoute);
+window.addEventListener("hashchange", syncFramingRoute);
+syncFramingRoute();
+
+function previewPoint(event) {
+  const bounds = canvas.getBoundingClientRect();
+  return {
+    x: (event.clientX - bounds.left) * canvas.width / bounds.width,
+    y: (event.clientY - bounds.top) * canvas.height / bounds.height,
+  };
+}
+
+function framingTarget(point, region) {
+  if (selected.layout !== "split") return { region: "single", pane: { width: canvas.width, height: canvas.height, top: 0 } };
+  const panes = splitPanes(canvas);
+  region ??= point.y < panes.gameplay.top ? "facecam" : "gameplay";
+  return { region, pane: panes[region] };
+}
+
+function canManipulateFrame() {
+  return framingOpen && !operation && validTrim && !video.seeking && video.readyState >= 2;
+}
+
+function setRegion(region, next) {
+  const current = currentRegion(region);
+  if (next.zoom === current.zoom && next.x === current.x && next.y === current.y) return;
+  selected[region] = next;
+  framingEdited();
+}
+
+function zoomTarget({ region, pane }, initial, zoom, anchor = { x: pane.width / 2, y: pane.height / 2 }) {
+  setRegion(region, zoomRegion(pane, video.videoWidth, video.videoHeight, initial, zoom, region === "single" ? 400 : 1600, anchor));
+}
+
+function moveCaption(bounds, initial, dx, dy) {
+  const previous = selected.captionPosition ?? defaultCaptionPosition;
+  const position = dragCaptionPosition(canvas, bounds, initial, dx, dy);
+  if (position.x === previous.x && position.y === previous.y) return;
+  selected.captionPosition = position;
+  framingEdited();
+}
+
+framingPortrait.addEventListener("pointerdown", event => {
+  if (previewDrag || event.button !== 0 || !canManipulateFrame()) return;
+  const point = previewPoint(event);
+  const corner = event.target.dataset.corner;
+  const target = framingTarget(point, event.target.closest(".framing-guide")?.dataset.region);
+  const caption = captionBounds;
+  const hitCaption = !corner && caption && point.x >= caption.left && point.x <= caption.left + caption.width &&
+    point.y >= caption.top && point.y <= caption.top + caption.height;
+  previewDrag = {
+    id: event.pointerId, point,
+    ...(hitCaption
+      ? { caption, initialCaption: selected.captionPosition ?? defaultCaptionPosition }
+      : { ...target, corner, initial: currentRegion(target.region) }),
+  };
+  video.pause();
+  canvas.setPointerCapture(event.pointerId);
+});
+
+framingPortrait.addEventListener("pointermove", event => {
+  const drag = previewDrag;
+  if (!drag || drag.id !== event.pointerId || !canManipulateFrame()) return;
+  const point = previewPoint(event);
+  const dx = point.x - drag.point.x;
+  const dy = point.y - drag.point.y;
+  if (drag.caption) {
+    moveCaption(drag.caption, drag.initialCaption, dx, dy);
+  } else if (drag.corner) {
+    zoomTarget(drag, drag.initial, cornerZoom(drag.pane, drag.initial.zoom, drag.corner, dx, dy));
+  } else {
+    setRegion(drag.region, panRegion(drag.pane, video.videoWidth, video.videoHeight, drag.initial, dx, dy));
+  }
+});
+
+framingPortrait.addEventListener("lostpointercapture", event => {
+  if (previewDrag?.id === event.pointerId) previewDrag = undefined;
+});
+
+framingPortrait.addEventListener("wheel", event => {
+  if (!canManipulateFrame() || previewDrag || event.ctrlKey || event.metaKey || !event.deltaY) return;
+  event.preventDefault();
+  const point = previewPoint(event);
+  const target = framingTarget(point);
+  const initial = currentRegion(target.region);
+  const pixels = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 100 : 1);
+  const step = Math.max(-100, Math.min(100, pixels));
+  zoomTarget(target, initial, initial.zoom * Math.exp(-step / 500), { x: point.x, y: point.y - target.pane.top });
+}, { passive: false });
+
+for (const [region, guide] of Object.entries(framingGuides)) {
+  guide.addEventListener("keydown", event => {
+    if (!canManipulateFrame() || previewDrag || event.ctrlKey || event.metaKey || event.altKey) return;
+    const direction = {
+      ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
+    }[event.key];
+    if (!direction && event.key !== "+" && event.key !== "=" && event.key !== "-") return;
+    event.preventDefault();
+    const target = framingTarget(null, region);
+    const initial = currentRegion(region);
+    if (!direction) {
+      zoomTarget(target, initial, initial.zoom * (event.key === "-" ? 1 / 1.12 : 1.12));
+      return;
+    }
+    const [dx, dy] = direction;
+    if (event.shiftKey) {
+      if (captionBounds) moveCaption(captionBounds, selected.captionPosition ?? defaultCaptionPosition, dx * canvas.width / 100, dy * canvas.height / 100);
+    } else {
+      setRegion(region, panRegion(target.pane, video.videoWidth, video.videoHeight, initial, dx * target.pane.width * 0.08, dy * target.pane.height * 0.08));
+    }
   });
 }
+
 $("scrub").addEventListener("input", () => {
   describeScrubPosition();
   video.pause();
@@ -1068,7 +1216,7 @@ $("play").addEventListener("click", async () => {
   try {
     await video.play();
   } catch {
-    $("trim-status").textContent = "The preview could not play. Try opening the source video again.";
+    $(framingOpen ? "framing-status" : "trim-status").textContent = "The preview could not play. Try opening the source video again.";
   }
 });
 

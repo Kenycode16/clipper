@@ -20,10 +20,14 @@ function splitFilters(clip, { width: sourceWidth, height: sourceHeight }, timing
 }
 
 export function encodeArgs(clip, hasCaption, audioIndex, sourceSize, hasTimedCaptions = false) {
-  const { start, end, crop, layout } = clip;
+  const { start, end, crop, layout, single } = clip;
   const hasAudio = audioIndex !== null;
   const position = String(crop / 100);
-  const framing = `crop=min(iw\\,ih*9/(16*sar)):min(ih\\,iw*sar*16/9):if(gt(dar\\,9/16)\\,(iw-ow)*${position}\\,(iw-ow)/2):if(lt(dar\\,9/16)\\,(ih-oh)*${position}\\,(ih-oh)/2)`;
+  const cropWidth = "min(iw\\,ih*9/(16*sar))";
+  const cropHeight = "min(ih\\,iw*sar*16/9)";
+  const framing = single
+    ? `crop=max(1\\,${cropWidth}*${100 / single.zoom}):max(1\\,${cropHeight}*${100 / single.zoom}):(iw-ow)*${single.x / 100}:(ih-oh)*${single.y / 100}:exact=1`
+    : `crop=${cropWidth}:${cropHeight}:if(gt(dar\\,9/16)\\,(iw-ow)*${position}\\,(iw-ow)/2):if(lt(dar\\,9/16)\\,(ih-oh)*${position}\\,(ih-oh)/2)`;
   const timing = `fps=30,trim=start=${start},setpts=PTS-STARTPTS`;
   const portrait = `${timing},${framing},scale=${width}:${height},setsar=1`;
   const split = layout === "split";
@@ -47,11 +51,11 @@ export function encodeArgs(clip, hasCaption, audioIndex, sourceSize, hasTimedCap
   ];
 }
 
-async function captionImage(caption, captionStyle) {
+async function captionImage(caption, clip) {
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
-  drawCaption(canvas, caption, captionStyle);
+  drawCaption(canvas, caption, clip.captionStyle, clip.captionPosition);
   const png = await new Promise(resolve => canvas.toBlob(resolve));
   if (!png) throw new Error("Could not render the caption.");
   return png;
@@ -86,10 +90,10 @@ export function captionManifest(cues) {
 export async function exportClip(file, clip, sourceSize, onProgress, onFallback) {
   const timedCaptions = [];
   for (const { text, ...timing } of captionTimeline(clip)) {
-    timedCaptions.push({ ...timing, image: await captionImage(text, clip.captionStyle) });
+    timedCaptions.push({ ...timing, image: await captionImage(text, clip) });
   }
   const caption = !clip.captionCues?.length && clip.caption.trim()
-    ? await captionImage(clip.caption, clip.captionStyle) : null;
+    ? await captionImage(clip.caption, clip) : null;
   const worker = new Worker(new URL("./export-worker.mjs", import.meta.url), { type: "module" });
   try {
     const bytes = await new Promise((resolve, reject) => {
