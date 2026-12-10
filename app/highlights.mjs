@@ -19,8 +19,8 @@ export function audioLevels(buffer, windowSeconds = 0.5) {
 export function createLevelMeter(windowSeconds = 0.5) {
   const windows = [];
   return {
-    add(timestamp, sampleRate, channels, frameCount, samples) {
-      let frame = Math.max(0, Math.ceil(-timestamp * sampleRate));
+    add(timestamp, sampleRate, channels, frameCount, samples, firstFrame = 0) {
+      let frame = Math.max(firstFrame, Math.ceil(-timestamp * sampleRate));
       while (frame < frameCount) {
         const time = timestamp + frame / sampleRate;
         const index = Math.max(0, Math.floor(time / windowSeconds + 1e-9));
