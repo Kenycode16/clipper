@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { importVod, normalizeVodApi, parseVodLink } from "./vod.mjs";
 
@@ -8,6 +9,17 @@ const api = "https://vod.example";
 const imports = `${api}/v1/imports`;
 const id = "a".repeat(32);
 const job = `${imports}/${id}`;
+
+test("Studio permits VOD connections without allowing remote media or arbitrary HTTP", () => {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const [, policy] = html.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/);
+  const directives = new Map(policy.split(";").map(directive => {
+    const [name, ...sources] = directive.trim().split(/\s+/);
+    return [name, sources];
+  }));
+  assert.deepEqual(new Set(directives.get("connect-src")), new Set(["https:", "http://localhost:*", "http://127.0.0.1:*"]));
+  assert.deepEqual(directives.get("media-src"), ["blob:"]);
+});
 
 test("recognizes and canonicalizes Twitch and Kick VOD URLs only", () => {
   assert.deepEqual(parseVodLink(" HTTP://TWITCH.TV/videos/12345/?t=1h#foo "), {
