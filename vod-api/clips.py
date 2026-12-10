@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, Lock, Thread, Timer
@@ -28,6 +29,7 @@ YT_DLP_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "TMPDIR", "SSL_CERT_FILE")
 MAP_URI = re.compile(r'URI="([^"]*)"')
 MEDIA_SUFFIX = re.compile(r"\.(ts|mp4|m4s|m4v|m4a|aac)$")
 DOWNLOAD_CHUNK = 256 * 1024
+DOWNLOAD_WORKERS = 4
 
 
 class ClipFailure(Exception):
@@ -162,51 +164,98 @@ def fetch_playlist(url, timeout=20):
     return body.decode("utf-8", "replace"), https_uri(final_url, final_url)
 
 
-def download_window(playlist, folder, canceled, *, max_bytes, deadline, report_bytes=None):
+def download_window(playlist, folder, canceled, *, max_bytes, deadline, report_bytes=None,
+                    max_workers=DOWNLOAD_WORKERS):
     """Fetches the window's segments over vetted connections so FFmpeg can run with file access only.
 
     Returns the playlist rewritten to local file names, or None when canceled."""
+    if canceled.is_set():
+        return None
     names = {}
-    total = 0
 
-    def fetch(url):
-        nonlocal total
+    def assign(url):
         if url in names:
             return names[url]
         suffix = MEDIA_SUFFIX.search(urllib.parse.urlsplit(url).path)
         name = f"part{len(names):05d}{suffix[0] if suffix else '.ts'}"
-        try:
-            with safe_open(url, {"User-Agent": USER_AGENT}, 20) as response, (folder / name).open("wb") as out:
-                declared = getattr(response, "headers", {}).get("Content-Length")
-                received = 0
-                while chunk := response.read(DOWNLOAD_CHUNK):
-                    received += len(chunk)
-                    total += len(chunk)
-                    if total > max_bytes or shutil.disk_usage(folder).free < MIN_FREE_BYTES:
-                        raise ClipFailure("This clip exceeds the available storage limit. Try a shorter clip.")
-                    if time.monotonic() >= deadline:
-                        raise ClipFailure("The VOD server timed out while fetching this clip.")
-                    if canceled.is_set():
-                        return None
-                    out.write(chunk)
-                if declared and declared.isdigit() and received != int(declared):
-                    raise http.client.IncompleteRead(b"", int(declared) - received)
-        except (OSError, http.client.HTTPException) as exc:
-            raise ClipFailure("Couldn't fetch this clip from Twitch or Kick. Try exporting again.") from exc
-        if report_bytes is not None:
-            report_bytes(total)
         names[url] = name
         return name
 
     lines = []
     for line in playlist.splitlines():
         if line.startswith("#EXT-X-MAP:"):
-            line = MAP_URI.sub(lambda match: f'URI="{fetch(match[1])}"', line)
+            line = MAP_URI.sub(lambda match: f'URI="{assign(match[1])}"', line)
         elif line and not line.startswith("#"):
-            line = fetch(line)
+            line = assign(line)
+        lines.append(line)
+
+    tasks = list(names.items())
+    lock = Lock()
+    stop = Event()
+    total = 0
+
+    def fetch(url, name):
+        nonlocal total
+        if canceled.is_set() or stop.is_set():
+            return
+        try:
+            with safe_open(url, {"User-Agent": USER_AGENT}, 20) as response, (folder / name).open("wb") as out:
+                declared = getattr(response, "headers", {}).get("Content-Length")
+                received = 0
+                while chunk := response.read(DOWNLOAD_CHUNK):
+                    if canceled.is_set() or stop.is_set():
+                        return
+                    received += len(chunk)
+                    with lock:
+                        total += len(chunk)
+                        current_total = total
+                    if current_total > max_bytes or shutil.disk_usage(folder).free < MIN_FREE_BYTES:
+                        stop.set()
+                        raise ClipFailure("This clip exceeds the available storage limit. Try a shorter clip.")
+                    if time.monotonic() >= deadline:
+                        stop.set()
+                        raise ClipFailure("The VOD server timed out while fetching this clip.")
+                    out.write(chunk)
+                if canceled.is_set() or stop.is_set():
+                    return
+                if declared and declared.isdigit() and received != int(declared):
+                    raise http.client.IncompleteRead(b"", int(declared) - received)
+        except ClipFailure:
+            stop.set()
+            raise
+        except (OSError, http.client.HTTPException) as exc:
+            stop.set()
+            raise ClipFailure("Couldn't fetch this clip from Twitch or Kick. Try exporting again.") from exc
+        if report_bytes is not None:
+            with lock:
+                report_bytes(total)
+
+    workers = max(1, min(max_workers, len(tasks)))
+    if workers == 1:
+        for url, name in tasks:
+            if canceled.is_set():
+                return None
+            fetch(url, name)
+    else:
+        first_error = None
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(fetch, url, name) for url, name in tasks]
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+                    stop.set()
+                    for pending in futures:
+                        pending.cancel()
         if canceled.is_set():
             return None
-        lines.append(line)
+        if first_error is not None:
+            raise first_error
+
+    if canceled.is_set():
+        return None
     return "\n".join(lines) + "\n"
 
 
