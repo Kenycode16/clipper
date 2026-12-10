@@ -19,7 +19,25 @@
     <div class="shell topbar-inner">
       <a class="brand" href="../" aria-label="Clipper home"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="m19 3-3 10h11L12 29l3-12H5Z" fill="currentColor"/></svg></span>CLIPPER<span class="brand-sub">/ STUDIO</span></a>
       <div class="workspace-label"><svg viewBox="0 0 20 16" fill="none" stroke="currentColor" aria-hidden="true"><rect x="1" y="1" width="18" height="14" rx="1"/><path d="M7 1v14M7 6h12"/></svg> YOUR CREATIVE PLAYGROUND</div>
-      <span class="privacy"><span></span> NO UPLOADS. JUST CLIPS.</span>
+      <div class="topbar-right">
+        <span class="privacy"><span></span> LOCAL EDITING</span>
+        <div class="account-bar" id="account-bar">
+          <div id="account-signed-out" class="account-signed-out">
+            <button type="button" id="google-signin" class="button small google-btn">
+              <svg class="google-icon" viewBox="0 0 18 18" aria-hidden="true"><path fill="currentColor" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.7-1.57 2.68-3.88 2.68-6.62Z"/><path fill="currentColor" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.92-2.26c-.8.54-1.84.86-3.04.86-2.34 0-4.32-1.58-5.03-3.7H.96v2.33A9 9 0 0 0 9 18Z"/><path fill="currentColor" d="M3.97 10.72a5.4 5.4 0 0 1 0-3.44V4.95H.96a9 9 0 0 0 0 8.1l3.01-2.33Z"/><path fill="currentColor" d="M9 3.58c1.32 0 2.5.45 3.44 1.35l2.58-2.58A8.96 8.96 0 0 0 9 0 9 9 0 0 0 .96 4.95l3.01 2.33C4.68 5.16 6.66 3.58 9 3.58Z"/></svg>
+              <span>Sign in with Google</span>
+            </button>
+          </div>
+          <div id="account-signed-in" class="account-signed-in" hidden>
+            <span class="account-pill">
+              <span class="account-avatar" id="account-initials" aria-hidden="true"></span>
+              <span class="account-name" id="account-name"></span>
+              <span class="account-quota" id="account-quota"></span>
+            </span>
+            <button type="button" id="sign-out" class="button small">Sign out</button>
+          </div>
+        </div>
+      </div>
     </div>
   </header>
 
@@ -59,12 +77,19 @@
               <input id="vod-link" type="url" placeholder="https://www.twitch.tv/videos/…" aria-describedby="vod-help">
               <button type="submit" id="vod-submit" class="button">Import VOD</button>
             </div>
-            <p id="vod-help" class="feedback">Imports the full public recording through your VOD server.</p>
+            <p id="vod-help" class="feedback">Imports a private copy of a public VOD to your browser.</p>
+            <div id="vod-auth-gate" class="vod-auth-gate">
+              <span>Sign in with Google to import private VODs with your account.</span>
+              <button type="button" id="vod-google-signin" class="button small google-btn">Sign in with Google</button>
+            </div>
+            <p id="vod-usage-bar" class="vod-usage" hidden>
+              <span class="vod-usage-dot" aria-hidden="true"></span>
+              <span id="vod-usage"></span>
+            </p>
             <details id="vod-settings" class="vod-settings">
-              <summary>VOD server settings</summary>
-              <label for="vod-api-url">VOD SERVER URL<input id="vod-api-url" type="url" placeholder="https://your-vod-server.example"></label>
-              <label for="vod-api-key">VOD SERVER ACCESS KEY<input id="vod-api-key" type="password" autocomplete="off"></label>
-              <p class="feedback">Only use a server you trust. The URL is remembered in this browser; the key is not saved.</p>
+              <summary>Custom VOD server (optional)</summary>
+              <label for="vod-api-url">VOD SERVER URL<input id="vod-api-url" type="url" placeholder="https://clipper-vod-kenycode16.fly.dev"></label>
+              <p class="feedback">Leave blank to use Clipper’s hosted server. Only use a custom HTTPS server you trust.</p>
             </details>
             <p id="vod-status" class="feedback" role="status"></p>
             <button type="button" id="vod-cancel" class="button small" hidden>Cancel import</button>

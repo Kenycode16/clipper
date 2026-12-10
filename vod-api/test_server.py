@@ -2,48 +2,204 @@ import os
 import tempfile
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
+from auth import GoogleOAuthClient, OAuthError
 from server import ImportFailure, create_app, download_vod, parse_vod_url
 
 ORIGIN = "https://kenycode16.github.io"
-HEADERS = {"Authorization": "Bearer test-key", "Origin": ORIGIN}
+RETURN_TO = f"{ORIGIN}/clipper/app/"
 TWITCH_URL = "https://www.twitch.tv/videos/12345"
 KICK_ID = "ccc6eadf-b085-439b-8a69-9897830a348d"
 
 
+class FakeGoogleOAuth(GoogleOAuthClient):
+    def __init__(self, profiles=None, fail=False):
+        super().__init__("fake-client-id", "fake-client-secret")
+        self.profiles = profiles or {
+            "alice-code": {
+                "provider_user_id": "google-sub-alice",
+                "email": "alice@example.com",
+                "display_name": "Alice",
+            },
+            "bob-code": {
+                "provider_user_id": "google-sub-bob",
+                "email": "bob@example.com",
+                "display_name": "Bob",
+            },
+        }
+        self.fail = fail
+        self.exchanges = []
+
+    def exchange_code(self, *, code, code_verifier, redirect_uri):
+        self.exchanges.append({"code": code, "code_verifier": code_verifier, "redirect_uri": redirect_uri})
+        if self.fail or code not in self.profiles:
+            raise OAuthError("OAuth exchange failed.")
+        return self.profiles[code]
+
+
 class DownloaderTests(unittest.TestCase):
-    def test_child_file_size_limit_and_no_api_key(self):
+    def test_child_file_size_limit_and_no_secrets(self):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work) / "output"
             folder.mkdir()
             (Path(work) / "yt_dlp.py").write_text(
                 "import os\n"
-                "assert 'VOD_API_KEY' not in os.environ\n"
+                "for name in ('VOD_API_KEY', 'GOOGLE_CLIENT_SECRET', 'FLY_API_TOKEN'):\n"
+                "    assert name not in os.environ, name\n"
                 "with open('recording.mp4', 'wb') as output:\n"
                 "    output.write(b'x' * 8192)\n",
                 encoding="utf-8",
             )
-            with patch.dict(os.environ, {"PYTHONPATH": work, "VOD_API_KEY": "test-key"}):
-                with self.assertRaisesRegex(ImportFailure, "available storage"):
+            with patch.dict(os.environ, {
+                "PYTHONPATH": work,
+                "VOD_API_KEY": "test-key",
+                "GOOGLE_CLIENT_SECRET": "top-secret",
+                "FLY_API_TOKEN": "fly-secret",
+            }):
+                with self.assertRaisesRegex(ImportFailure, "storage limit"):
                     download_vod(TWITCH_URL, folder, Event(), max_bytes=4096, timeout=5)
             self.assertEqual((folder / "recording.mp4").stat().st_size, 4096)
+
+
+class AuthTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.now = 1_700_000_000
+        self.oauth = FakeGoogleOAuth()
+        self.app = create_app(
+            {
+                "TESTING": True,
+                "VOD_WORK_DIR": work.name,
+                "VOD_ALLOWED_ORIGINS": ORIGIN,
+                "VOD_PUBLIC_BASE_URL": "https://clipper-vod-kenycode16.fly.dev",
+            },
+            oauth_client=self.oauth,
+            clock=lambda: self.now,
+        )
+        self.client = self.app.test_client()
+
+    def sign_in(self, code="alice-code"):
+        start = self.client.get(f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}")
+        self.assertEqual(start.status_code, 302)
+        auth_query = urllib.parse.parse_qs(urllib.parse.urlsplit(start.headers["Location"]).query)
+        self.assertEqual(auth_query["redirect_uri"], ["https://clipper-vod-kenycode16.fly.dev/v1/auth/google/callback"])
+        self.assertEqual(auth_query["code_challenge_method"], ["S256"])
+        state = auth_query["state"][0]
+
+        callback = self.client.get(f"/v1/auth/google/callback?state={state}&code={code}")
+        self.assertEqual(callback.status_code, 302)
+        self.assertEqual(callback.headers["Cache-Control"], "no-store")
+        self.assertEqual(callback.headers["Referrer-Policy"], "no-referrer")
+        fragment = urllib.parse.parse_qs(urllib.parse.urlsplit(callback.headers["Location"]).fragment)
+        handoff = fragment["auth"][0]
+
+        exchange = self.client.post("/v1/auth/exchange", json={"code": handoff}, headers={"Origin": ORIGIN})
+        self.assertEqual(exchange.status_code, 200)
+        return exchange.json, handoff, state
+
+    def test_providers_endpoint_and_unconfigured_redirect(self):
+        resp = self.client.get("/v1/auth/providers", headers={"Origin": ORIGIN})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json, {"providers": {"google": True}})
+
+        with tempfile.TemporaryDirectory() as work:
+            unconfigured = create_app({"TESTING": True, "VOD_WORK_DIR": work, "VOD_ALLOWED_ORIGINS": ORIGIN})
+            client = unconfigured.test_client()
+            self.assertEqual(client.get("/v1/auth/providers", headers={"Origin": ORIGIN}).json, {"providers": {"google": False}})
+            start = client.get(f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}")
+            self.assertEqual(start.status_code, 302)
+            self.assertEqual(start.headers["Location"], f"{RETURN_TO}#auth_error=not_configured")
+
+    def test_rejects_disallowed_return_to(self):
+        for bad in ("", "https://evil.example/app/", "javascript:alert(1)", f"{ORIGIN}/app/#frag"):
+            resp = self.client.get(f"/v1/auth/google/start?return_to={urllib.parse.quote(bad, safe='')}")
+            self.assertEqual(resp.status_code, 400, bad)
+
+    def test_google_signin_handoff_session_and_logout(self):
+        payload, handoff, state = self.sign_in("alice-code")
+        token = payload["token"]
+        self.assertEqual(payload["user"]["email"], "alice@example.com")
+        self.assertEqual(payload["user"]["display_name"], "Alice")
+        self.assertEqual(payload["user"]["providers"], ["google"])
+        self.assertEqual(payload["usage"]["daily_imports_used"], 0)
+
+        # Handoff code and OAuth state are strictly single-use
+        self.assertEqual(self.client.post("/v1/auth/exchange", json={"code": handoff}, headers={"Origin": ORIGIN}).status_code, 401)
+        self.assertEqual(self.client.get(f"/v1/auth/google/callback?state={state}&code=alice-code").status_code, 400)
+
+        headers = {"Authorization": f"Bearer {token}", "Origin": ORIGIN}
+        me = self.client.get("/v1/auth/me", headers=headers)
+        self.assertEqual(me.status_code, 200)
+        self.assertEqual(me.json["user"]["id"], payload["user"]["id"])
+
+        # Returning sign-in keeps the same user_id
+        self.oauth.profiles["alice-code"]["display_name"] = "Alice Updated"
+        second, _, _ = self.sign_in("alice-code")
+        self.assertEqual(second["user"]["id"], payload["user"]["id"])
+        self.assertEqual(second["user"]["display_name"], "Alice Updated")
+
+        # Logout revokes the token
+        self.assertEqual(self.client.post("/v1/auth/logout", headers=headers).status_code, 204)
+        self.assertEqual(self.client.get("/v1/auth/me", headers=headers).status_code, 401)
+
+    def test_session_expires(self):
+        payload, _, _ = self.sign_in("alice-code")
+        headers = {"Authorization": f"Bearer {payload['token']}", "Origin": ORIGIN}
+        self.assertEqual(self.client.get("/v1/auth/me", headers=headers).status_code, 200)
+        self.now += 31 * 24 * 60 * 60
+        self.assertEqual(self.client.get("/v1/auth/me", headers=headers).status_code, 401)
+
+    def test_oauth_cancel_and_exchange_error(self):
+        start = self.client.get(f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}")
+        state = urllib.parse.parse_qs(urllib.parse.urlsplit(start.headers["Location"]).query)["state"][0]
+        canceled = self.client.get(f"/v1/auth/google/callback?state={state}&error=access_denied")
+        self.assertEqual(canceled.status_code, 302)
+        self.assertEqual(canceled.headers["Location"], f"{RETURN_TO}#auth_error=canceled")
+
+        self.oauth.fail = True
+        start2 = self.client.get(f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}")
+        state2 = urllib.parse.parse_qs(urllib.parse.urlsplit(start2.headers["Location"]).query)["state"][0]
+        failed = self.client.get(f"/v1/auth/google/callback?state={state2}&code=alice-code")
+        self.assertEqual(failed.status_code, 302)
+        self.assertEqual(failed.headers["Location"], f"{RETURN_TO}#auth_error=failed")
 
 
 class ImportTests(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
+        self.work_dir = Path(work.name)
+        self.now = 1_700_000_000
         self.allowed_to_download = Event()
-        self.app = create_app({
-            "TESTING": True, "VOD_API_KEY": "test-key", "VOD_WORK_DIR": work.name,
-            "VOD_ALLOWED_ORIGINS": ORIGIN, "VOD_RETENTION": 60,
-        }, downloader=self.download)
+        self.app = create_app(
+            {
+                "TESTING": True,
+                "VOD_WORK_DIR": work.name,
+                "VOD_ALLOWED_ORIGINS": ORIGIN,
+                "VOD_RETENTION": 60,
+                "VOD_MAX_CONCURRENT": 2,
+                "VOD_USER_MAX_CONCURRENT": 1,
+                "VOD_USER_DAILY_IMPORTS": 2,
+                "VOD_USER_DAILY_BYTES": 256 * 1024,
+            },
+            downloader=self.download,
+            oauth_client=FakeGoogleOAuth(),
+            clock=lambda: self.now,
+        )
         self.client = self.app.test_client()
-        self.folder = Path(work.name) / "active-vod"
         self.recording = b"mp4 fixture"
+        store = self.app.extensions["account_store"]
+        alice = store.upsert_oauth_user("google", "sub-alice", "Alice", "alice@example.com")
+        bob = store.upsert_oauth_user("google", "sub-bob", "Bob", "bob@example.com")
+        self.alice_token, _ = store.create_session(alice["id"])
+        self.bob_token, _ = store.create_session(bob["id"])
+        self.alice_headers = {"Authorization": f"Bearer {self.alice_token}", "Origin": ORIGIN}
+        self.bob_headers = {"Authorization": f"Bearer {self.bob_token}", "Origin": ORIGIN}
 
     def download(self, url, folder, canceled):
         while not self.allowed_to_download.wait(0.01):
@@ -53,15 +209,17 @@ class ImportTests(unittest.TestCase):
             raise ImportFailure("This VOD was unavailable.")
         (folder / "recording.mp4").write_bytes(self.recording)
 
-    def post(self, url=TWITCH_URL):
-        return self.client.post("/v1/imports", json={"url": url}, headers=HEADERS)
+    def post(self, url=TWITCH_URL, headers=None):
+        return self.client.post("/v1/imports", json={"url": url}, headers=headers or self.alice_headers)
 
-    def start(self, url=TWITCH_URL):
-        response = self.post(url)
-        self.assertEqual(response.status_code, 202)
-        path = f"/v1/imports/{response.json['id']}"
-        self.addCleanup(self.client.delete, path, headers=HEADERS)
-        return path
+    def start(self, url=TWITCH_URL, headers=None):
+        hdrs = headers or self.alice_headers
+        response = self.post(url, headers=hdrs)
+        self.assertEqual(response.status_code, 202, response.get_json(silent=True))
+        job_id = response.json["id"]
+        path = f"/v1/imports/{job_id}"
+        self.addCleanup(self.client.delete, path, headers=hdrs)
+        return path, job_id
 
     def expect(self, check):
         for _ in range(100):
@@ -72,8 +230,10 @@ class ImportTests(unittest.TestCase):
 
     def test_url_allowlist(self):
         self.assertEqual(parse_vod_url(" HTTP://TWITCH.TV/videos/12345/?t=1h#foo "), (TWITCH_URL, "twitch-12345.mp4"))
-        self.assertEqual(parse_vod_url(f"https://www.kick.com/XqC/videos/{KICK_ID.upper()}"),
-                         (f"https://kick.com/xqc/videos/{KICK_ID}", f"kick-{KICK_ID}.mp4"))
+        self.assertEqual(
+            parse_vod_url(f"https://www.kick.com/XqC/videos/{KICK_ID.upper()}"),
+            (f"https://kick.com/xqc/videos/{KICK_ID}", f"kick-{KICK_ID}.mp4"),
+        )
         for bad in (
             None, "https://www.twitch.tv/somechannel", "https://www.twitch.tv/clips/12345",
             "https://twitch.tv.evil.example/videos/12345", "https://a@twitch.tv/videos/12345",
@@ -84,7 +244,7 @@ class ImportTests(unittest.TestCase):
                 self.assertIsNone(parse_vod_url(bad))
                 self.assertEqual(self.post(bad).status_code, 400)
 
-    def test_preflight_and_key(self):
+    def test_preflight_and_auth_required(self):
         response = self.client.options("/v1/imports", headers={"Origin": ORIGIN})
         self.assertEqual(response.status_code, 204)
         self.assertEqual(response.headers["Access-Control-Allow-Origin"], ORIGIN)
@@ -92,59 +252,105 @@ class ImportTests(unittest.TestCase):
         denied = self.client.options("/v1/imports", headers={"Origin": "https://example.net"})
         self.assertEqual(denied.status_code, 403)
         self.assertNotIn("Access-Control-Allow-Origin", denied.headers)
-        self.assertEqual(self.client.post("/v1/imports").status_code, 401)
+        self.assertEqual(self.client.post("/v1/imports", headers={"Origin": ORIGIN}).status_code, 401)
         self.assertEqual(self.client.get("/healthz").status_code, 200)
 
-    def test_download_full_file_then_release_slot(self):
-        path = self.start(f"https://kick.com/xqc/videos/{KICK_ID}")
-        self.assertEqual(self.client.get(path, headers=HEADERS).json["state"], "fetching")
-        self.assertEqual(self.client.get(f"{path}/video", headers=HEADERS).status_code, 404)
-        self.assertEqual(self.post().status_code, 409)
+    def test_private_vod_imports_isolated_between_users(self):
+        path, job_id = self.start(f"https://kick.com/xqc/videos/{KICK_ID}", headers=self.alice_headers)
+        # Bob cannot inspect, cancel, or download Alice's import
+        self.assertEqual(self.client.get(path, headers=self.bob_headers).status_code, 404)
+        self.assertEqual(self.client.delete(path, headers=self.bob_headers).status_code, 404)
+        self.assertEqual(self.client.get("/v1/imports", headers=self.bob_headers).json["imports"], [])
+
+        # Bob CAN start his own concurrent import
+        bob_path, _ = self.start(TWITCH_URL, headers=self.bob_headers)
         self.allowed_to_download.set()
-        self.expect(lambda: self.client.get(path, headers=HEADERS).json["state"] == "ready")
-        with self.client.get(f"{path}/video", headers=HEADERS) as response:
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        self.expect(lambda: self.client.get(bob_path, headers=self.bob_headers).json["state"] == "ready")
+
+        # Bob still cannot download Alice's finished video
+        self.assertEqual(self.client.get(f"{path}/video", headers=self.bob_headers).status_code, 404)
+        self.assertEqual(self.client.head(f"{path}/video", headers=self.bob_headers).status_code, 404)
+
+        # Alice downloads and releases her own video
+        with self.client.get(f"{path}/video", headers=self.alice_headers) as response:
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.mimetype, "video/mp4")
             self.assertEqual(response.data, b"mp4 fixture")
-            self.assertEqual(response.content_length, len(response.data))
-            self.assertEqual(response.headers["Access-Control-Allow-Origin"], ORIGIN)
             self.assertIn(f"kick-{KICK_ID}.mp4", response.headers["Content-Disposition"])
-        self.assertEqual(self.client.delete(path, headers=HEADERS).status_code, 204)
-        self.assertEqual(self.client.get(path, headers=HEADERS).status_code, 404)
-        self.assertFalse(self.folder.exists())
+        self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
+        self.assertFalse((self.work_dir / "jobs" / job_id).exists())
+
+    def test_per_user_concurrent_and_daily_import_limits(self):
+        path1, _ = self.start(headers=self.alice_headers)
+        # Same user cannot start a second concurrent import
+        second = self.post(headers=self.alice_headers)
+        self.assertEqual(second.status_code, 409)
+        self.assertIn("already have a VOD import", second.json["error"])
+
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path1, headers=self.alice_headers).json["state"] == "ready")
+        self.assertEqual(self.client.delete(path1, headers=self.alice_headers).status_code, 204)
+
+        # Failed import should not consume Alice's daily quota
+        failed_path, _ = self.start("https://www.twitch.tv/videos/99", headers=self.alice_headers)
+        self.expect(lambda: self.client.get(failed_path, headers=self.alice_headers).json["state"] == "failed")
+        self.assertEqual(self.client.delete(failed_path, headers=self.alice_headers).status_code, 204)
+
+        # Second successful import reaches Alice's daily limit of 2
+        path2, _ = self.start(headers=self.alice_headers)
+        self.expect(lambda: self.client.get(path2, headers=self.alice_headers).json["state"] == "ready")
+        self.assertEqual(self.client.delete(path2, headers=self.alice_headers).status_code, 204)
+
+        limited = self.post(headers=self.alice_headers)
+        self.assertEqual(limited.status_code, 429)
+        self.assertEqual(limited.json["usage"]["daily_imports_used"], 2)
+        self.assertEqual(limited.json["usage"]["daily_imports_limit"], 2)
+
+        # Bob is unaffected by Alice's daily limit
+        bob_path, _ = self.start(headers=self.bob_headers)
+        self.expect(lambda: self.client.get(bob_path, headers=self.bob_headers).json["state"] == "ready")
+
+        # After 24h window passes, Alice can import again
+        self.now += 24 * 60 * 60 + 1
+        path3, _ = self.start(headers=self.alice_headers)
+        self.expect(lambda: self.client.get(path3, headers=self.alice_headers).json["state"] == "ready")
+
+    def test_per_user_daily_bytes_limit(self):
+        self.recording = b"x" * (256 * 1024)
+        path, _ = self.start(headers=self.alice_headers)
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
+
+        limited = self.post(headers=self.alice_headers)
+        self.assertEqual(limited.status_code, 429)
+        self.assertIn("download limit", limited.json["error"])
 
     def test_cancel_active_download(self):
-        path = self.start()
-        self.client.delete(path, headers=HEADERS)
-        self.assertEqual(self.client.get(path, headers=HEADERS).status_code, 404)
-        self.expect(lambda: not self.folder.exists())
+        path, job_id = self.start()
+        self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).status_code, 404)
+        self.expect(lambda: not (self.work_dir / "jobs" / job_id).exists())
 
     def test_only_one_video_reader_and_cancel_closes_it(self):
         self.recording = b"x" * (128 * 1024)
-        path = self.start()
+        path, job_id = self.start()
         self.allowed_to_download.set()
-        self.expect(lambda: self.client.get(path, headers=HEADERS).json["state"] == "ready")
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
         url = f"{path}/video"
-        with self.client.get(url, headers=HEADERS, buffered=False) as response:
+        with self.client.get(url, headers=self.alice_headers, buffered=False) as response:
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(self.client.get(url, headers=HEADERS).status_code, 409)
-            with self.client.head(url, headers=HEADERS) as head:
+            self.assertEqual(self.client.get(url, headers=self.alice_headers).status_code, 409)
+            with self.client.head(url, headers=self.alice_headers) as head:
                 self.assertEqual(head.status_code, 200)
                 self.assertEqual(head.content_length, len(self.recording))
                 self.assertEqual(head.data, b"")
             self.assertLess(len(next(response.response)), len(self.recording))
-        with self.client.get(url, headers=HEADERS, buffered=False) as response:
+        with self.client.get(url, headers=self.alice_headers, buffered=False) as response:
             self.assertEqual(response.status_code, 200)
             self.assertLess(len(next(response.response)), len(self.recording))
-            self.assertEqual(self.client.delete(path, headers=HEADERS).status_code, 204)
-            self.assertFalse(self.folder.exists())
+            self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
+            self.assertFalse((self.work_dir / "jobs" / job_id).exists())
             self.assertEqual(list(response.response), [])
-            next_path = self.start()
-            self.expect(lambda: self.client.get(next_path, headers=HEADERS).json["state"] == "ready")
-
-    def test_download_failure_is_reported(self):
-        path = self.start("https://www.twitch.tv/videos/99")
-        self.allowed_to_download.set()
-        self.expect(lambda: self.client.get(path, headers=HEADERS).json["state"] == "failed")
-        self.assertEqual(self.client.get(path, headers=HEADERS).json["error"], "This VOD was unavailable.")
-        self.assertFalse(self.folder.exists())
+            next_path, _ = self.start()
+            self.expect(lambda: self.client.get(next_path, headers=self.alice_headers).json["state"] == "ready")

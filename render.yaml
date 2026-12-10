@@ -13,7 +13,9 @@ services:
     envVars:
       - key: PORT
         value: "8080"
-      - key: VOD_API_KEY
-        generateValue: true
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
       - key: VOD_WORK_DIR
         value: /var/lib/clipper-vod

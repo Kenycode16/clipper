@@ -18,28 +18,36 @@ Files and edits stay in the browser and are not saved by the app across reloads.
 
 ## Import a Twitch or Kick VOD
 
-In **Choose a recording**, paste a public, finished VOD link and select **Import VOD**. Use the URL for the recording itself: `https://www.twitch.tv/videos/<id>` or `https://kick.com/<channel>/videos/<uuid>`. Channel pages, clips, live streams and private or subscriber-only videos are not supported. Only import recordings you have permission to use.
+In **Choose a recording**, sign in with Google, paste a public, finished VOD link, and select **Import VOD**. Use the URL for the recording itself: `https://www.twitch.tv/videos/<id>` or `https://kick.com/<channel>/videos/<uuid>`. Channel pages, clips, live streams and private or subscriber-only videos are not supported. Only import recordings you have permission to use.
 
-In **VOD server settings**, enter the HTTPS URL of your deployed import server and its access key. The browser remembers the server URL after you start an import; it does not save the key. Local file imports work without a server.
+Local file imports and editing work without signing in. Signed-in VOD imports are private to your account and subject to per-user daily limits (5 imports and 2 GiB per rolling 24 hours by default, 1 concurrent import per user). You can optionally point **Custom VOD server** at your own HTTPS server; leave it blank to use Clipper's hosted server.
 
 The server fetches the entire recording with yt-dlp and returns an MP4, preferring up to 720p when available to keep full-stream downloads smaller. Once downloaded, it works like a local file: scanning, editing and export run in the browser. The server accepts one import at a time, removes completed files when the browser releases them (or after 30 minutes), and clears canceled downloads. Leave the tab open until the import finishes or use **Cancel import**. Long broadcasts may require substantial storage, browser capacity, and host bandwidth.
 
-### Deploy the VOD server
+### Deploy the VOD & account server
 
-Use the included Docker image on either host; GitHub Pages continues to serve only the static editor. Keep the API key secret and use one server instance/worker so polling and downloads reach the same job. The default allowed browser origin is `https://kenycode16.github.io`. To permit another frontend, set `VOD_ALLOWED_ORIGINS` to comma-separated exact origins (scheme, hostname and port if any, without paths).
+Use the included Docker image on either host; GitHub Pages continues to serve only the static editor. Use one server instance/worker so polling, downloads, and the SQLite account store on the persistent volume stay consistent. The default allowed browser origin is `https://kenycode16.github.io`. To permit another frontend, set `VOD_ALLOWED_ORIGINS` to comma-separated exact origins (scheme, hostname and port if any, without paths).
 
-**Fly.io:** From the repository root, create an app with an available name and a volume in the configured region. Generate a long random key and store it securely so you can also enter it in the editor.
+Create a Google OAuth 2.0 **Web application** client in Google Cloud Console with authorized redirect URI:
+
+```text
+https://YOUR_APP_NAME.fly.dev/v1/auth/google/callback
+```
+
+**Fly.io:** From the repository root, create an app with an available name and a volume in the configured region, then set your Google OAuth secrets:
 
 ```sh
 fly apps create YOUR_APP_NAME
-fly volumes create vod_data --app YOUR_APP_NAME --region iad --size 30
-fly secrets set --app YOUR_APP_NAME VOD_API_KEY="$VOD_API_KEY"
+fly volumes create vod_data --app YOUR_APP_NAME --region iad --size 5
+fly secrets set --app YOUR_APP_NAME \
+  GOOGLE_CLIENT_ID="$GOOGLE_CLIENT_ID" \
+  GOOGLE_CLIENT_SECRET="$GOOGLE_CLIENT_SECRET"
 fly deploy --app YOUR_APP_NAME --ha=false
 ```
 
-Use `https://YOUR_APP_NAME.fly.dev` in the editor. Keep the single machine running during imports. On Fly the container installs IPv4/IPv6 egress filtering before starting the unprivileged server. It rejects outbound connections to non-public destinations, except DNS to Fly's resolver. If the firewall cannot be installed, the server does not start.
+Configure per-user limits with `VOD_USER_DAILY_IMPORTS` (default `5`), `VOD_USER_DAILY_BYTES` (default `2 GiB`), `VOD_USER_MAX_CONCURRENT` (default `1`), and `VOD_MAX_CONCURRENT` (default `2`). On Fly the container installs IPv4/IPv6 egress filtering before starting the unprivileged server. It rejects outbound connections to non-public destinations, except DNS to Fly's resolver. If the firewall cannot be installed, the server does not start.
 
-**Render:** The included `render.yaml` creates a Docker web service, a generated `VOD_API_KEY`, and a 30 GB persistent disk on a paid plan. Before exposing it publicly, configure equivalent non-public egress filtering for that deployment; the Fly DNS exception is specific to Fly. Use the web service's HTTPS URL and copy the generated key from its environment settings.
+**Render:** The included `render.yaml` creates a Docker web service and persistent disk. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `VOD_PUBLIC_BASE_URL` in Render's environment settings, and configure equivalent non-public egress filtering before exposing it publicly.
 
 Both hosts can check `/healthz` without the key. The scratch directory is set via `VOD_WORK_DIR`. The default disk budget (`VOD_MAX_BYTES`) is 24 GiB: the server caps individual downloader files at this size and samples aggregate scratch usage (including temporary and remuxed files). Use a dedicated scratch volume and leave headroom for writes between samples. The fetch timeout (`VOD_TIMEOUT`) defaults to 10,800 seconds. One client can download the finished file at a time; expiry (`VOD_RETENTION`, default 1,800 seconds) or cancellation ends any active transfer and releases the scratch files.
 
