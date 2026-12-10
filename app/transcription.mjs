@@ -1,3 +1,5 @@
+import { readPreferredAudioTrack } from "./audio-track.mjs";
+
 const sampleRate = 16000;
 
 export function pcmWav(samples) {
@@ -27,7 +29,7 @@ export async function extractClipAudio(file, { start, end }) {
     await import("./vendor/mediabunny/mediabunny.min.mjs");
   const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
   try {
-    const track = await input.getPrimaryAudioTrack();
+    const track = await readPreferredAudioTrack(input);
     if (!track) throw new Error("This recording has no audio track.");
     if (!await track.canDecode()) throw new Error("This browser cannot decode this recording’s audio.");
     const rate = await track.getSampleRate();

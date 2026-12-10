@@ -1,3 +1,4 @@
+import { preferredAudioTrack } from "./audio-track.mjs";
 import { drawCaption, splitFrame } from "./media.mjs";
 
 export const width = 1080;
@@ -8,13 +9,7 @@ export function canExport(canvas) {
 }
 
 export function primaryAudioIndex(streams) {
-  return streams.reduce((primary, stream) => {
-    const preferred = stream.disposition?.default ?? 0;
-    const current = primary?.disposition?.default ?? 0;
-    return !primary || preferred > current ||
-      (preferred === current && Number(stream.bit_rate || 0) > Number(primary.bit_rate || 0))
-      ? stream : primary;
-  }, null)?.index ?? null;
+  return preferredAudioTrack(streams, stream => stream.disposition?.default)?.index ?? null;
 }
 
 function splitFilters(clip, { width: sourceWidth, height: sourceHeight }, timing) {

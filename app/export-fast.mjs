@@ -1,3 +1,4 @@
+import { readPreferredAudioTrack } from "./audio-track.mjs";
 import { width, height } from "./export.mjs";
 import { activeCue } from "./captions.mjs";
 import { drawLayout } from "./media.mjs";
@@ -22,7 +23,7 @@ export async function encodeWithWebCodecs(file, clip, caption, timedCaptions, on
   let currentCue;
   try {
     const videoTrack = await input.getPrimaryVideoTrack();
-    const audioTrack = await input.getPrimaryAudioTrack();
+    const audioTrack = await readPreferredAudioTrack(input);
     const videoOptions = { width, height, frameRate, bitrate: videoBitrate };
     const hardware = await canEncodeVideo("avc", { ...videoOptions, hardwareAcceleration: "prefer-hardware" });
     if (!videoTrack || !audioTrack || (!hardware && !await canEncodeVideo("avc", videoOptions))) {
@@ -43,10 +44,10 @@ export async function encodeWithWebCodecs(file, clip, caption, timedCaptions, on
     const conversion = await Conversion.init({
       input,
       output: new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target }),
-      tracks: "primary",
+      tracks: "all",
       trim: { start: clip.start, end: clip.end },
       tags: {},
-      video: {
+      video: track => track === videoTrack ? {
         codec: "avc",
         bitrate: videoBitrate,
         frameRate,
@@ -75,8 +76,10 @@ export async function encodeWithWebCodecs(file, clip, caption, timedCaptions, on
             ...timing,
           }));
         },
-      },
-      audio: { codec: "aac", bitrate: audioBitrate, sampleRate: 48000, numberOfChannels: 2, forceTranscode: true },
+      } : { discard: true },
+      audio: track => track === audioTrack
+        ? { codec: "aac", bitrate: audioBitrate, sampleRate: 48000, numberOfChannels: 2, forceTranscode: true }
+        : { discard: true },
       showWarnings: false,
     });
     if (!conversion.isValid || !conversion.utilizedTracks.includes(videoTrack) || !conversion.utilizedTracks.includes(audioTrack)) {

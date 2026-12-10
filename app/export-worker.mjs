@@ -24,7 +24,7 @@ self.onmessage = async ({ data: { file, clip, caption, timedCaptions, sourceSize
       if (type === "stdout") metadata.push(message);
       if (type === "stderr" && message.trim()) diagnostic = message.trim();
     });
-    ffmpeg.ffprobe("-v", "error", "-select_streams", "a", "-show_entries", "stream=index,bit_rate:stream_disposition=default",
+    ffmpeg.ffprobe("-v", "error", "-select_streams", "a", "-show_entries", "stream=index:stream_disposition=default",
       "-of", "json", "/input/source");
     if (diagnostic) throw new Error(diagnostic);
     const audioIndex = primaryAudioIndex(JSON.parse(metadata.join("\n")).streams);

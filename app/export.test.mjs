@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readPreferredAudioTrack } from "./audio-track.mjs";
 import { captionManifest, captionTimeline, encodeArgs, primaryAudioIndex } from "./export.mjs";
 import { toI420 } from "./video-pixels.mjs";
 
@@ -49,7 +50,7 @@ test("exports a trimmed vertical H.264/AAC MP4 with faststart", () => {
   assert.equal(args.at(-1), "/clip.mp4");
 });
 
-test("maps the default audio stream ahead of the first or highest-bitrate stream", () => {
+test("maps the default audio stream ahead of an earlier non-default stream", () => {
   const index = primaryAudioIndex([
     { index: 1, bit_rate: "192000", disposition: { default: 0 } },
     { index: 3, bit_rate: "96000", disposition: { default: 1 } },
@@ -57,6 +58,18 @@ test("maps the default audio stream ahead of the first or highest-bitrate stream
   assert.equal(index, 3);
   assert.deepEqual(mappings(encodeArgs(clip, false, index)), ["0:v:0", "0:3"]);
   assert.equal(primaryAudioIndex([]), null);
+});
+
+test("caption and export track selection prefer the same first audio track when flags tie", async () => {
+  for (const preferred of [true, false]) {
+    const streams = [
+      { index: 1, bit_rate: "48000", disposition: { default: Number(preferred) } },
+      { index: 3, bit_rate: "160000", disposition: { default: Number(preferred) } },
+    ];
+    const tracks = streams.map(stream => ({ getDisposition: async () => ({ default: preferred }) }));
+    assert.equal(primaryAudioIndex(streams), 1);
+    assert.equal(await readPreferredAudioTrack({ getAudioTracks: async () => tracks }), tracks[0]);
+  }
 });
 
 test("burns captions in and adds silent AAC only when audio is absent", () => {
