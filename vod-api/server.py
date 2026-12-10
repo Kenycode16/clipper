@@ -27,6 +27,8 @@ from auth import (
 )
 
 GIB = 1024 ** 3
+MIN_FREE_BYTES = 256 * 1024 ** 2
+MAX_ACTIVE_DELIVERIES = 2  # Leave two of the four Gunicorn threads available.
 LOG = logging.getLogger(__name__)
 YT_DLP_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "TMPDIR", "SSL_CERT_FILE")
 VOD_URL = re.compile(
@@ -51,6 +53,10 @@ class ImportFailure(Exception):
     pass
 
 
+class DeliveryBusy(Exception):
+    pass
+
+
 def workspace_size(folder):
     total = 0
     for path in folder.iterdir():
@@ -71,13 +77,15 @@ def limit_output_size(command, max_bytes):
     ]
 
 
-def vod_format(max_bytes):
+def vod_download_args(max_bytes):
     # HLS fixup can briefly hold both the original and the remuxed MP4.
     estimated_limit = max_bytes * 19 // 40
-    fits = f"[filesize<=?{estimated_limit}][filesize_approx<=?{estimated_limit}]"
-    return "/".join(f"{candidate}{fits}" for candidate in (
-        "b[height<=720][ext=mp4]", "b[height<=720]", "b[ext=mp4]", "b",
-    ))
+    size_filter = f"filesize<=?{estimated_limit} & filesize_approx<=?{estimated_limit}"
+    return [
+        "--break-match-filters", "!is_live", "--match-filters", size_filter,
+        "--compat-options", "manifest-filesize-approx",
+        "--format", "bv*+ba/b", "--format-sort-force", "--format-sort", "res,fps",
+    ], size_filter
 
 
 def capture_diagnostic_tail(pipe, tail):
@@ -87,11 +95,11 @@ def capture_diagnostic_tail(pipe, tail):
 
 
 def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120, report_bytes=None):
+    download_args, size_filter = vod_download_args(max_bytes)
     command = [
         sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
         "--no-progress", "--socket-timeout", "20", "--abort-on-unavailable-fragments",
-        "--match-filters", "!is_live",
-        "--compat-options", "manifest-filesize-approx", "--format", vod_format(max_bytes),
+        *download_args,
         "--remux-video", "mp4", "--output", "recording.%(ext)s", "--", url,
     ]
     last_growth = time.monotonic()
@@ -105,9 +113,9 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120
     diagnostic = bytearray()
     with subprocess.Popen(
         limit_output_size(command, max_bytes), cwd=folder, env=env,
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
     ) as process:
-        reader = Thread(target=capture_diagnostic_tail, args=(process.stderr, diagnostic), daemon=True)
+        reader = Thread(target=capture_diagnostic_tail, args=(process.stdout, diagnostic), daemon=True)
         reader.start()
         try:
             while True:
@@ -119,7 +127,7 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120
                 if canceled.is_set():
                     return
                 if used_bytes > max_bytes or (exited and exited.si_status and used_bytes == max_bytes) or (
-                    shutil.disk_usage(folder).free < 256 * 1024 ** 2
+                    shutil.disk_usage(folder).free < MIN_FREE_BYTES
                 ):
                     raise ImportFailure("This VOD exceeds the available storage limit.")
                 if exited:
@@ -144,8 +152,9 @@ def download_vod(url, folder, canceled, *, max_bytes, timeout, stall_timeout=120
                 report_bytes(workspace_size(folder))
         media = folder / "recording.mp4"
         if result != 0 or not media.is_file() or media.stat().st_size == 0:
-            if b"Requested format is not available" in diagnostic:
-                raise ImportFailure("No available quality fits this import’s storage or remaining daily download limit. Try a shorter VOD.")
+            rejection = f"does not pass filter ({size_filter}), skipping ..".encode()
+            if any(line.endswith(rejection) for line in diagnostic.splitlines()):
+                raise ImportFailure("This VOD at its highest quality exceeds the import server’s storage or your remaining daily download limit. Try a shorter VOD.")
             LOG.warning("VOD downloader did not produce an MP4 (exit status %s)", result)
             raise ImportFailure("Couldn’t fetch this VOD. Check that it is public and still available.")
 
@@ -163,6 +172,7 @@ class ImportJob:
     error: str | None = None
     peak_bytes: int = 0
     expiry: Timer | None = None
+    delivery_wait_until: float = 0
     stream: "MediaStream | None" = None
 
     def report_bytes(self, size):
@@ -212,6 +222,7 @@ class ImportQueue:
         self.usage_window = usage_window
         self.lock = Lock()
         self.jobs = {}
+        self.deliveries = set()
         legacy = work_dir / "active-vod"
         if legacy.exists():
             shutil.rmtree(legacy)
@@ -226,7 +237,7 @@ class ImportQueue:
         self.jobs_root.mkdir(parents=True, exist_ok=True)
 
     def _active_count_locked(self, owner_id):
-        return sum(1 for job in self.jobs.values() if job.owner_id == owner_id)
+        return sum(1 for job in self.jobs.values() if job.owner_id == owner_id and job.state == "fetching")
 
     def usage_for(self, owner_id):
         with self.lock:
@@ -248,7 +259,8 @@ class ImportQueue:
                     "You already have a VOD import in progress. Wait for it to finish or cancel it first.",
                     409,
                 )
-            if len(self.jobs) >= self.max_concurrent:
+            fetching = [job for job in self.jobs.values() if job.state == "fetching"]
+            if len(fetching) >= self.max_concurrent:
                 return None, ("The import server is busy. Try again after a current VOD finishes.", 409)
             usage = self.store.get_usage(
                 owner_id,
@@ -270,6 +282,12 @@ class ImportQueue:
                     f"You’ve reached your daily VOD download limit ({limit_gib:.1f} GiB). Try again later.",
                     429,
                 )
+            free_before = shutil.disk_usage(self.jobs_root).free
+            unwritten_bytes = sum(max(0, job.max_bytes - workspace_size(job.folder)) for job in fetching)
+            free_bytes = min(free_before, shutil.disk_usage(self.jobs_root).free)
+            available_bytes = free_bytes - MIN_FREE_BYTES - unwritten_bytes
+            if available_bytes <= 0:
+                return None, ("The import server has no free scratch space. Try again after a recording is released.", 503)
             job_id = uuid4().hex
             folder = self.jobs_root / job_id
             folder.mkdir(parents=True, exist_ok=False)
@@ -278,7 +296,7 @@ class ImportQueue:
                 url=url,
                 filename=filename,
                 folder=folder,
-                max_bytes=min(self.max_bytes, remaining_bytes * 2),
+                max_bytes=min(self.max_bytes, remaining_bytes * 2, available_bytes),
                 id=job_id,
             )
             self.jobs[job.id] = job
@@ -324,9 +342,12 @@ class ImportQueue:
             self.store.record_import_update(job.id, job.state, bytes_size=max(media_size, job.peak_bytes) if error else media_size)
             if error and job.folder.exists():
                 shutil.rmtree(job.folder)
-            job.expiry = Timer(self.retention, self._expire, args=(job.id,))
-            job.expiry.daemon = True
-            job.expiry.start()
+            self._schedule_expiry_locked(job, self.retention)
+
+    def _schedule_expiry_locked(self, job, delay):
+        job.expiry = Timer(delay, self._expire, args=(job.id,))
+        job.expiry.daemon = True
+        job.expiry.start()
 
     def _remove_locked(self, job_id):
         job = self.jobs.pop(job_id, None)
@@ -344,6 +365,13 @@ class ImportQueue:
         with self.lock:
             job = self.jobs.get(job_id)
             if not job:
+                return
+            if job.stream is not None and not job.stream.file.closed:
+                self._schedule_expiry_locked(job, self.retention)
+                return
+            waiting_time = job.delivery_wait_until - time.monotonic()
+            if waiting_time > 0:
+                self._schedule_expiry_locked(job, waiting_time)
                 return
             if job.state == "fetching":
                 job.canceled.set()
@@ -392,8 +420,17 @@ class ImportQueue:
                 return None
             stream = None
             if not head and (job.stream is None or job.stream.file.closed):
+                if len(self.deliveries) >= MAX_ACTIVE_DELIVERIES:
+                    job.delivery_wait_until = time.monotonic() + self.retention
+                    raise DeliveryBusy
                 stream = job.stream = MediaStream(path.open("rb"))
+                self.deliveries.add(stream)
+                job.delivery_wait_until = 0
             return stream, job.filename, path.stat().st_size
+
+    def release_delivery(self, stream):
+        with self.lock:
+            self.deliveries.discard(stream)
 
 
 class RateLimiter:
@@ -698,13 +735,18 @@ def create_app(config=None, downloader=None, oauth_client=None, clock=time.time)
     @app.get("/v1/imports/<job_id>/video")
     def video(job_id):
         head = request.method == "HEAD"
-        media = queue.open_media(job_id, g.user["id"], head=head)
+        try:
+            media = queue.open_media(job_id, g.user["id"], head=head)
+        except DeliveryBusy:
+            return {"code": "delivery_busy", "error": "The import server is busy delivering recordings. Try again shortly."}, 503
         if not media:
             return {"error": "This VOD is not ready or has expired."}, 404
         stream, filename, size = media
         if not head and stream is None:
             return {"error": "This VOD is already being downloaded."}, 409
         response = Response(stream, mimetype="video/mp4")
+        if stream is not None:
+            response.call_on_close(lambda: queue.release_delivery(stream))
         response.headers.set("Content-Disposition", "attachment", filename=filename)
         response.content_length = size
         return response

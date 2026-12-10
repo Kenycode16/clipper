@@ -91,6 +91,30 @@ test("surfaces a server failure and cleans it up without requesting video", asyn
   assert.deepEqual(calls, [[imports, "POST"], [job, undefined], [job, "DELETE"]]);
 });
 
+test("waits for a server delivery slot without releasing the recording", async () => {
+  const calls = [];
+  const stages = [];
+  const responses = [
+    Response.json({ id }, { status: 202 }), Response.json({ state: "ready" }),
+    Response.json({ code: "delivery_busy" }, { status: 503 }),
+    new Response("whole mp4", { headers: { "Content-Type": "video/mp4" } }),
+    new Response(null, { status: 204 }),
+  ];
+  const file = await importVod(parseVodLink(twitch), api, "test-key", {
+    signal: new AbortController().signal,
+    onStage: stage => stages.push(stage),
+    pollInterval: 0,
+    fetcher: async (url, options) => {
+      calls.push([url, options.method || "GET"]);
+      return responses.shift();
+    },
+  });
+  assert.deepEqual(calls, [[imports, "POST"], [job, "GET"], [`${job}/video`, "GET"],
+    [`${job}/video`, "GET"], [job, "DELETE"]]);
+  assert.deepEqual(stages, ["starting", "fetching", "waitingForDelivery", "downloading"]);
+  assert.equal(await file.text(), "whole mp4");
+});
+
 test("reports increasing server download progress and surfaces a stalled import", async () => {
   const stages = [];
   const responses = [
