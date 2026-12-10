@@ -223,6 +223,14 @@ class AccountStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_import_usage_user_created
                     ON import_usage (user_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_import_usage_user_filename
+                    ON import_usage (user_id, filename);
+                CREATE TABLE IF NOT EXISTS vod_completion (
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    platform TEXT NOT NULL,
+                    vod_id TEXT NOT NULL,
+                    PRIMARY KEY (user_id, platform, vod_id)
+                );
                 CREATE TABLE IF NOT EXISTS linked_channels (
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -529,6 +537,48 @@ class AccountStore:
                 (user_id, automatic_only, limit),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def vod_states(self, user_id, platform, vod_ids):
+        if not vod_ids:
+            return {}
+        markers = ", ".join("?" for _ in vod_ids)
+        names = [f"{platform}-{vod_id}.mp4" for vod_id in vod_ids]
+        states = dict.fromkeys(vod_ids, "new")
+        with self.lock, self._connect() as conn:
+            imports = conn.execute(
+                f"SELECT DISTINCT filename FROM import_usage WHERE user_id = ? AND filename IN ({markers}) "
+                "AND status IN ('ready', 'completed')",
+                (user_id, *names),
+            )
+            for row in imports:
+                states[row["filename"].removeprefix(f"{platform}-").removesuffix(".mp4")] = "imported"
+            done = conn.execute(
+                f"SELECT vod_id FROM vod_completion WHERE user_id = ? AND platform = ? AND vod_id IN ({markers})",
+                (user_id, platform, *vod_ids),
+            )
+            for row in done:
+                states[row["vod_id"]] = "done"
+        return states
+
+    def set_vod_done(self, user_id, platform, vod_id, done):
+        with self.lock, self._connect() as conn:
+            if done:
+                conn.execute(
+                    "INSERT OR IGNORE INTO vod_completion (user_id, platform, vod_id) VALUES (?, ?, ?)",
+                    (user_id, platform, vod_id),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM vod_completion WHERE user_id = ? AND platform = ? AND vod_id = ?",
+                    (user_id, platform, vod_id),
+                )
+
+    def get_channel(self, user_id, channel_id):
+        with self.lock, self._connect() as conn:
+            return conn.execute(
+                "SELECT platform, handle FROM linked_channels WHERE user_id = ? AND id = ?",
+                (user_id, channel_id),
+            ).fetchone()
 
     def link_channel(self, user_id, platform, handle, limit):
         with self.lock, self._connect() as conn:

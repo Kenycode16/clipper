@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { importVod, normalizeVodApi, openImportedVod, parseVodLink } from "./vod.mjs";
+import { channelVodThumbnail, importVod, normalizeVodApi, openImportedVod, parseVodLink } from "./vod.mjs";
 
 const twitch = "https://www.twitch.tv/videos/12345";
 const kickId = "ccc6eadf-b085-439b-8a69-9897830a348d";
@@ -89,6 +89,36 @@ test("surfaces a server failure and cleans it up without requesting video", asyn
     },
   }), /This VOD is unavailable/);
   assert.deepEqual(calls, [[imports, "POST"], [job, undefined], [job, "DELETE"]]);
+});
+
+test("reuses a channel VOD import without releasing the shared server copy", async () => {
+  const calls = [];
+  const file = await importVod(parseVodLink(twitch), api, "test-key", {
+    signal: new AbortController().signal,
+    onStage: () => {},
+    reuse: true,
+    fetcher: async (url, options) => {
+      calls.push([url, options.method, options.body]);
+      if (url === imports) return Response.json({ id }, { status: 202 });
+      if (url === job) return Response.json({ state: "ready" });
+      return new Response("whole mp4", { headers: { "Content-Type": "video/mp4" } });
+    },
+  });
+  assert.deepEqual(calls, [
+    [imports, "POST", JSON.stringify({ url: twitch, reuse: true })],
+    [job, undefined, undefined], [`${job}/video`, undefined, undefined],
+  ]);
+  assert.equal(await file.text(), "whole mp4");
+});
+
+test("only uses known Twitch and Kick thumbnail origins", () => {
+  for (const url of ["https://static-cdn.jtvnw.net/vod.jpg", "https://web.kick.com/thumbnails/vod.jpg"]) {
+    assert.equal(channelVodThumbnail(url), url);
+  }
+  for (const url of [null, "http://web.kick.com/vod.jpg", "https://web.kick.com.example.com/vod.jpg",
+    "https://user@web.kick.com/vod.jpg", "data:image/png,thumbnail", "https://127.0.0.1/vod.jpg"]) {
+    assert.equal(channelVodThumbnail(url), null);
+  }
 });
 
 test("opens an automatic recording without creating or releasing its import job", async () => {
