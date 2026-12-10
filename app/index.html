@@ -46,7 +46,7 @@
       <div class="intro-copy">
         <p class="eyebrow"><span></span> BIG PLAYS DESERVE A REPLAY</p>
         <h1><span class="headline-line">ALL STREAM.</span><span class="headline-line accent-line">NO FILLER<span class="headline-dot">.</span></span></h1>
-        <p class="intro-description">Choose a recording, find loud moments or make your own clip, then edit and download it.</p>
+        <p class="intro-description">Choose a recording, find its best-scoring moments or make your own clip, then edit and download it.</p>
       </div>
       <div class="signal-art" aria-hidden="true">
         <div class="signal-orbit orbit-one"></div><div class="signal-orbit orbit-two"></div>
@@ -104,8 +104,8 @@
         </section>
 
         <section class="panel highlights-panel">
-          <div class="section-head"><span class="step">02</span><div><h2>PICK A CLIP</h2><p>Suggestions are based on sound, not what’s on screen.</p></div></div>
-          <div class="highlights-toolbar"><span>AUDIO-BASED HIGHLIGHTS</span><button id="manual" type="button" class="button small" disabled>+ Make my own</button></div>
+          <div class="section-head"><span class="step">02</span><div><h2>PICK A CLIP</h2><p>Each suggestion gets a 0–100 score from sound, on-screen action and facecam reactions.</p></div></div>
+          <div class="highlights-toolbar"><span>BEST MOMENTS FIRST</span><button id="manual" type="button" class="button small" disabled>+ Make my own</button></div>
           <div id="clips" class="clips"></div>
           <div id="empty-clips" class="empty-clips">
             <div class="mini-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
@@ -148,6 +148,7 @@
               <label>ON-SCREEN CAPTION (OPTIONAL)<textarea id="caption" rows="3" maxlength="140" placeholder="Type text to show on the video"></textarea></label>
               <label>CAPTION STYLE<select id="caption-style"><option value="outline">Outlined text</option><option value="box">Solid background</option></select></label>
               <label>VERTICAL LAYOUT<select id="layout"><option value="single">Single crop</option><option value="split">Facecam + gameplay</option></select></label>
+              <div class="auto-frame"><button type="button" id="auto-frame" class="button small"><span aria-hidden="true">⌖</span> Detect facecam &amp; gameplay</button><p id="frame-status" class="feedback" role="status"></p></div>
               <div id="framing" class="framing-control framing" hidden><label for="crop"><span id="crop-axis">Shift the frame left or right</span> <span id="crop-value" aria-hidden="true">50%</span></label><input type="range" id="crop" min="0" max="100" value="50"><div class="range-labels"><span id="crop-min">Left</span><span>CENTER</span><span id="crop-max">Right</span></div></div>
               <div id="split-framing" class="split-framing" hidden>
                 <p class="feedback">Zoom in to isolate each region, then move the crop around the recording.</p>

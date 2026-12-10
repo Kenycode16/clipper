@@ -104,7 +104,7 @@ input:disabled, textarea:disabled, select:disabled { opacity: .65; }
 .mini-wave { display: flex; align-items: center; gap: 3px; height: 26px; margin: 5px 0 6px; }
 .mini-wave i { display: block; width: 3px; height: 8px; background: #667b4c; }.mini-wave i:nth-child(2n) { height: 18px; }.mini-wave i:nth-child(3n) { height: 25px; }
 .clips { display: grid; gap: 7px; margin-top: 12px; }.clips:empty { display: none; }
-.clip { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; gap: 8px; width: 100%; text-align: left; align-items: center; min-height: 47px; font-size: 11px; }
+.clip { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto; gap: 8px; width: 100%; text-align: left; align-items: center; min-height: 47px; font-size: 11px; }
 .clip[aria-pressed="true"] { background: linear-gradient(90deg, #c1ff4017, #172011); border-color: #789e37; box-shadow: inset 2px 0 var(--accent); }
 .clip strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }.clip span { color: var(--accent); font-size: 10px; }.clip small { color: #8c9c7f; font-size: 9px; }
 .preview-panel { padding-bottom: 20px; }.preview-panel > .section-head { margin-bottom: 24px; }
@@ -165,3 +165,9 @@ input[aria-invalid="true"] { border-color: #ffada1; }
 .split-framing fieldset { min-width: 0; margin: 0; padding: 12px; border: 1px solid #2a3325; border-radius: 6px; }
 .split-framing legend { padding-inline: 5px; color: var(--accent); font-size: 10px; letter-spacing: .08em; }
 .split-framing input { margin-bottom: 5px; }
+
+/* Moment scores and automatic split framing. */
+.clip .clip-details { display: grid; gap: 2px; min-width: 0; color: inherit; font-size: inherit; }
+.clip .clip-details em { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8c9c7f; font-size: 9px; font-style: normal; }
+.clip-score { min-width: 30px; padding: 3px 5px; border: 1px solid #789e37; border-radius: 3px; color: var(--accent); font-size: 11px; text-align: center; }
+.auto-frame { display: grid; gap: 6px; justify-items: start; }
