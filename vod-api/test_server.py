@@ -649,6 +649,43 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"{path}/video", headers=self.alice_headers).data, self.recording)
         self.assertEqual(self.client.post("/v1/imports", json=body, headers=self.alice_headers).json["id"], job)
 
+    def test_shared_catalog_open_survives_original_expiry_and_a_busy_reader(self):
+        path, job_id = self.start()
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        queue = self.app.extensions["import_queue"]
+        job = queue.jobs[job_id]
+        first_expiry = time.monotonic() + queue.retention
+        with patch("server.time.monotonic", return_value=first_expiry - 1):
+            receipt = self.client.post("/v1/imports", json={"url": TWITCH_URL, "reuse": True}, headers=self.alice_headers)
+        self.assertEqual(receipt.json["id"], job_id)
+        self.assertEqual(receipt.json["usage"]["daily_imports_used"], 1)
+        video = f"{path}/video"
+        with self.client.get(video, headers=self.alice_headers) as first_tab:
+            self.assertEqual(first_tab.data, self.recording)
+        self.assertEqual(self.client.delete(path, headers=self.alice_headers).status_code, 204)
+        job.expiry.cancel()
+        with patch("server.time.monotonic", return_value=first_expiry):
+            queue._expire(job_id)
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).status_code, 200)
+
+        join_expiry = first_expiry - 1 + queue.retention
+        with self.client.get(video, headers=self.alice_headers, buffered=False) as first_tab:
+            self.assertEqual(first_tab.status_code, 200)
+            with patch("server.time.monotonic", return_value=join_expiry - 1):
+                busy = self.client.get(video, headers=self.alice_headers)
+            self.assertEqual((busy.status_code, busy.json["code"]), (409, "recording_busy"))
+        job.expiry.cancel()
+        with patch("server.time.monotonic", return_value=join_expiry):
+            queue._expire(job_id)
+        with self.client.get(video, headers=self.alice_headers) as catalog_tab:
+            self.assertEqual((catalog_tab.status_code, catalog_tab.data), (200, self.recording))
+
+        job.expiry.cancel()
+        with patch("server.time.monotonic", return_value=join_expiry + queue.retention):
+            queue._expire(job_id)
+        self.assertEqual(self.client.get(path, headers=self.alice_headers).status_code, 404)
+
     def test_first_successful_check_imports_archives_started_after_linking(self):
         watcher = self.app.extensions["channel_watcher"]
         linked_at = self.now

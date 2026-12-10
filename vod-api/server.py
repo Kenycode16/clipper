@@ -289,6 +289,8 @@ class ImportQueue:
                         return job_id, None
                 elif existing:
                     existing.shared = True
+                    if existing.state == "ready":
+                        existing.delivery_wait_until = time.monotonic() + self.retention
                     return existing.id, None
             active_user = self._active_count_locked(owner_id)
             if active_user >= self.max_user_concurrent:
@@ -463,13 +465,18 @@ class ImportQueue:
             if not path.is_file():
                 return None
             stream = None
-            if not head and (job.stream is None or job.stream.file.closed):
-                if len(self.deliveries) >= MAX_ACTIVE_DELIVERIES:
-                    job.delivery_wait_until = time.monotonic() + self.retention
-                    raise DeliveryBusy
-                stream = job.stream = MediaStream(path.open("rb"))
-                self.deliveries.add(stream)
-                job.delivery_wait_until = 0
+            if not head:
+                if job.stream is not None and not job.stream.file.closed:
+                    if job.shared:
+                        job.delivery_wait_until = time.monotonic() + self.retention
+                else:
+                    if len(self.deliveries) >= MAX_ACTIVE_DELIVERIES:
+                        job.delivery_wait_until = time.monotonic() + self.retention
+                        raise DeliveryBusy
+                    stream = job.stream = MediaStream(path.open("rb"))
+                    self.deliveries.add(stream)
+                    if not job.shared:
+                        job.delivery_wait_until = 0
             return stream, job.filename, path.stat().st_size
 
     def release_delivery(self, stream):
