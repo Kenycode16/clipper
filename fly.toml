@@ -7,7 +7,7 @@ primary_region = "iad"
 [env]
   VOD_WORK_DIR = "/var/lib/clipper-vod"
 
-[mounts]
+[[mounts]]
   source = "vod_data"
   destination = "/var/lib/clipper-vod"
 
