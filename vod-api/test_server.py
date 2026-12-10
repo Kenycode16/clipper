@@ -189,6 +189,22 @@ class AuthTests(unittest.TestCase):
         self.now += 31 * 24 * 60 * 60
         self.assertEqual(self.client.get("/v1/auth/me", headers=headers).status_code, 401)
 
+    def test_callback_uri_derives_from_forwarded_host_when_public_base_unset(self):
+        with tempfile.TemporaryDirectory() as work:
+            app = create_app(
+                {"TESTING": True, "VOD_WORK_DIR": work, "VOD_ALLOWED_ORIGINS": ORIGIN},
+                oauth_client=self.oauth,
+            )
+            client = app.test_client()
+            start = client.get(
+                f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}&nonce=browser-nonce-1234567890",
+                headers={"X-Forwarded-Proto": "https"},
+                base_url="http://custom-clipper.fly.dev",
+            )
+            self.assertEqual(start.status_code, 302)
+            auth_query = urllib.parse.parse_qs(urllib.parse.urlsplit(start.headers["Location"]).query)
+            self.assertEqual(auth_query["redirect_uri"], ["https://custom-clipper.fly.dev/v1/auth/google/callback"])
+
     def test_oauth_cancel_and_exchange_error(self):
         start = self.client.get(
             f"/v1/auth/google/start?return_to={urllib.parse.quote(RETURN_TO, safe='')}&nonce=browser-nonce-1234567890"
