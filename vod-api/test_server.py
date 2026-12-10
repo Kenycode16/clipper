@@ -563,6 +563,22 @@ class ImportTests(unittest.TestCase):
             self.assertEqual(queue.jobs[bob_job].max_bytes, 1024)
             self.expect(lambda: self.client.get(bob_path, headers=self.bob_headers).json["state"] == "ready")
 
+    def test_scratch_reservation_only_subtracts_unwritten_bytes_from_active_fetches(self):
+        queue = self.app.extensions["import_queue"]
+        path, job_id = self.start()
+        first = queue.jobs[job_id]
+        written_bytes = 256 * 1024
+        (first.folder / "recording.mp4.part").write_bytes(b"x" * written_bytes)
+        remaining_bytes = first.max_bytes - written_bytes
+        second_budget = 300 * 1024
+        with patch("server.shutil.disk_usage") as disk_usage:
+            disk_usage.return_value.free = 256 * 1024 ** 2 + remaining_bytes + second_budget
+            bob_path, bob_job = self.start(headers=self.bob_headers)
+            self.assertEqual(queue.jobs[bob_job].max_bytes, second_budget)
+        self.allowed_to_download.set()
+        self.expect(lambda: self.client.get(path, headers=self.alice_headers).json["state"] == "ready")
+        self.expect(lambda: self.client.get(bob_path, headers=self.bob_headers).json["state"] == "ready")
+
     def test_per_user_concurrent_and_daily_import_limits(self):
         path1, _ = self.start(headers=self.alice_headers)
         # Same user cannot start a second concurrent import

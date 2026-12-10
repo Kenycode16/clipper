@@ -281,9 +281,10 @@ class ImportQueue:
                     f"You’ve reached your daily VOD download limit ({limit_gib:.1f} GiB). Try again later.",
                     429,
                 )
-            # Finished files already reduce free space; fetching jobs can still grow.
-            free_bytes = shutil.disk_usage(self.jobs_root).free - MIN_FREE_BYTES
-            available_bytes = free_bytes - sum(job.max_bytes for job in fetching)
+            free_before = shutil.disk_usage(self.jobs_root).free
+            unwritten_bytes = sum(max(0, job.max_bytes - workspace_size(job.folder)) for job in fetching)
+            free_bytes = min(free_before, shutil.disk_usage(self.jobs_root).free)
+            available_bytes = free_bytes - MIN_FREE_BYTES - unwritten_bytes
             if available_bytes <= 0:
                 return None, ("The import server has no free scratch space. Try again after a recording is released.", 503)
             job_id = uuid4().hex
