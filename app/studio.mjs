@@ -2,7 +2,10 @@ import { clipCues } from "./captions.mjs";
 import { analyzeLayout, measureMotion, openFrameSampler } from "./frames.mjs";
 import { momentScore, rankMoments, visualFeatures } from "./moments.mjs";
 import { autoFraming, describeCorner } from "./vision.mjs";
-import { cornerZoom, defaultCaptionPosition, dragCaptionPosition, drawFrame, panRegion, resolveVideoDuration, singleRegion, splitPanes, zoomRegion } from "./media.mjs";
+import {
+  cornerZoom, defaultCaptionPosition, dragCaptionPosition, drawFrame, moveCropRect, panRegion,
+  resizeCropRect, resolveVideoDuration, singleRegion, splitPanes, splitRegionRect, zoomCropRect, zoomRegion,
+} from "./media.mjs";
 import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
@@ -30,6 +33,8 @@ const $ = id => document.getElementById(id);
 const video = $("video");
 const canvas = $("preview");
 const framingPortrait = $("framing-portrait");
+const sourceCropCanvas = $("source-crop-canvas");
+const cropGrid = $("crop-grid");
 const framingRoute = "#framing";
 const supportsExport = canExport(canvas);
 const clips = [];
@@ -44,6 +49,8 @@ let animation;
 let captionBounds;
 let previewDrag;
 let framingOpen = false;
+let cropTarget = "facecam";
+let cropDrag;
 let levels;
 let layoutAnalysis;
 let scanController;
@@ -105,6 +112,7 @@ function updateControls() {
 function paint() {
   if (!selected || !validTrim || video.seeking) return;
   captionBounds = drawFrame(canvas, video, selected);
+  if (framingOpen && selected.layout === "split" && video.readyState >= 2) paintSourceCrop();
   $("scrub").value = video.currentTime;
   describeScrubPosition();
   $("position").textContent = formatTrimTime(video.currentTime);
@@ -1293,7 +1301,29 @@ function defaultFraming() {
 }
 
 function currentRegion(region) {
-  return region === "single" ? singleRegion(canvas, video.videoWidth, video.videoHeight, selected) : selected[region];
+  return region === "single" ? singleRegion(canvas, video.videoWidth, video.videoHeight, selected)
+    : splitRegionRect(splitPanes(canvas)[region], video.videoWidth, video.videoHeight, selected[region]);
+}
+
+function paintSourceCrop() {
+  const width = Math.min(960, video.videoWidth);
+  const height = Math.max(1, Math.round(width * video.videoHeight / video.videoWidth));
+  if (sourceCropCanvas.width !== width || sourceCropCanvas.height !== height) {
+    sourceCropCanvas.width = width;
+    sourceCropCanvas.height = height;
+    $("source-crop-view").style.setProperty("--source-ratio", video.videoWidth / video.videoHeight);
+  }
+  sourceCropCanvas.getContext("2d").drawImage(video, 0, 0, width, height);
+  const { x, y, w, h } = currentRegion(cropTarget);
+  Object.assign(cropGrid.style, { left: `${x * 100}%`, top: `${y * 100}%`, width: `${w * 100}%`, height: `${h * 100}%` });
+  $("crop-size").textContent = `${Math.round(w * video.videoWidth)} × ${Math.round(h * video.videoHeight)} source px`;
+}
+
+function selectCropTarget(region) {
+  cropTarget = region;
+  for (const target of ["facecam", "gameplay"]) $("crop-" + target).setAttribute("aria-pressed", String(target === region));
+  cropGrid.setAttribute("aria-label", region === "facecam" ? "Facecam crop grid" : "Gameplay crop grid");
+  paint();
 }
 
 function framingEdited() {
@@ -1315,6 +1345,7 @@ const framingGuides = Object.fromEntries(Object.entries({
   guide.dataset.region = region;
   guide.setAttribute("aria-label", `${label} frame`);
   guide.querySelector(".framing-guide-label").textContent = label;
+  if (region !== "single") for (const corner of guide.querySelectorAll(".framing-corner")) corner.remove();
   framingPortrait.append(guide);
   return [region, guide];
 }));
@@ -1341,11 +1372,16 @@ function syncFramingRoute() {
     framingPortrait.prepend(canvas);
     $("framing-playback").append($("playback"));
     const split = selected.layout === "split";
+    $("source-crop").hidden = !split;
+    $("framing-workspace").classList.toggle("split-framing", split);
+    if (split) selectCropTarget("facecam");
     for (const [region, guide] of Object.entries(framingGuides)) guide.hidden = split === (region === "single");
     $("framing-clip-name").textContent = selected.title.trim() || "Untitled clip";
     $("framing-status").textContent = "";
     $("framing-title").focus();
   } else {
+    if (cropDrag && cropGrid.hasPointerCapture(cropDrag.id)) cropGrid.releasePointerCapture(cropDrag.id);
+    cropDrag = undefined;
     $("review-portrait").prepend(canvas);
     $("review-portrait").after($("playback"));
     $("open-framing").focus();
@@ -1387,13 +1423,28 @@ function canManipulateFrame() {
 
 function setRegion(region, next) {
   const current = currentRegion(region);
-  if (next.zoom === current.zoom && next.x === current.x && next.y === current.y) return;
-  selected[region] = next;
+  if (next.x === current.x && next.y === current.y && next.zoom === current.zoom &&
+    next.w === current.w && next.h === current.h) return;
+  selected[region] = region === "single" ? next : { rect: next };
   framingEdited();
 }
 
-function zoomTarget({ region, pane }, initial, zoom, anchor = { x: pane.width / 2, y: pane.height / 2 }) {
-  setRegion(region, zoomRegion(pane, video.videoWidth, video.videoHeight, initial, zoom, region === "single" ? 400 : 1600, anchor));
+function zoomTarget({ region, pane }, initial, factor, anchor = { x: pane.width / 2, y: pane.height / 2 }) {
+  const next = region === "single"
+    ? zoomRegion(pane, video.videoWidth, video.videoHeight, initial, initial.zoom * factor, 400, anchor)
+    : zoomCropRect(initial, factor, { x: anchor.x / pane.width, y: anchor.y / pane.height });
+  setRegion(region, next);
+}
+
+function panTarget({ region, pane }, initial, dx, dy) {
+  setRegion(region, region === "single"
+    ? panRegion(pane, video.videoWidth, video.videoHeight, initial, dx, dy)
+    : moveCropRect(initial, -dx * initial.w / pane.width, -dy * initial.h / pane.height));
+}
+
+function wheelZoomFactor(event) {
+  const pixels = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 100 : 1);
+  return Math.exp(-Math.max(-100, Math.min(100, pixels)) / 500);
 }
 
 function moveCaption(bounds, initial, dx, dy) {
@@ -1405,7 +1456,7 @@ function moveCaption(bounds, initial, dx, dy) {
 }
 
 framingPortrait.addEventListener("pointerdown", event => {
-  if (previewDrag || event.button !== 0 || !canManipulateFrame()) return;
+  if (previewDrag || cropDrag || event.button !== 0 || !canManipulateFrame()) return;
   const point = previewPoint(event);
   const corner = event.target.dataset.corner;
   const target = framingTarget(point, event.target.closest(".framing-guide")?.dataset.region);
@@ -1431,9 +1482,9 @@ framingPortrait.addEventListener("pointermove", event => {
   if (drag.caption) {
     moveCaption(drag.caption, drag.initialCaption, dx, dy);
   } else if (drag.corner) {
-    zoomTarget(drag, drag.initial, cornerZoom(drag.pane, drag.initial.zoom, drag.corner, dx, dy));
+    zoomTarget(drag, drag.initial, cornerZoom(drag.pane, 1, drag.corner, dx, dy));
   } else {
-    setRegion(drag.region, panRegion(drag.pane, video.videoWidth, video.videoHeight, drag.initial, dx, dy));
+    panTarget(drag, drag.initial, dx, dy);
   }
 });
 
@@ -1442,19 +1493,17 @@ framingPortrait.addEventListener("lostpointercapture", event => {
 });
 
 framingPortrait.addEventListener("wheel", event => {
-  if (!canManipulateFrame() || previewDrag || event.ctrlKey || event.metaKey || !event.deltaY) return;
+  if (!canManipulateFrame() || previewDrag || cropDrag || event.ctrlKey || event.metaKey || !event.deltaY) return;
   event.preventDefault();
   const point = previewPoint(event);
   const target = framingTarget(point);
   const initial = currentRegion(target.region);
-  const pixels = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 100 : 1);
-  const step = Math.max(-100, Math.min(100, pixels));
-  zoomTarget(target, initial, initial.zoom * Math.exp(-step / 500), { x: point.x, y: point.y - target.pane.top });
+  zoomTarget(target, initial, wheelZoomFactor(event), { x: point.x, y: point.y - target.pane.top });
 }, { passive: false });
 
 for (const [region, guide] of Object.entries(framingGuides)) {
   guide.addEventListener("keydown", event => {
-    if (!canManipulateFrame() || previewDrag || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (!canManipulateFrame() || previewDrag || cropDrag || event.ctrlKey || event.metaKey || event.altKey) return;
     const direction = {
       ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
     }[event.key];
@@ -1463,17 +1512,74 @@ for (const [region, guide] of Object.entries(framingGuides)) {
     const target = framingTarget(null, region);
     const initial = currentRegion(region);
     if (!direction) {
-      zoomTarget(target, initial, initial.zoom * (event.key === "-" ? 1 / 1.12 : 1.12));
+      zoomTarget(target, initial, event.key === "-" ? 1 / 1.12 : 1.12);
       return;
     }
     const [dx, dy] = direction;
     if (event.shiftKey) {
       if (captionBounds) moveCaption(captionBounds, selected.captionPosition ?? defaultCaptionPosition, dx * canvas.width / 100, dy * canvas.height / 100);
     } else {
-      setRegion(region, panRegion(target.pane, video.videoWidth, video.videoHeight, initial, dx * target.pane.width * 0.08, dy * target.pane.height * 0.08));
+      panTarget(target, initial, dx * target.pane.width * 0.08, dy * target.pane.height * 0.08);
     }
   });
 }
+
+for (const region of ["facecam", "gameplay"]) {
+  $("crop-" + region).addEventListener("click", () => {
+    if (!cropDrag && !previewDrag) selectCropTarget(region);
+  });
+}
+
+function zoomSourceCrop(factor) {
+  if (!canManipulateFrame() || cropDrag || previewDrag) return;
+  setRegion(cropTarget, zoomCropRect(currentRegion(cropTarget), factor));
+}
+
+$("crop-zoom-in").addEventListener("click", () => zoomSourceCrop(1.2));
+$("crop-zoom-out").addEventListener("click", () => zoomSourceCrop(1 / 1.2));
+$("source-crop-view").addEventListener("wheel", event => {
+  if (!canManipulateFrame() || cropDrag || previewDrag || event.ctrlKey || event.metaKey || !event.deltaY) return;
+  event.preventDefault();
+  zoomSourceCrop(wheelZoomFactor(event));
+}, { passive: false });
+
+cropGrid.addEventListener("pointerdown", event => {
+  if (!canManipulateFrame() || cropDrag || previewDrag || event.button !== 0) return;
+  cropDrag = { id: event.pointerId, x: event.clientX, y: event.clientY, initial: currentRegion(cropTarget), handle: event.target.dataset.handle };
+  video.pause();
+  cropGrid.setPointerCapture(event.pointerId);
+});
+
+cropGrid.addEventListener("pointermove", event => {
+  if (cropDrag?.id !== event.pointerId || !canManipulateFrame()) return;
+  const bounds = sourceCropCanvas.getBoundingClientRect();
+  const dx = (event.clientX - cropDrag.x) / bounds.width;
+  const dy = (event.clientY - cropDrag.y) / bounds.height;
+  const { handle, initial } = cropDrag;
+  setRegion(cropTarget, handle ? resizeCropRect(initial, handle, dx, dy) : moveCropRect(initial, dx, dy));
+});
+
+cropGrid.addEventListener("lostpointercapture", event => {
+  if (cropDrag?.id === event.pointerId) cropDrag = undefined;
+});
+
+cropGrid.addEventListener("keydown", event => {
+  if (!canManipulateFrame() || cropDrag || previewDrag || event.ctrlKey || event.metaKey || event.altKey) return;
+  const direction = {
+    ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
+  }[event.key];
+  if (!direction && !["+", "=", "-"].includes(event.key)) return;
+  event.preventDefault();
+  if (!direction) {
+    zoomSourceCrop(event.key === "-" ? 1 / 1.2 : 1.2);
+    return;
+  }
+  const [dx, dy] = direction;
+  const initial = currentRegion(cropTarget);
+  const x = dx / video.videoWidth;
+  const y = dy / video.videoHeight;
+  setRegion(cropTarget, event.shiftKey ? resizeCropRect(initial, dx ? "e" : "s", x, y) : moveCropRect(initial, x, y));
+});
 
 $("scrub").addEventListener("input", () => {
   describeScrubPosition();

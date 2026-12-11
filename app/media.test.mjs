@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cornerZoom, dragCaptionPosition, drawCaption, drawFrame, framingAxis, panRegion, resolveVideoDuration, splitFrame, splitPanes, zoomRegion } from "./media.mjs";
+import { cornerZoom, dragCaptionPosition, drawCaption, drawFrame, framingAxis, moveCropRect, panRegion, resizeCropRect, resolveVideoDuration, splitFrame, splitPanes, splitRegionRect, zoomCropRect, zoomRegion } from "./media.mjs";
 
 function render(sourceWidth, sourceHeight, clip, currentTime = 0) {
   const calls = [];
@@ -185,6 +185,47 @@ test("split covers 1080 × 1920 with independently positioned, aspect-preserving
     { source: [1312.5, 0, 607.5, 360], destination: [0, 0, 1080, 640] },
     { source: [0, 540, 455.625, 540], destination: [0, 640, 1080, 1280] },
   ]);
+});
+
+test("split crop edges and corners resize independently while keeping the opposite sides fixed", () => {
+  const rect = { x: 0.25, y: 0.25, w: 0.5, h: 0.5 };
+  assert.deepEqual(resizeCropRect(rect, "e", -0.125, 0.25), { ...rect, w: 0.375 });
+  assert.deepEqual(resizeCropRect(rect, "n", 0.25, 0.125), { ...rect, y: 0.375, h: 0.375 });
+  assert.deepEqual(resizeCropRect(rect, "sw", 0.25, -0.125), { x: 0.5, y: 0.25, w: 0.25, h: 0.375 });
+  assert.deepEqual(resizeCropRect(rect, "nw", -1, -1), { x: 0, y: 0, w: 0.75, h: 0.75 });
+  assert.deepEqual(resizeCropRect(rect, "se", -1, -1), { ...rect, w: 0.01, h: 0.01 });
+  assert.deepEqual(resizeCropRect(rect, "se", 1, 1), { ...rect, w: 0.75, h: 0.75 });
+  assert.deepEqual(moveCropRect(rect, 1, -1), { ...rect, x: 0.5, y: 0 });
+});
+
+test("split crop zoom preserves proportions and the anchored source point", () => {
+  const rect = { x: 0.25, y: 0.25, w: 0.5, h: 0.25 };
+  assert.deepEqual(zoomCropRect(rect, 2, { x: 0.75, y: 0.25 }), { x: 0.4375, y: 0.28125, w: 0.25, h: 0.125 });
+  assert.deepEqual(zoomCropRect(rect, 0.25), { x: 0, y: 0.125, w: 1, h: 0.5 });
+  const minimum = zoomCropRect(rect, 1000);
+  assert.equal(minimum.w, 0.02);
+  assert.equal(minimum.h, 0.01);
+});
+
+test("explicit split crops are drawn exactly and scale with the source resolution", () => {
+  const clip = {
+    ...split,
+    facecam: { rect: { x: 0.75, y: 0.125, w: 0.125, h: 0.0625 } },
+    gameplay: { rect: { x: 0.25, y: 0.5, w: 0.375, h: 0.25 } },
+  };
+  const canvas = { width: 1080, height: 1920 };
+  const panes = splitPanes(canvas);
+  assert.deepEqual(splitRegionRect(panes.facecam, 1080, 640, { zoom: 200, x: 100, y: 0 }), {
+    x: 0.5, y: 0, w: 0.5, h: 0.5,
+  });
+  assert.deepEqual(
+    render(1280, 720, clip).map(([, ...args]) => args.slice(0, 4)),
+    [[960, 90, 160, 45], [320, 360, 480, 180]],
+  );
+  assert.deepEqual(
+    splitFrame(canvas, 2560, 1440, clip).map(({ source }) => source),
+    [[1920, 180, 320, 90], [640, 720, 960, 360]],
+  );
 });
 
 test("portrait source can frame opposite edges without gaps in split preview", () => {

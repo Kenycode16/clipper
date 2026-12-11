@@ -126,18 +126,52 @@ export function splitPanes({ width, height }) {
   };
 }
 
+const minCropSize = 0.01;
+
+function splitSourceRect(pane, sourceWidth, sourceHeight, region) {
+  if (region.rect) {
+    const { x, y, w, h } = region.rect;
+    return [x * sourceWidth, y * sourceHeight, w * sourceWidth, h * sourceHeight];
+  }
+  const scale = Math.max(pane.width / sourceWidth, pane.height / sourceHeight) * region.zoom / 100;
+  const w = Math.min(sourceWidth, pane.width / scale);
+  const h = Math.min(sourceHeight, pane.height / scale);
+  return [(sourceWidth - w) * region.x / 100, (sourceHeight - h) * region.y / 100, w, h];
+}
+
+export function splitRegionRect(pane, sourceWidth, sourceHeight, region) {
+  if (region.rect) return region.rect;
+  const [x, y, w, h] = splitSourceRect(pane, sourceWidth, sourceHeight, region);
+  return { x: x / sourceWidth, y: y / sourceHeight, w: w / sourceWidth, h: h / sourceHeight };
+}
+
+export function moveCropRect(rect, dx, dy) {
+  return { ...rect, x: clamp(rect.x + dx, 0, 1 - rect.w), y: clamp(rect.y + dy, 0, 1 - rect.h) };
+}
+
+export function resizeCropRect(rect, handle, dx, dy) {
+  const right = rect.x + rect.w;
+  const bottom = rect.y + rect.h;
+  const x = handle.includes("w") && dx ? clamp(rect.x + dx, 0, right - Math.min(minCropSize, rect.w)) : rect.x;
+  const y = handle.includes("n") && dy ? clamp(rect.y + dy, 0, bottom - Math.min(minCropSize, rect.h)) : rect.y;
+  const w = handle.includes("e") && dx ? clamp(rect.w + dx, Math.min(minCropSize, rect.w), 1 - rect.x) : x === rect.x ? rect.w : right - x;
+  const h = handle.includes("s") && dy ? clamp(rect.h + dy, Math.min(minCropSize, rect.h), 1 - rect.y) : y === rect.y ? rect.h : bottom - y;
+  return { x, y, w, h };
+}
+
+export function zoomCropRect(rect, factor, anchor = { x: 0.5, y: 0.5 }) {
+  const scale = clamp(1 / factor, Math.min(1, minCropSize / Math.min(rect.w, rect.h)), 1 / Math.max(rect.w, rect.h));
+  const w = rect.w * scale;
+  const h = rect.h * scale;
+  return moveCropRect({ ...rect, w, h }, (rect.w - w) * anchor.x, (rect.h - h) * anchor.y);
+}
+
 export function splitFrame(canvas, sourceWidth, sourceHeight, { facecam, gameplay }) {
-  const { width } = canvas;
   const panes = splitPanes(canvas);
-  return [[panes.facecam, facecam], [panes.gameplay, gameplay]].map(([{ top, height: paneHeight }, region]) => {
-    const scale = Math.max(width / sourceWidth, paneHeight / sourceHeight) * region.zoom / 100;
-    const w = Math.min(sourceWidth, width / scale);
-    const h = Math.min(sourceHeight, paneHeight / scale);
-    return {
-      source: [(sourceWidth - w) * region.x / 100, (sourceHeight - h) * region.y / 100, w, h],
-      destination: [0, top, width, paneHeight],
-    };
-  });
+  return [[panes.facecam, facecam], [panes.gameplay, gameplay]].map(([pane, region]) => ({
+    source: splitSourceRect(pane, sourceWidth, sourceHeight, region),
+    destination: [0, pane.top, pane.width, pane.height],
+  }));
 }
 
 export function drawLayout(canvas, sourceWidth, sourceHeight, clip, draw) {
