@@ -4,7 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event, Lock
 from unittest.mock import patch
 
 from yt_dlp import YoutubeDL, parse_options
@@ -181,6 +181,72 @@ class ClipFetchTests(unittest.TestCase):
                 clips.download_window(playlist, Path(work), Event(), max_bytes=1500, deadline=time.monotonic() + 5)
             canceled = Event()
             canceled.set()
+            self.assertIsNone(clips.download_window(playlist, Path(work), canceled, max_bytes=1 << 20,
+                                                    deadline=time.monotonic() + 5))
+
+    def test_download_window_fetches_segments_concurrently_and_deduplicates(self):
+        playlist = (
+            '#EXTM3U\n#EXT-X-MAP:URI="https://vod.twitch.tv/x/init.mp4"\n'
+            "#EXTINF:2,\nhttps://vod.twitch.tv/x/0.mp4\n"
+            "#EXTINF:2,\nhttps://vod.twitch.tv/x/1.mp4\n"
+            '#EXT-X-MAP:URI="https://vod.twitch.tv/x/init.mp4"\n'
+            "#EXTINF:2,\nhttps://vod.twitch.tv/x/2.mp4\n"
+        )
+        barrier = Barrier(4, timeout=2)
+        lock = Lock()
+        opened = []
+        active = 0
+        peak = 0
+
+        def fake_open(url, headers=None, timeout=20):
+            nonlocal active, peak
+            with lock:
+                opened.append(url)
+                active += 1
+                peak = max(peak, active)
+            try:
+                barrier.wait()
+            finally:
+                with lock:
+                    active -= 1
+            return io.BytesIO(url.encode())
+
+        with tempfile.TemporaryDirectory() as work, patch.object(clips, "safe_open", side_effect=fake_open):
+            local = clips.download_window(playlist, Path(work), Event(), max_bytes=1 << 20,
+                                          deadline=time.monotonic() + 5)
+            files = {p.name: p.read_bytes() for p in Path(work).iterdir()}
+        self.assertEqual(peak, 4)
+        self.assertEqual(len(opened), 4)
+        self.assertEqual(local.splitlines(), [
+            "#EXTM3U",
+            '#EXT-X-MAP:URI="part00000.mp4"',
+            "#EXTINF:2,", "part00001.mp4",
+            "#EXTINF:2,", "part00002.mp4",
+            '#EXT-X-MAP:URI="part00000.mp4"',
+            "#EXTINF:2,", "part00003.mp4",
+        ])
+        self.assertEqual(files["part00000.mp4"], b"https://vod.twitch.tv/x/init.mp4")
+        self.assertEqual(files["part00003.mp4"], b"https://vod.twitch.tv/x/2.mp4")
+
+    def test_download_window_stops_on_error_or_mid_flight_cancel(self):
+        playlist = "#EXTM3U\n" + "".join(f"#EXTINF:2,\nhttps://vod.twitch.tv/x/{i}.ts\n" for i in range(6))
+
+        def failing_open(url, headers=None, timeout=20):
+            if url.endswith("/1.ts"):
+                raise OSError("connection reset")
+            return io.BytesIO(b"x" * 100)
+
+        with tempfile.TemporaryDirectory() as work, patch.object(clips, "safe_open", side_effect=failing_open):
+            with self.assertRaises(ClipFailure):
+                clips.download_window(playlist, Path(work), Event(), max_bytes=1 << 20, deadline=time.monotonic() + 5)
+
+        canceled = Event()
+
+        def canceling_open(url, headers=None, timeout=20):
+            canceled.set()
+            return io.BytesIO(b"x" * 100)
+
+        with tempfile.TemporaryDirectory() as work, patch.object(clips, "safe_open", side_effect=canceling_open):
             self.assertIsNone(clips.download_window(playlist, Path(work), canceled, max_bytes=1 << 20,
                                                     deadline=time.monotonic() + 5))
 
