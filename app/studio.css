@@ -1,6 +1,6 @@
 @font-face { font-family: 'Barlow Condensed'; src: url('fonts/barlow-condensed-bold.woff2') format('woff2'); font-weight: 700; font-display: swap; }
 @font-face { font-family: 'Space Grotesk'; src: url('fonts/space-grotesk.woff2') format('woff2'); font-weight: 300 700; font-display: swap; }
-:root { color-scheme: dark; --background: #090b0a; --surface: #111411; --inset: #0c0f0c; --line: #2a3029; --control-line: #738363; --text: #f3f5ed; --muted: #939c8e; --accent: #c1ff40; --accent-solid: #c1ff40; font: 13px/1.5 'Space Grotesk', sans-serif; }
+:root { color-scheme: dark; --background: #090b0a; --surface: #111411; --inset: #0c0f0c; --line: #2a3029; --control-line: #738363; --text: #f3f5ed; --muted: #939c8e; --accent: #c1ff40; font: 13px/1.5 'Space Grotesk', sans-serif; }
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; color: var(--text); background: radial-gradient(ellipse at 85% 15%, #18211088, transparent 40%), var(--background); }
