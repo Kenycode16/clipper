@@ -372,10 +372,6 @@ class AccountStore:
             "providers": providers,
         }
 
-    def get_user(self, user_id):
-        with self.lock, self._connect() as conn:
-            return self._get_user_locked(conn, user_id)
-
     def create_handoff_code(self, user_id, client_nonce_hash, ttl=HANDOFF_TTL):
         now = self._now()
         code = secrets.token_urlsafe(32)
