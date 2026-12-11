@@ -144,6 +144,18 @@ test("compatibility export stacks the facecam over gameplay before adding captio
   assert.deepEqual(mappings(encodeArgs(split, false, null, sourceSize)), ["[portrait]", "1:a:0"]);
 });
 
+test("compatibility export rounds a tight edited crop only after scaling the surrounding pixels", () => {
+  const split = {
+    ...clip,
+    layout: "split",
+    facecam: { rect: { x: 100.49 / 960, y: 10 / 540, w: 0.01, h: 10 / 540 } },
+    gameplay: { rect: { x: 0, y: 0.5, w: 0.25, h: 0.5 } },
+  };
+  const graph = option(encodeArgs(split, false, null, { width: 960, height: 540 }), "-filter_complex");
+  assert.ok(graph.includes("[src0]scale=960:540,format=yuv444p,crop=15:14:98:8:exact=1,scale=1688:896,crop=1080:640:280:128:exact=1"));
+  assert.ok(graph.includes("[src1]scale=960:540,format=yuv444p,crop=242:272:0:268:exact=1,scale=1089:1290,crop=1080:1280:0:9:exact=1"));
+});
+
 test("compatibility export overlays one caption track with clip-relative timings and transparent gaps", () => {
   const cues = captionTimeline({ ...clip, captionCues: [
     { start: 3, end: 4, text: "برشة" },

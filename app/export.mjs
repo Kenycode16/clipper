@@ -12,10 +12,26 @@ export function primaryAudioIndex(streams) {
   return preferredAudioTrack(streams, stream => stream.disposition?.default)?.index ?? null;
 }
 
+function scaleBeforeCrop(start, size, sourceSize, outputSize) {
+  // Retain two neighboring samples for the bicubic scaler.
+  const from = Math.max(0, Math.floor(start) - 2);
+  const extent = Math.min(sourceSize, Math.ceil(start + size) + 2) - from;
+  const scaled = Math.ceil(extent * outputSize / size);
+  const offset = Math.round((start - from) * scaled / extent);
+  return { from, extent, scaled, offset };
+}
+
 function splitFilters(clip, { width: sourceWidth, height: sourceHeight }, timing) {
   const panes = splitFrame({ width, height }, sourceWidth, sourceHeight, clip);
-  const filters = panes.map(({ source: [x, y, w, h], destination: [, , outputWidth, outputHeight] }, i) =>
-    `[src${i}]crop=max(1\\,iw*${w / sourceWidth}):max(1\\,ih*${h / sourceHeight}):iw*${x / sourceWidth}:ih*${y / sourceHeight}:exact=1,scale=${outputWidth}:${outputHeight},setsar=1[pane${i}]`);
+  const filters = panes.map(({ source: [x, y, w, h], destination: [, , outputWidth, outputHeight] }, i) => {
+    const region = i === 0 ? clip.facecam : clip.gameplay;
+    if (!region.rect) {
+      return `[src${i}]crop=max(1\\,iw*${w / sourceWidth}):max(1\\,ih*${h / sourceHeight}):iw*${x / sourceWidth}:ih*${y / sourceHeight}:exact=1,scale=${outputWidth}:${outputHeight},setsar=1[pane${i}]`;
+    }
+    const horizontal = scaleBeforeCrop(x, w, sourceWidth, outputWidth);
+    const vertical = scaleBeforeCrop(y, h, sourceHeight, outputHeight);
+    return `[src${i}]scale=${sourceWidth}:${sourceHeight},format=yuv444p,crop=${horizontal.extent}:${vertical.extent}:${horizontal.from}:${vertical.from}:exact=1,scale=${horizontal.scaled}:${vertical.scaled},crop=${outputWidth}:${outputHeight}:${horizontal.offset}:${vertical.offset}:exact=1,format=yuv420p,setsar=1[pane${i}]`;
+  });
   return `[0:v:0]${timing},split[src0][src1];${filters.join(";")};[pane0][pane1]vstack[portrait]`;
 }
 
