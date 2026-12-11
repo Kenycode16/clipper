@@ -47,11 +47,11 @@ function apiRequester(key, fetcher, signal) {
       response = await fetcher(url, { ...options, signal, ...init });
     } catch (error) {
       if (signal.aborted) throw error;
-      throw new Error("Couldn’t reach the VOD import server. Check its URL and that it allows this site.");
+      throw new Error("Couldn’t reach the VOD server. Check its URL and that it allows this site.");
     }
     if (!response.ok) {
       const body = await response.json().catch(() => null);
-      const error = new Error(body?.error || `The VOD import server returned an error (${response.status}).`);
+      const error = new Error(body?.error || `The VOD server returned an error (${response.status}).`);
       error.status = response.status;
       if (body?.code) error.code = body.code;
       if (body?.usage) error.usage = body.usage;
@@ -100,12 +100,12 @@ export async function canStreamDirect(playlistUrl, { fetcher = fetch, signal } =
 }
 
 // Resolves a VOD to its low-resolution HLS playlist; nothing is downloaded before playback starts.
-export async function openVodStream(vod, api, key, { signal, fetcher = fetch, importId, probe = canStreamDirect }) {
+export async function openVodStream(vod, api, key, { signal, fetcher = fetch, libraryId, probe = canStreamDirect }) {
   const { headers, request } = apiRequester(key, fetcher, signal);
   signal.throwIfAborted();
   const response = await request(`${api}/v1/streams`, {
     method: "POST", headers: { ...headers, "Content-Type": "application/json" },
-    body: JSON.stringify(importId ? { import_id: importId } : { url: vod.url }),
+    body: JSON.stringify(libraryId ? { library_id: libraryId } : { url: vod.url }),
   });
   const data = await response.json();
   const preview = { direct: hlsUrl(data?.preview?.url, api), proxy: hlsUrl(data?.preview?.proxy, api) };
@@ -133,10 +133,6 @@ export async function openVodStream(vod, api, key, { signal, fetcher = fetch, im
     proxyUrl: preview.proxy,
     scanPlaylistUrl,
   };
-}
-
-export function vodSourceUrl(vod) {
-  return parseVodLink(vod?.url ?? vod?.vod_url ?? "")?.url ?? null;
 }
 
 export function exportFrameRate(fps) {
@@ -168,20 +164,20 @@ export async function fetchClipWindow(vodUrl, clip, api, key, {
       body: JSON.stringify({ url: vodUrl, start: clip.start, end: clip.end }),
     });
     const receipt = await created.json();
-    if (!/^[0-9a-f]{32}$/.test(receipt?.id)) throw new Error("The import server returned an invalid clip job.");
+    if (!/^[0-9a-f]{32}$/.test(receipt?.id)) throw new Error("The VOD server returned an invalid clip job.");
     job = `${clips}/${receipt.id}`;
     let status;
     while (true) {
       signal.throwIfAborted();
       status = await (await request(job)).json();
       if (status.state === "ready") break;
-      if (status.state === "failed") throw new Error(status.error || "The import server couldn’t fetch this clip.");
-      if (status.state !== "fetching") throw new Error("The import server returned an unknown clip status.");
+      if (status.state === "failed") throw new Error(status.error || "The VOD server couldn’t fetch this clip.");
+      if (status.state !== "fetching") throw new Error("The VOD server returned an unknown clip status.");
       await waitToPoll(pollInterval, signal);
     }
     const { offset, width, height, fps } = status;
     if (![offset, width, height].every(Number.isFinite) || offset < 0 || width <= 0 || height <= 0) {
-      throw new Error("The import server returned invalid clip details.");
+      throw new Error("The VOD server returned invalid clip details.");
     }
     onStage("downloading");
     let response;
@@ -194,9 +190,9 @@ export async function fetchClipWindow(vodUrl, clip, api, key, {
         await waitToPoll(pollInterval, signal);
       }
     }
-    if (response.headers.get("Content-Type") !== "video/mp4") throw new Error("The import server didn’t return an MP4.");
+    if (response.headers.get("Content-Type") !== "video/mp4") throw new Error("The VOD server didn’t return an MP4.");
     const blob = await response.blob();
-    if (!blob.size) throw new Error("The import server returned an empty clip.");
+    if (!blob.size) throw new Error("The VOD server returned an empty clip.");
     return {
       file: new File([blob], "clip-window.mp4", { type: "video/mp4" }),
       offset, width, height, fps: Number.isFinite(fps) ? fps : null,

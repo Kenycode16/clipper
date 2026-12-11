@@ -2,15 +2,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  canStreamDirect, channelVodThumbnail, exportFrameRate, fetchClipWindow, normalizeVodApi, openVodStream, parseVodLink, vodSourceUrl, windowClip,
+  canStreamDirect, channelVodThumbnail, exportFrameRate, fetchClipWindow, normalizeVodApi, openVodStream, parseVodLink, windowClip,
 } from "./vod.mjs";
 
 const twitch = "https://www.twitch.tv/videos/12345";
 const kickId = "ccc6eadf-b085-439b-8a69-9897830a348d";
 const api = "https://vod.example";
-const imports = `${api}/v1/imports`;
+const library = `${api}/v1/library`;
 const id = "a".repeat(32);
-const job = `${imports}/${id}`;
+const job = `${library}/${id}`;
 
 test("Studio permits VOD connections without allowing remote media or arbitrary HTTP", () => {
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
@@ -38,7 +38,7 @@ test("recognizes and canonicalizes Twitch and Kick VOD URLs only", () => {
   }
 });
 
-test("requires HTTPS for hosted import servers and accepts HTTP loopback for development", () => {
+test("requires HTTPS for hosted VOD servers and accepts HTTP loopback for development", () => {
   assert.equal(normalizeVodApi("  https://vod.example/base/ "), "https://vod.example/base");
   assert.equal(normalizeVodApi("http://127.0.0.1:8080/"), "http://127.0.0.1:8080");
   assert.equal(normalizeVodApi("http://[::1]:8080/"), "http://[::1]:8080");
@@ -52,7 +52,7 @@ const playlist = "https://cdn.example/vod/480p30/index-dvr.m3u8";
 const proxy = "/v1/hls/token/index-dvr.m3u8";
 const streamReply = (extra = {}) => Response.json({
   id, url: twitch, filename: "twitch-12345.mp4", title: "Big stream", duration: 3600,
-  preview: { url: playlist, proxy, height: 480, fps: 30 }, scan: { url: playlist, proxy }, usage: { daily_imports_used: 1 },
+  preview: { url: playlist, proxy, height: 480, fps: 30 }, scan: { url: playlist, proxy }, usage: { daily_vods_used: 1 },
   ...extra,
 }, { status: 201 });
 
@@ -107,13 +107,13 @@ test("opens the preview when scan metadata is missing or unusable", async () => 
 test("falls back to the stateless proxy when the host blocks the browser and reopens library VODs by id", async () => {
   const bodies = [];
   const stream = await openVodStream(parseVodLink(twitch), api, "test-key", {
-    signal: new AbortController().signal, importId: id, probe: async () => false,
+    signal: new AbortController().signal, libraryId: id, probe: async () => false,
     fetcher: async (url, options) => {
       bodies.push(options.body);
       return streamReply();
     },
   });
-  assert.deepEqual(bodies, [JSON.stringify({ import_id: id })]);
+  assert.deepEqual(bodies, [JSON.stringify({ library_id: id })]);
   assert.equal(stream.direct, false);
   assert.equal(stream.playlistUrl, `${api}${proxy}`);
 });
@@ -132,8 +132,8 @@ test("rejects stream replies with unsafe or missing playlist addresses", async (
 test("surfaces daily limits from the stream server", async () => {
   await assert.rejects(openVodStream(parseVodLink(twitch), api, "k", {
     signal: new AbortController().signal,
-    fetcher: async () => Response.json({ error: "Daily limit", usage: { daily_imports_used: 5 } }, { status: 429 }),
-  }), error => error.status === 429 && error.usage.daily_imports_used === 5);
+    fetcher: async () => Response.json({ error: "Daily limit", usage: { daily_vods_used: 5 } }, { status: 429 }),
+  }), error => error.status === 429 && error.usage.daily_vods_used === 5);
 });
 
 test("direct streaming requires a readable playlist and first chunk", async () => {
@@ -216,9 +216,6 @@ test("maps a clip and its timed captions into the fetched window", () => {
   assert.ok(Math.abs(windowed.captionCues[0].end - 6.5) < 1e-9);
   assert.equal(windowed.title, "Play");
   assert.equal(clip.start, 1003.4);
-  assert.equal(vodSourceUrl({ vod_url: `https://kick.com/xqc/videos/${kickId}` }), `https://kick.com/xqc/videos/${kickId}`);
-  assert.equal(vodSourceUrl({ url: "https://www.twitch.tv/videos/12345" }), twitch);
-  assert.equal(vodSourceUrl({ url: "https://example.com/video.mp4" }), null);
 });
 
 test("keeps the mount path of a custom VOD server in proxy links", async () => {

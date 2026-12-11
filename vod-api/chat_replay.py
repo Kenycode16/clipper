@@ -200,7 +200,7 @@ def fetch_chat_replay(url, anchors):
     with ThreadPoolExecutor(max_workers=6) as pool:
         if twitch:
             video_id = url.rsplit("/", 1)[-1]
-            with YoutubeDL() as ydl:
+            with YoutubeDL(auto_init=False) as ydl:
                 client_id = TwitchBaseIE(ydl)._CLIENT_ID
             pending = {start: pool.submit(read, twitch_window, client_id, video_id, start, start + 20) for start in starts}
             windows = [(start, start + 20, future.result()) for start, future in pending.items()]

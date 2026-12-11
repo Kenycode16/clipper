@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from curl_cffi import CurlOpt
 
-from channels import MAX_RESPONSE_BYTES, requests
+from channels import MAX_RESPONSE_BYTES, TwitchBaseIE, YoutubeDL, requests
 from chat_replay import (
     ReplayBudget, ReplayBusy, ReplayDeadlineExceeded, ReplaySession, chat_spikes, fetch_chat_replay,
     kick_window, replay_json, twitch_window,
@@ -31,6 +31,23 @@ def upstream_response(body=None, status=200):
 
 
 class ChatReplayTests(unittest.TestCase):
+    def test_twitch_replay_uses_default_client_id_without_loading_extractors(self):
+        with YoutubeDL() as ydl:
+            client_id = TwitchBaseIE(ydl)._CLIENT_ID
+        page = {"data": {"video": {"comments": {
+            "edges": [comment(1, 12, {"text": "POG"})], "pageInfo": {"hasNextPage": False},
+        }}}}
+
+        with patch("chat_replay.YoutubeDL", wraps=YoutubeDL) as downloader, \
+                patch.dict("chat_replay.UPSTREAM_BUDGETS", twitch=ReplayBudget()), \
+                patch.object(requests.Session, "request", return_value=upstream_response(page)) as fetch:
+            replay = fetch_chat_replay(TWITCH_URL, [15])
+
+        self.assertEqual(replay, {"available": True, "spikes": []})
+        downloader.assert_called_once_with(auto_init=False)
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.kwargs["headers"], {"Client-ID": client_id})
+
     def test_twitch_pagination_shares_a_budget_across_replays(self):
         page = {"data": {"video": {"comments": {
             "edges": [comment(1, 10, {"text": "POG"})], "pageInfo": {"hasNextPage": True},

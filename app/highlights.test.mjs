@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { audioLevels, createLevelMeter, findHighlights } from "./highlights.mjs";
+import { audioLevels, createLevelMeter, findMoments } from "./highlights.mjs";
 
 test("measures energy across channels without canceling opposite waveforms", () => {
   const buffer = {
@@ -16,12 +16,13 @@ test("prioritizes louder clips, rejecting overlap and keeping clips inside the r
   const levels = [
     { time: 60, rms: 0.2 }, { time: 2, rms: 0.8 }, { time: 98, rms: 0.9 }, { time: 95, rms: 0.85 }
   ];
-  assert.deepEqual(findHighlights(levels, 100, 20, 2), [{ start: 80, end: 100 }, { start: 0, end: 20 }]);
+  assert.deepEqual(findMoments(levels, 100, 20, 2).map(({ start, end }) => ({ start, end })), [{ start: 80, end: 100 }, { start: 0, end: 20 }]);
 });
 
 test("short recordings get one full-length clip and silence gets no clip", () => {
-  assert.deepEqual(findHighlights([{ time: 1, rms: 0.5 }], 5, 15), [{ start: 0, end: 5 }]);
-  assert.deepEqual(findHighlights([{ time: 1, rms: 0 }], 60, 15), []);
+  const [clip] = findMoments([{ time: 1, rms: 0.5 }], 5, 15);
+  assert.deepEqual({ start: clip.start, end: clip.end }, { start: 0, end: 5 });
+  assert.deepEqual(findMoments([{ time: 1, rms: 0 }], 60, 15), []);
 });
 
 test("incremental windows preserve stereo energy, late timestamps and gaps", () => {
@@ -49,7 +50,7 @@ test("ranks sustained reactions above steady loud gameplay and short transients"
     const transient = time === 140.25;
     return { time, rms: reaction ? 0.4 : transient ? 0.7 : background };
   });
-  const [best] = findHighlights(levels, 240, 15);
+  const [best] = findMoments(levels, 240, 15);
   assert.ok(best.start <= 175 && best.end >= 177);
-  assert.deepEqual(findHighlights(levels.slice(0, 100), 50, 15), []);
+  assert.deepEqual(findMoments(levels.slice(0, 100), 50, 15), []);
 });
