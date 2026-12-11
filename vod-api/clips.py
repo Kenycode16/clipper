@@ -408,7 +408,7 @@ class ClipQueue:
             job.state = "failed" if error else "ready"
             job.error = error
             job.meta = None if error else meta
-            self.store.record_vod_update(job.id, job.state, error=error)
+            self.store.record_vod_update(job.id, job.state)
             if error:
                 shutil.rmtree(job.folder, ignore_errors=True)
             job.expiry = Timer(self.retention, self._expire, args=(job.id,))
