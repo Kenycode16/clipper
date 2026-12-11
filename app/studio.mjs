@@ -6,6 +6,7 @@ import { cornerZoom, defaultCaptionPosition, dragCaptionPosition, drawFrame, pan
 import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
+import { captionLanguage, languageName, readSetup, setupFraming, writeSetup } from "./setup.mjs";
 import { extractClipAudio, fetchCaptionCatalog, requestCaptions } from "./transcription.mjs";
 import {
   channelVodThumbnail, exportFrameRate, fetchClipWindow, normalizeVodApi, openVodStream, parseVodLink, windowClip,
@@ -56,6 +57,16 @@ let captionService;
 let vodLibrary;
 let recordingVod;
 let openingChannelVod = false;
+const setupStorageKey = "clipper.highlightSetup";
+let setup = readSetup(storage(), setupStorageKey);
+
+function storage() {
+  try {
+    return localStorage;
+  } catch {
+    return null;
+  }
+}
 
 function formatTime(seconds) {
   const minutes = Math.floor(seconds / 60);
@@ -87,6 +98,7 @@ function updateControls() {
     ? "Choose Find highlights for suggestions, or Make my own to pick the timing yourself."
     : "Choose a recording to get started.";
   $("length").disabled = busy;
+  $("setup-layout").disabled = busy;
   $("speech-hooks-option").hidden = !sourceVod || !captionService?.catalog?.available;
   $("speech-hooks").disabled = busy;
   $("editor").disabled = !selected || busy;
@@ -679,15 +691,19 @@ function syncCaptionCatalog(api, token) {
 
 function updateCaptionControls() {
   const { catalog, error } = captionService ?? {};
+  const setupPicker = $("setup-language");
   const picker = $("caption-language");
-  if (picker.catalog !== catalog) {
-    const languages = catalog?.languages ?? [{ code: "auto", label: "Auto-detect language" }];
-    picker.replaceChildren(...languages.map(({ code, label }) => new Option(label, code)));
-    picker.catalog = catalog;
+  for (const [select, value] of [[setupPicker, setup.language], [picker, captionLanguage(selected, setup)]]) {
+    if (select.catalog !== catalog) {
+      const languages = catalog?.languages ?? [{ code: "auto", label: "Auto-detect language" }];
+      select.replaceChildren(...languages.map(({ code, label }) => new Option(label, code)));
+      select.catalog = catalog;
+    }
+    select.value = value;
+    if (select.selectedIndex < 0) select.value = "auto";
+    select.disabled = !catalog?.available;
   }
-  picker.value = selected?.captionLanguage ?? "auto";
-  if (picker.selectedIndex < 0) picker.value = "auto";
-  picker.disabled = !catalog?.available;
+  setupPicker.disabled ||= Boolean(operation);
   const generated = Boolean(selected?.captionCues?.length);
   $("clear-auto-caption").hidden = !generated;
   $("caption").readOnly = generated;
@@ -1005,20 +1021,19 @@ $("scan").addEventListener("click", async () => {
       return;
     }
     const spoken = sourceVod && session && captionService?.catalog?.available && $("speech-hooks").checked
-      ? await scoreSpokenHooks(candidates, session, duration, captionService.catalog.max_seconds, signal) : null;
+      ? await scoreSpokenHooks(candidates, session, duration, captionService.catalog.max_seconds, setup.language, signal) : null;
     if (sourceVod) candidates = candidates.map(moment => refineBounds(moment, scanLevels ?? [], duration, length));
     const watched = await watchMoments(candidates, signal);
     const highlights = rankMoments(candidates.map(moment => ({ ...moment, ...momentScore(moment.features) })), 5);
-    const framing = layoutAnalysis ? detectedFraming(0.5) : null;
     const found = highlights.map(({ start, end, score, reasons }, i) => ({
-      start, end, score, reasons, ...defaultFraming(), ...framing && structuredClone(framing),
+      start, end, score, reasons, ...newClipFraming(),
       title: `Highlight ${i + 1}`, caption: "", captionStyle: "outline", kind: "suggested",
     }));
     clips.splice(0, clips.length, ...found, ...clips.filter(clip => clip.kind === "manual" || clip.edited));
     $("scan-status").textContent = `Found ${highlights.length} highlight${highlights.length === 1 ? "" : "s"}, best first.`
       + (sourceVod ? (replay?.available ? " Checked replay chat." : " Replay chat unavailable.") : "")
       + (spoken === null ? "" : spoken ? " Checked spoken hooks." : " Spoken hook analysis unavailable.")
-      + (watched ? (stream && !layoutAnalysis ? " Checked candidate frames." : ` ${framingSummary(framing)}`)
+      + (watched ? (stream && !layoutAnalysis ? " Checked candidate frames." : ` ${framingSummary(found[0])}`)
         : " The video frames couldn’t be read.")
       + " Pick one to preview and edit.";
     selectClip(found[0]);
@@ -1049,7 +1064,7 @@ async function readClipAudio(bounds, signal) {
   return extractClipAudio(file, bounds, signal);
 }
 
-async function scoreSpokenHooks(candidates, { api, token }, duration, maxSeconds, signal) {
+async function scoreSpokenHooks(candidates, { api, token }, duration, maxSeconds, language, signal) {
   let checked = 0;
   const shortlist = candidates.slice(0, 3);
   for (const [i, candidate] of shortlist.entries()) {
@@ -1060,7 +1075,7 @@ async function scoreSpokenHooks(candidates, { api, token }, duration, maxSeconds
     try {
       const audio = await readClipAudio({ start, end }, signal);
       signal.throwIfAborted();
-      const { segments } = await requestCaptions(api, token, audio, "auto", {
+      const { segments } = await requestCaptions(api, token, audio, language, {
         signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]),
       });
       signal.throwIfAborted();
@@ -1080,8 +1095,16 @@ function detectedFraming(minConfidence) {
   return autoFraming(layoutAnalysis, video.videoWidth, video.videoHeight, splitPanes(canvasSize), canvasSize, minConfidence);
 }
 
+function newClipFraming() {
+  return setupFraming(setup.layout, defaultFraming(), minConfidence => layoutAnalysis ? detectedFraming(minConfidence) : null);
+}
+
 function framingSummary(framing) {
   const facecam = layoutAnalysis?.facecam;
+  if (setup.layout === "single") return "Clips use the full-screen crop you chose.";
+  if (setup.layout === "split") return facecam
+    ? `Clips use the facecam + gameplay layout you chose, with the facecam ${describeCorner(facecam.rect)}.`
+    : "Clips use the facecam + gameplay layout you chose. No facecam was found, so adjust the panes in the framing editor.";
   if (framing?.layout === "split") return `Facecam found ${describeCorner(facecam.rect)}, so clips use the facecam + gameplay layout.`;
   if (facecam) return `A facecam may be ${describeCorner(facecam.rect)}; choose Detect facecam & gameplay to try it.`;
   return "No facecam found, so clips follow the gameplay action.";
@@ -1164,8 +1187,7 @@ $("auto-frame").addEventListener("click", async () => {
 $("manual").addEventListener("click", () => {
   const length = Math.min(video.duration, Number($("length").value));
   const start = Math.min(video.currentTime, video.duration - length);
-  const framing = layoutAnalysis ? detectedFraming(0.5) : null;
-  const clip = { start, end: start + length, ...defaultFraming(), ...framing && structuredClone(framing), title: `Manual clip ${clips.filter(item => item.kind === "manual").length + 1}`, caption: "", captionStyle: "outline", kind: "manual" };
+  const clip = { start, end: start + length, ...newClipFraming(), title: `Manual clip ${clips.filter(item => item.kind === "manual").length + 1}`, caption: "", captionStyle: "outline", kind: "manual" };
   clips.push(clip);
   selectClip(clip);
 });
@@ -1241,6 +1263,31 @@ $("caption-language").addEventListener("change", event => {
   selected.captionLanguage = event.target.value;
 });
 
+function saveSetup(next) {
+  setup = { ...setup, ...next };
+  writeSetup(storage(), setupStorageKey, setup);
+}
+
+$("setup-layout").value = setup.layout;
+$("setup-layout").addEventListener("change", event => {
+  saveSetup({ layout: event.target.value });
+  for (const clip of clips) {
+    if (clip.edited) continue;
+    for (const key of ["single", "facecam", "gameplay"]) delete clip[key];
+    Object.assign(clip, newClipFraming());
+  }
+  if (selected && !selected.edited) {
+    clearDownload(true);
+    $("layout").value = selected.layout;
+    paint();
+  }
+});
+
+$("setup-language").addEventListener("change", event => {
+  saveSetup({ language: event.target.value });
+  updateCaptionControls();
+});
+
 $("clear-auto-caption").addEventListener("click", () => {
   delete selected.captionCues;
   selected.edited = true;
@@ -1272,7 +1319,9 @@ $("auto-caption").addEventListener("click", async () => {
     selected.captionCues = cues;
     selected.edited = true;
     clearDownload(true);
-    status.textContent = `Generated ${cues.length} timed caption${cues.length === 1 ? "" : "s"}. Review them before exporting.`;
+    const detected = language === "auto" && result.language
+      ? ` Detected ${languageName(result.language, captionService.catalog?.languages)}.` : "";
+    status.textContent = `Generated ${cues.length} timed caption${cues.length === 1 ? "" : "s"}.${detected} Review them before exporting.`;
     paint();
   } catch (error) {
     if (error.status === 401) clearSession(true);
