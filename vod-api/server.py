@@ -47,7 +47,18 @@ from streams import (
     resolve_vod,
     rewrite_playlist,
 )
-from transcription import LANGUAGES, MAX_SECONDS, MAX_WAV_BYTES, WhisperASR, model_settings, read_wav, timed_segments
+from transcription import (
+    HOSTED_PROVIDERS,
+    LANGUAGES,
+    MAX_SECONDS,
+    MAX_WAV_BYTES,
+    HostedTranscriptionError,
+    HostedWhisperASR,
+    WhisperASR,
+    model_settings,
+    read_wav,
+    timed_segments,
+)
 
 GIB = 1024 ** 3
 CLIP_DELIVERY_DEADLINE = 60 * 60
@@ -263,6 +274,7 @@ def create_app(
         GOOGLE_TOKEN_URL=os.environ.get("GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token"),
         GOOGLE_USERINFO_URL=os.environ.get("GOOGLE_USERINFO_URL", "https://openidconnect.googleapis.com/v1/userinfo"),
         CLIPPER_ASR_MODEL=os.environ.get("CLIPPER_ASR_MODEL", "small"),
+        **{key: os.environ.get(key, "") for key, _, _ in HOSTED_PROVIDERS},
         **{key: value for key, value in os.environ.items() if key.startswith("CLIPPER_ASR_MODEL_")},
     )
     if config:
@@ -271,7 +283,9 @@ def create_app(
     origins = {origin.strip() for origin in app.config["VOD_ALLOWED_ORIGINS"].split(",") if origin.strip()}
     work_dir = Path(app.config["VOD_WORK_DIR"])
     work_dir.mkdir(parents=True, exist_ok=True)
-    speech = asr if asr is not None else WhisperASR(str(work_dir / "asr-models"))
+    speech = asr
+    if speech is None:
+        speech = HostedWhisperASR.from_config(app.config) or WhisperASR(str(work_dir / "asr-models"))
     speech_slot = Lock()
     speech_limiter = RateLimiter(limit=6, window_seconds=60, clock=clock)
     catalog_limiter = RateLimiter(limit=30, window_seconds=60, clock=clock)
@@ -406,7 +420,7 @@ def create_app(
     @app.post("/v1/transcribe")
     def transcribe():
         if not speech.available():
-            return {"error": "Auto-captioning is unavailable on this server. Install faster-whisper to enable it."}, 503
+            return {"error": "Speech transcription is unavailable on this server. Configure a hosted provider or install faster-whisper."}, 503
         code = request.args.get("language", "auto")
         if code not in LANGUAGES:
             return {"error": "Choose a supported caption language."}, 400
@@ -427,9 +441,11 @@ def create_app(
             try:
                 segments, language = speech.transcribe(pcm, *model_settings(code, app.config))
                 return {"segments": timed_segments(segments, duration), "language": language}
+            except HostedTranscriptionError:
+                LOG.warning("Hosted speech transcription failed")
             except Exception:
                 LOG.error("Caption transcription failed", exc_info=True)
-                return {"error": "The caption server could not generate a transcript. Try again or contact the server operator."}, 503
+            return {"error": "The caption server could not generate a transcript. Try again or contact the server operator."}, 503
         finally:
             speech_slot.release()
 

@@ -1,13 +1,26 @@
+import http.client
 import io
+import json
 import math
+import urllib.error
+import urllib.request
 import wave
 from functools import lru_cache
 from importlib.util import find_spec
+from types import SimpleNamespace
+from uuid import uuid4
+
+from egress import PinnedHTTPSHandler
 
 
 SAMPLE_RATE = 16000
 MAX_SECONDS = 60
 MAX_WAV_BYTES = MAX_SECONDS * SAMPLE_RATE * 2 + 4096
+MAX_TRANSCRIPT_BYTES = 256 * 1024
+HOSTED_PROVIDERS = (
+    ("GROQ_API_KEY", "https://api.groq.com/openai/v1/audio/transcriptions", "whisper-large-v3"),
+    ("OPENAI_API_KEY", "https://api.openai.com/v1/audio/transcriptions", "whisper-1"),
+)
 LANGUAGES = {
     "auto": ("Auto-detect language", None, None),
     "en": ("English", "en", None),
@@ -70,6 +83,82 @@ class WhisperASR:
             audio, language=language, initial_prompt=prompt, vad_filter=True, task="transcribe",
         )
         return segments, info.language
+
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_HOSTED_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), PinnedHTTPSHandler(), NoRedirects(),
+)
+
+
+class HostedTranscriptionError(Exception):
+    pass
+
+
+class HostedWhisperASR:
+    def __init__(self, api_key, url, model):
+        self.api_key = api_key
+        self.url = url
+        self.model = model
+
+    @classmethod
+    def from_config(cls, config):
+        for key, url, model in HOSTED_PROVIDERS:
+            api_key = config[key].strip()
+            if api_key:
+                return cls(api_key, url, model)
+        return None
+
+    def available(self):
+        return True
+
+    def transcribe(self, pcm, _model, language, prompt):
+        wav = io.BytesIO()
+        with wave.open(wav, "wb") as audio:
+            audio.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
+            audio.writeframes(pcm)
+
+        boundary = uuid4().hex
+        fields = {"model": self.model, "response_format": "verbose_json", "timestamp_granularities[]": "segment"}
+        if language:
+            fields["language"] = language
+        if prompt:
+            fields["prompt"] = prompt
+        parts = [
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+            for name, value in fields.items()
+        ]
+        parts.extend([
+            (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
+             "Content-Type: audio/wav\r\n\r\n").encode(),
+            wav.getvalue(), f"\r\n--{boundary}--\r\n".encode(),
+        ])
+        request = urllib.request.Request(self.url, data=b"".join(parts), headers={
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Accept": "application/json",
+        })
+        try:
+            with _HOSTED_OPENER.open(request, timeout=15) as response:
+                raw = response.read(MAX_TRANSCRIPT_BYTES + 1)
+            if len(raw) > MAX_TRANSCRIPT_BYTES:
+                raise ValueError
+            result = json.loads(raw)
+            segments = result["segments"]
+            detected_language = result["language"]
+            if not isinstance(segments, list) or not isinstance(detected_language, str):
+                raise ValueError
+            return [SimpleNamespace(start=float(segment["start"]), end=float(segment["end"]),
+                                    text=segment["text"].strip()) for segment in segments], detected_language
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise HostedTranscriptionError from None
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            raise HostedTranscriptionError from None
 
 
 def timed_segments(segments, duration):
