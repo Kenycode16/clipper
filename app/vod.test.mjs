@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  canStreamDirect, channelVodThumbnail, exportFrameRate, fetchClipWindow, normalizeVodApi, openVodStream, parseVodLink, vodSourceUrl, windowClip,
+  canStreamDirect, channelVodThumbnail, exportFrameRate, fetchClipWindow, normalizeVodApi, openVodStream, parseVodLink, windowClip,
 } from "./vod.mjs";
 
 const twitch = "https://www.twitch.tv/videos/12345";
@@ -189,9 +189,6 @@ test("maps a clip and its timed captions into the fetched window", () => {
   assert.ok(Math.abs(windowed.captionCues[0].end - 6.5) < 1e-9);
   assert.equal(windowed.title, "Play");
   assert.equal(clip.start, 1003.4);
-  assert.equal(vodSourceUrl({ vod_url: `https://kick.com/xqc/videos/${kickId}` }), `https://kick.com/xqc/videos/${kickId}`);
-  assert.equal(vodSourceUrl({ url: "https://www.twitch.tv/videos/12345" }), twitch);
-  assert.equal(vodSourceUrl({ url: "https://example.com/video.mp4" }), null);
 });
 
 test("keeps the mount path of a custom VOD server in proxy links", async () => {

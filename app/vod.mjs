@@ -130,10 +130,6 @@ export async function openVodStream(vod, api, key, { signal, fetcher = fetch, li
   };
 }
 
-export function vodSourceUrl(vod) {
-  return parseVodLink(vod?.url ?? vod?.vod_url ?? "")?.url ?? null;
-}
-
 export function exportFrameRate(fps) {
   return fps >= 50 ? 60 : 30;
 }
