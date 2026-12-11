@@ -71,10 +71,37 @@ test("opens a VOD as a direct 480p stream without downloading a recording", asyn
   assert.deepEqual(calls, [[`${api}/v1/streams`, "POST", JSON.stringify({ url: twitch })]]);
   assert.equal(stream.playlistUrl, playlist);
   assert.equal(stream.proxyUrl, `${api}${proxy}`);
+  assert.equal(stream.scanPlaylistUrl, undefined);
   assert.equal(stream.direct, true);
   assert.equal(stream.height, 480);
   assert.equal(stream.url, twitch);
   assert.equal(stream.api, api);
+});
+
+test("keeps a separate scan rendition without replacing the direct or proxied preview", async () => {
+  const scan = { url: "https://cdn.example/vod/audio/index.m3u8", proxy: "/v1/hls/audio-token/index.m3u8" };
+  for (const direct of [true, false]) {
+    const stream = await openVodStream(parseVodLink(twitch), api, "test-key", {
+      signal: new AbortController().signal,
+      probe: async url => {
+        assert.equal(url, playlist);
+        return direct;
+      },
+      fetcher: async () => streamReply({ scan }),
+    });
+    assert.equal(stream.playlistUrl, direct ? playlist : `${api}${proxy}`);
+    assert.equal(stream.scanPlaylistUrl, direct ? scan.url : `${api}${scan.proxy}`);
+  }
+});
+
+test("opens the preview when scan metadata is missing or unusable", async () => {
+  for (const scan of [undefined, { url: "http://cdn.example/audio.m3u8", proxy: "https://other.example/audio.m3u8" }]) {
+    const stream = await openVodStream(parseVodLink(twitch), api, "test-key", {
+      signal: new AbortController().signal, probe: async () => true, fetcher: async () => streamReply({ scan }),
+    });
+    assert.equal(stream.playlistUrl, playlist);
+    assert.equal(stream.scanPlaylistUrl, undefined);
+  }
 });
 
 test("falls back to the stateless proxy when the host blocks the browser and reopens library VODs by id", async () => {
