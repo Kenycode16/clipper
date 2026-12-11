@@ -151,8 +151,20 @@ test("compatibility export rounds a tight edited crop only after scaling the sur
     gameplay: { rect: { x: 0, y: 0.5, w: 0.25, h: 0.5 } },
   };
   const graph = option(encodeArgs(split, false, null, false, 30, { width: 960, height: 540 }), "-filter_complex");
-  assert.ok(graph.includes("[src0]scale=960:540,format=yuv444p,crop=15:14:98:8:exact=1,scale=1688:896,crop=1080:640:280:128:exact=1"));
-  assert.ok(graph.includes("[src1]scale=960:540,format=yuv444p,crop=242:272:0:268:exact=1,scale=1089:1290,crop=1080:1280:0:9:exact=1"));
+  assert.ok(graph.includes("[src0]scale=960:540,format=yuv444p,crop=22:14:94:8:exact=1,scale=1408:896,crop=1080:640:183:128:exact=1"));
+  assert.ok(graph.includes("[src1]scale=960:540,format=yuv444p,crop=242:287:0:253:exact=1,scale=1089:1292,crop=1080:1280:0:12:exact=1"));
+  assert.ok(!graph.includes(",pad="));
+});
+
+test("compatibility export letterboxes when a split crop cannot expand to the pane aspect", () => {
+  const split = {
+    ...clip,
+    layout: "split",
+    facecam: { zoom: 100, x: 50, y: 50 },
+    gameplay: { rect: { x: 0, y: 0.25, w: 1, h: 0.5 } },
+  };
+  const graph = option(encodeArgs(split, false, null, false, 30, { width: 960, height: 540 }), "-filter_complex");
+  assert.match(graph, /\[src1\].*crop=1080:608:0:0:exact=1,pad=1080:1280:0:336:color=0x121a0e/);
 });
 
 test("compatibility export overlays one caption track with clip-relative timings and transparent gaps", () => {

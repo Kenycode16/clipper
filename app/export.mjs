@@ -1,5 +1,5 @@
 import { preferredAudioTrack } from "./audio-track.mjs";
-import { drawCaption, splitPanes } from "./media.mjs";
+import { drawCaption, fitSplitCrop, paneBackground, splitPanes } from "./media.mjs";
 
 export const width = 1080;
 export const height = 1920;
@@ -26,10 +26,12 @@ function splitFilters(clip, timing, sourceSize) {
   const filters = [[facecam, clip.facecam], [gameplay, clip.gameplay]].map(([pane, region], i) => {
     if (region.rect) {
       const { width: sourceWidth, height: sourceHeight } = sourceSize;
-      const { x, y, w, h } = region.rect;
-      const horizontal = scaleBeforeCrop(x * sourceWidth, w * sourceWidth, sourceWidth, pane.width);
-      const vertical = scaleBeforeCrop(y * sourceHeight, h * sourceHeight, sourceHeight, pane.height);
-      return `[src${i}]scale=${sourceWidth}:${sourceHeight},format=yuv444p,crop=${horizontal.extent}:${vertical.extent}:${horizontal.from}:${vertical.from}:exact=1,scale=${horizontal.scaled}:${vertical.scaled},crop=${pane.width}:${pane.height}:${horizontal.offset}:${vertical.offset}:exact=1,format=yuv420p,setsar=1[pane${i}]`;
+      const { source: [x, y, w, h], destination: [left, top, drawWidth, drawHeight], background } =
+        fitSplitCrop(pane, sourceWidth, sourceHeight, region.rect);
+      const horizontal = scaleBeforeCrop(x, w, sourceWidth, drawWidth);
+      const vertical = scaleBeforeCrop(y, h, sourceHeight, drawHeight);
+      const pad = background ? `,pad=${pane.width}:${pane.height}:${left}:${top - pane.top}:color=0x${paneBackground.slice(1)}` : "";
+      return `[src${i}]scale=${sourceWidth}:${sourceHeight},format=yuv444p,crop=${horizontal.extent}:${vertical.extent}:${horizontal.from}:${vertical.from}:exact=1,scale=${horizontal.scaled}:${vertical.scaled},crop=${drawWidth}:${drawHeight}:${horizontal.offset}:${vertical.offset}:exact=1${pad},format=yuv420p,setsar=1[pane${i}]`;
     }
     const aspect = `${pane.width}/${pane.height}`;
     const zoom = 100 / region.zoom;

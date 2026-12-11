@@ -207,7 +207,7 @@ test("split crop zoom preserves proportions and the anchored source point", () =
   assert.equal(minimum.h, 0.01);
 });
 
-test("explicit split crops are drawn exactly and scale with the source resolution", () => {
+test("explicit split crops expand around the selection and scale with the source resolution", () => {
   const clip = {
     ...split,
     facecam: { rect: { x: 0.75, y: 0.125, w: 0.125, h: 0.0625 } },
@@ -219,13 +219,29 @@ test("explicit split crops are drawn exactly and scale with the source resolutio
     x: 0.5, y: 0, w: 0.5, h: 0.5,
   });
   assert.deepEqual(
-    render(1280, 720, clip).map(([, ...args]) => args.slice(0, 4)),
-    [[960, 90, 160, 45], [320, 360, 480, 180]],
-  );
-  assert.deepEqual(
     splitFrame(canvas, 2560, 1440, clip).map(({ source }) => source),
-    [[1920, 180, 320, 90], [640, 720, 960, 360]],
+    [[1920, 225 - 320 * 640 / 1080 / 2, 320, 320 / (1080 / 640)], [640, 1440 - 960 / (1080 / 1280), 960, 960 / (1080 / 1280)]],
   );
+  const rendered = render(1280, 720, clip);
+  assert.deepEqual(rendered.map(([, ...args]) => args), splitFrame({ width: 720, height: 1280 }, 1280, 720, clip)
+    .map(({ source, destination }) => [...source, ...destination]));
+});
+
+test("split crop expands the gameplay selection and shifts inside the source at an edge", () => {
+  const canvas = { width: 1080, height: 1920 };
+  const gameplay = { rect: { x: 0.25, y: 0, w: 392 / 1280, h: 326 / 720 } };
+  const [, bottom] = splitFrame(canvas, 1280, 720, { ...split, gameplay });
+  assert.deepEqual(bottom, {
+    source: [320, 0, 392, 392 / (1080 / 1280)],
+    destination: [0, 640, 1080, 1280],
+  });
+});
+
+test("split preview fills the background only when the source is too small to expand", () => {
+  const gameplay = { rect: { x: 0, y: 0.25, w: 1, h: 0.5 } };
+  const [, fill, image] = render(640, 360, { ...split, gameplay });
+  assert.deepEqual(fill, ["box", 0, 427, 720, 853]);
+  assert.deepEqual(image, ["image", 0, 0, 640, 360, 0, 651, 720, 405]);
 });
 
 test("portrait source can frame opposite edges without gaps in split preview", () => {
