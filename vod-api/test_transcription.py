@@ -1,14 +1,20 @@
 import io
+import json
+import os
+import socket
 import tempfile
 import unittest
 import wave
+from email.message import Message
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from urllib.response import addinfourl
 
 from flask import Request
+from werkzeug.formparser import parse_form_data
 
 from server import create_app
-from transcription import LANGUAGES, MAX_WAV_BYTES, model_settings
+from transcription import LANGUAGES, MAX_TRANSCRIPT_BYTES, MAX_WAV_BYTES, model_settings
 
 
 def wav():
@@ -95,3 +101,122 @@ class TranscriptionTests(unittest.TestCase):
         with unittest.mock.patch.object(Request, "get_data", while_uploading):
             self.assertEqual(self.post().status_code, 200)
         self.assertEqual(responses, [200])
+
+
+class HostedTranscriptionTests(unittest.TestCase):
+    def signed_in_client(self, groq="", openai=""):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        with patch.dict(os.environ, {"GROQ_API_KEY": groq, "OPENAI_API_KEY": openai}):
+            app = create_app({
+                "TESTING": True,
+                "VOD_WORK_DIR": work.name,
+                "CLIPPER_ASR_MODEL_AR_TN": "/unused/local/model",
+            })
+        store = app.extensions["account_store"]
+        user = store.upsert_oauth_user("google", "sub", "Alice", "alice@example.com")
+        token, _ = store.create_session(user["id"])
+        return app.test_client(), {"Authorization": f"Bearer {token}"}
+
+    def test_hosted_whisper_providers(self):
+        for groq, openai, host, model, code in (
+            ("groq-test", "openai-test", "api.groq.com/openai", "whisper-large-v3", "ar-TN"),
+            ("  ", "openai-test", "api.openai.com", "whisper-1", "auto"),
+        ):
+            with self.subTest(model=model):
+                client, headers = self.signed_in_client(groq, openai)
+                with patch("transcription._HOSTED_OPENER.open") as open_upstream:
+                    self.assertTrue(client.get("/v1/transcribe/languages", headers=headers).json["available"])
+                    self.assertEqual(client.post("/v1/transcribe", data=wav()).status_code, 401)
+                    self.assertEqual(client.post("/v1/transcribe", data=b"not a wave", content_type="audio/wav",
+                                                 headers=headers).status_code, 400)
+                    open_upstream.assert_not_called()
+                    open_upstream.return_value = io.BytesIO(json.dumps({
+                        "language": "Arabic",
+                        "segments": [{"start": 0.1, "end": 1.2, "text": " برشة ça va "}],
+                    }).encode())
+                    response = client.post(f"/v1/transcribe?language={code}", data=wav(),
+                                           content_type="audio/wav", headers=headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json, {
+                    "language": "Arabic",
+                    "segments": [{"start": 0.1, "end": 1.0, "text": "برشة ça va"}],
+                })
+                open_upstream.assert_called_once()
+                (req,), options = open_upstream.call_args
+                self.assertEqual(req.full_url, f"https://{host}/v1/audio/transcriptions")
+                self.assertEqual(req.get_method(), "POST")
+                self.assertEqual(req.get_header("Authorization"), f"Bearer {groq.strip() or openai}")
+                self.assertGreater(options["timeout"], 0)
+                _, fields, files = parse_form_data({
+                    "wsgi.input": io.BytesIO(req.data),
+                    "CONTENT_LENGTH": str(len(req.data)),
+                    "CONTENT_TYPE": req.get_header("Content-type"),
+                })
+                self.assertEqual(fields["model"], model)
+                self.assertEqual(fields["response_format"], "verbose_json")
+                self.assertEqual(fields["timestamp_granularities[]"], "segment")
+                self.assertEqual(files["file"].content_type, "audio/wav")
+                self.assertEqual(files["file"].read(), wav())
+                files["file"].close()
+                if code == "ar-TN":
+                    self.assertEqual(fields["language"], "ar")
+                    self.assertIn("برشة", fields["prompt"])
+                else:
+                    self.assertNotIn("language", fields)
+                    self.assertNotIn("prompt", fields)
+
+    def test_unconfigured_falls_back_without_contacting_provider(self):
+        client, headers = self.signed_in_client()
+        with patch("transcription.find_spec", return_value=None), patch("transcription._HOSTED_OPENER.open") as open_upstream:
+            self.assertFalse(client.get("/v1/transcribe/languages", headers=headers).json["available"])
+            response = client.post("/v1/transcribe", data=wav(), content_type="audio/wav", headers=headers)
+            self.assertEqual(response.status_code, 503)
+            open_upstream.assert_not_called()
+
+    def test_unconfigured_uses_local_whisper_if_installed(self):
+        client, headers = self.signed_in_client()
+        with patch("transcription.find_spec", return_value=True), patch("transcription.WhisperASR.transcribe",
+                return_value=([], "en")) as local_transcribe, patch("transcription._HOSTED_OPENER.open") as open_upstream:
+            self.assertTrue(client.get("/v1/transcribe/languages", headers=headers).json["available"])
+            response = client.post("/v1/transcribe", data=wav(), content_type="audio/wav", headers=headers)
+            self.assertEqual(response.json, {"segments": [], "language": "en"})
+            local_transcribe.assert_called_once()
+            open_upstream.assert_not_called()
+
+    def test_hosted_failures_return_a_generic_error(self):
+        client, headers = self.signed_in_client("groq-test")
+        upstream_error = "provider body must not be exposed"
+        for result in (TimeoutError(upstream_error), upstream_error.encode(), b" " * (MAX_TRANSCRIPT_BYTES + 1)):
+            with self.subTest(kind=type(result).__name__):
+                result = io.BytesIO(result) if isinstance(result, bytes) else result
+                with patch("transcription._HOSTED_OPENER.open",
+                           side_effect=result if isinstance(result, Exception) else None,
+                           return_value=result) as open_upstream, self.assertLogs("server", level="WARNING") as logs:
+                    response = client.post("/v1/transcribe", data=wav(), content_type="audio/wav", headers=headers)
+                self.assertEqual(response.status_code, 503)
+                self.assertNotIn(upstream_error, response.json["error"])
+                self.assertNotIn(upstream_error, "\n".join(logs.output))
+                open_upstream.assert_called_once()
+
+    def test_hosted_requests_refuse_redirects(self):
+        client, headers = self.signed_in_client("groq-test")
+        redirect_headers = Message()
+        redirect_headers["Location"] = "https://another-host.example/"
+        redirect = addinfourl(io.BytesIO(b""), redirect_headers, "https://api.groq.com/openai/v1/audio/transcriptions", 302)
+        redirect.msg = "Found"
+        with patch("egress.PinnedHTTPSHandler.https_open", return_value=redirect) as open_https, \
+                self.assertLogs("server", level="WARNING"):
+            response = client.post("/v1/transcribe", data=wav(), content_type="audio/wav", headers=headers)
+        self.assertEqual(response.status_code, 503)
+        open_https.assert_called_once()
+
+    def test_hosted_requests_reject_private_dns_answers(self):
+        client, headers = self.signed_in_client(openai="openai-test")
+        answer = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.168.0.1", 443))
+        with patch("egress.socket.getaddrinfo", return_value=[answer]) as resolve, \
+                patch("egress.socket.socket") as connect, self.assertLogs("server", level="WARNING"):
+            response = client.post("/v1/transcribe", data=wav(), content_type="audio/wav", headers=headers)
+        self.assertEqual(response.status_code, 503)
+        resolve.assert_called_once_with("api.openai.com", 443, type=socket.SOCK_STREAM)
+        connect.assert_not_called()
