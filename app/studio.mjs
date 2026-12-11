@@ -6,7 +6,7 @@ import { cornerZoom, defaultCaptionPosition, dragCaptionPosition, drawFrame, pan
 import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
 import { trimErrors } from "./trim.mjs";
-import { captionLanguage, languageName, readSetup, setupFraming, writeSetup } from "./setup.mjs";
+import { captionLanguage, languageName, offeredLanguage, readSetup, setupFraming, writeSetup } from "./setup.mjs";
 import { extractClipAudio, fetchCaptionCatalog, requestCaptions } from "./transcription.mjs";
 import {
   channelVodThumbnail, exportFrameRate, fetchClipWindow, normalizeVodApi, openVodStream, parseVodLink, windowClip,
@@ -1021,7 +1021,7 @@ $("scan").addEventListener("click", async () => {
       return;
     }
     const spoken = sourceVod && session && captionService?.catalog?.available && $("speech-hooks").checked
-      ? await scoreSpokenHooks(candidates, session, duration, captionService.catalog.max_seconds, setup.language, signal) : null;
+      ? await scoreSpokenHooks(candidates, session, duration, captionService.catalog.max_seconds, offeredLanguage(setup.language, captionService.catalog.languages), signal) : null;
     if (sourceVod) candidates = candidates.map(moment => refineBounds(moment, scanLevels ?? [], duration, length));
     const watched = await watchMoments(candidates, signal);
     const highlights = rankMoments(candidates.map(moment => ({ ...moment, ...momentScore(moment.features) })), 5);

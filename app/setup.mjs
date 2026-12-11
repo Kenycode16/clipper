@@ -3,7 +3,7 @@ export const defaultSetup = Object.freeze({ layout: "auto", language: "auto" });
 
 export function normalizeSetup(value) {
   const layout = layoutChoices.includes(value?.layout) ? value.layout : defaultSetup.layout;
-  const language = typeof value?.language === "string" && /^[a-z]{2,3}(-[A-Z]{2,4})?$|^auto$/.test(value.language)
+  const language = typeof value?.language === "string" && /^[A-Za-z0-9-]{1,32}$/.test(value.language)
     ? value.language : defaultSetup.language;
   return { layout, language };
 }
@@ -39,6 +39,10 @@ export function setupFraming(layout, defaults, detect) {
 
 export function captionLanguage(clip, setup) {
   return clip?.captionLanguage ?? setup.language;
+}
+
+export function offeredLanguage(code, languages = []) {
+  return languages.some(entry => entry.code === code) ? code : "auto";
 }
 
 export function languageName(code, languages = []) {

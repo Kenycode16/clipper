@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { captionLanguage, languageName, normalizeSetup, readSetup, setupFraming, writeSetup } from "./setup.mjs";
+import { captionLanguage, languageName, offeredLanguage, normalizeSetup, readSetup, setupFraming, writeSetup } from "./setup.mjs";
 
 const defaults = () => ({ layout: "single", crop: 50, facecam: { zoom: 300, x: 100, y: 0 }, gameplay: { zoom: 100, x: 50, y: 50 } });
 const split = { layout: "split", crop: 30, facecam: { zoom: 400, x: 90, y: 10 }, gameplay: { zoom: 120, x: 40, y: 50 } };
@@ -27,6 +27,7 @@ test("split layout uses any detected facecam, otherwise default panes", () => {
 test("normalizes stored setup choices", () => {
   assert.deepEqual(normalizeSetup(null), { layout: "auto", language: "auto" });
   assert.deepEqual(normalizeSetup({ layout: "split", language: "ar-TN" }), { layout: "split", language: "ar-TN" });
+  assert.deepEqual(normalizeSetup({ layout: "single", language: "zh-Hans" }), { layout: "single", language: "zh-Hans" });
   assert.deepEqual(normalizeSetup({ layout: "grid", language: "<script>" }), { layout: "auto", language: "auto" });
 });
 
@@ -53,4 +54,11 @@ test("names detected languages from the catalog or Intl", () => {
   assert.equal(languageName("en", languages), "English");
   assert.equal(languageName("fr", languages), "French");
   assert.equal(languageName("", languages), "");
+});
+
+test("falls back to Auto when the server does not offer the saved language", () => {
+  const languages = [{ code: "auto", label: "Auto-detect language" }, { code: "fr", label: "French" }];
+  assert.equal(offeredLanguage("fr", languages), "fr");
+  assert.equal(offeredLanguage("de", languages), "auto");
+  assert.equal(offeredLanguage("fr", undefined), "auto");
 });
