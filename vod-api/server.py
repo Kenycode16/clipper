@@ -116,7 +116,7 @@ class VodRegistry:
     def start(self, owner_id, url, filename, *, archive_id=None):
         with self.lock:
             if archive_id is not None:
-                job_id = self.store.reuse_archive_vod(archive_id, owner_id, filename, None)
+                job_id = self.store.reuse_archive_vod(archive_id, owner_id, filename)
                 if job_id:
                     return job_id, None
             else:
