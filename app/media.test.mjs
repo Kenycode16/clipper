@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cornerZoom, dragCaptionPosition, drawCaption, drawFrame, framingAxis, moveCropRect, panRegion, resizeCropRect, resolveVideoDuration, splitFrame, splitPanes, splitRegionRect, zoomCropRect, zoomRegion } from "./media.mjs";
+import { cornerZoom, dragCaptionPosition, drawCaption, drawFrame, fitSplitCrop, framingAxis, moveCropRect, panRegion, panSplitCrop, resizeCropRect, resolveVideoDuration, splitFrame, splitPanes, splitRegionRect, zoomCropRect, zoomRegion, zoomSplitCrop } from "./media.mjs";
 
 function render(sourceWidth, sourceHeight, clip, currentTime = 0) {
   const calls = [];
@@ -235,6 +235,33 @@ test("split crop expands the gameplay selection and shifts inside the source at 
     source: [320, 0, 392, 392 / (1080 / 1280)],
     destination: [0, 640, 1080, 1280],
   });
+});
+
+test("split preview pan follows the fitted image and immediately moves away from a clamped edge", () => {
+  const { gameplay: pane } = splitPanes({ width: 1080, height: 1920 });
+  const rect = { x: 444 / 1280, y: 0, w: 392 / 1280, h: 326 / 720 };
+  const original = fitSplitCrop(pane, 1280, 720, rect);
+  assert.equal(original.source[1], 0);
+  assert.deepEqual(panSplitCrop(pane, 1280, 720, rect, 0, 60), rect);
+  const panned = panSplitCrop(pane, 1280, 720, rect, 0, -60);
+  const { source } = fitSplitCrop(pane, 1280, 720, panned);
+  assert.ok(Math.abs(source[1] * pane.height / source[3] - 60) < 1e-9);
+  assert.deepEqual({ ...panned, y: 0 }, rect);
+});
+
+test("split preview zoom keeps the source point under an off-center pointer", () => {
+  const { gameplay: pane } = splitPanes({ width: 1080, height: 1920 });
+  const rect = { x: 444 / 1280, y: 197 / 720, w: 392 / 1280, h: 326 / 720 };
+  const anchor = { x: 400, y: 410 };
+  const sourcePoint = selection => {
+    const { source: [x, y, w, h] } = fitSplitCrop(pane, 1280, 720, selection);
+    return [x + anchor.x * w / pane.width, y + anchor.y * h / pane.height];
+  };
+  const zoomed = zoomSplitCrop(pane, 1280, 720, rect, 1.25, anchor);
+  assert.equal(zoomed.w, rect.w / 1.25);
+  assert.equal(zoomed.h, rect.h / 1.25);
+  const point = sourcePoint(rect);
+  sourcePoint(zoomed).forEach((value, i) => assert.ok(Math.abs(value - point[i]) < 1e-9));
 });
 
 test("split preview fills the background only when the source is too small to expand", () => {

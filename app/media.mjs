@@ -189,6 +189,44 @@ export function zoomCropRect(rect, factor, anchor = { x: 0.5, y: 0.5 }) {
   return moveCropRect({ ...rect, w, h }, (rect.w - w) * anchor.x, (rect.h - h) * anchor.y);
 }
 
+function placeSplitCrop(rect, sourceWidth, sourceHeight, [x, y, w, h], left, top) {
+  const place = (current, size, length, fittedSize, fittedStart, requested) => {
+    const limit = length - fittedSize;
+    const start = clamp(requested, 0, limit);
+    if (start === fittedStart || !limit) return current;
+    const center = (start + (fittedSize - size * length) / 2) / length;
+    if (start === 0) return Math.min(current, center);
+    if (start === limit) return Math.max(current, center);
+    return center;
+  };
+  return {
+    ...rect,
+    x: place(rect.x, rect.w, sourceWidth, w, x, left),
+    y: place(rect.y, rect.h, sourceHeight, h, y, top),
+  };
+}
+
+export function panSplitCrop(pane, sourceWidth, sourceHeight, rect, dx, dy) {
+  const { source, destination: [, , width, height] } = fitSplitCrop(pane, sourceWidth, sourceHeight, rect);
+  const [x, y, w, h] = source;
+  return placeSplitCrop(rect, sourceWidth, sourceHeight, source, x - dx * w / width, y - dy * h / height);
+}
+
+export function zoomSplitCrop(pane, sourceWidth, sourceHeight, rect, factor, anchor) {
+  const next = zoomCropRect(rect, factor);
+  if (next.w === rect.w && next.h === rect.h) return rect;
+  const before = fitSplitCrop(pane, sourceWidth, sourceHeight, rect);
+  const after = fitSplitCrop(pane, sourceWidth, sourceHeight, next);
+  const position = ({ source: [x, y, w, h], destination: [left, top, width, height] }) => [
+    x + clamp((anchor.x - left) / width, 0, 1) * w,
+    y + clamp((anchor.y + pane.top - top) / height, 0, 1) * h,
+  ];
+  const [fromX, fromY] = position(before);
+  const [toX, toY] = position(after);
+  return placeSplitCrop(next, sourceWidth, sourceHeight, after.source,
+    after.source[0] + fromX - toX, after.source[1] + fromY - toY);
+}
+
 export function splitFrame(canvas, sourceWidth, sourceHeight, { facecam, gameplay }) {
   const panes = splitPanes(canvas);
   return [[panes.facecam, facecam], [panes.gameplay, gameplay]].map(([pane, region]) => region.rect

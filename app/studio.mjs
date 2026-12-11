@@ -3,8 +3,8 @@ import { analyzeLayout, measureMotion, openFrameSampler } from "./frames.mjs";
 import { momentScore, rankMoments, visualFeatures } from "./moments.mjs";
 import { autoFraming, describeCorner } from "./vision.mjs";
 import {
-  cornerZoom, defaultCaptionPosition, dragCaptionPosition, drawFrame, moveCropRect, panRegion,
-  resizeCropRect, resolveVideoDuration, singleRegion, splitPanes, splitRegionRect, zoomCropRect, zoomRegion,
+  cornerZoom, defaultCaptionPosition, dragCaptionPosition, drawFrame, moveCropRect, panRegion, panSplitCrop,
+  resizeCropRect, resolveVideoDuration, singleRegion, splitPanes, splitRegionRect, zoomCropRect, zoomRegion, zoomSplitCrop,
 } from "./media.mjs";
 import { canExport, exportClip } from "./export.mjs";
 import { canScanInMemory, scanAudio } from "./scan.mjs";
@@ -1432,14 +1432,14 @@ function setRegion(region, next) {
 function zoomTarget({ region, pane }, initial, factor, anchor = { x: pane.width / 2, y: pane.height / 2 }) {
   const next = region === "single"
     ? zoomRegion(pane, video.videoWidth, video.videoHeight, initial, initial.zoom * factor, 400, anchor)
-    : zoomCropRect(initial, factor, { x: anchor.x / pane.width, y: anchor.y / pane.height });
+    : zoomSplitCrop(pane, video.videoWidth, video.videoHeight, initial, factor, anchor);
   setRegion(region, next);
 }
 
 function panTarget({ region, pane }, initial, dx, dy) {
   setRegion(region, region === "single"
     ? panRegion(pane, video.videoWidth, video.videoHeight, initial, dx, dy)
-    : moveCropRect(initial, -dx * initial.w / pane.width, -dy * initial.h / pane.height));
+    : panSplitCrop(pane, video.videoWidth, video.videoHeight, initial, dx, dy));
 }
 
 function wheelZoomFactor(event) {
