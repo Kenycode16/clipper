@@ -126,23 +126,122 @@ export function splitPanes({ width, height }) {
   };
 }
 
+const minCropSize = 0.01;
+export const paneBackground = "#121a0e";
+
+function splitSourceRect(pane, sourceWidth, sourceHeight, region) {
+  if (region.rect) {
+    const { x, y, w, h } = region.rect;
+    return [x * sourceWidth, y * sourceHeight, w * sourceWidth, h * sourceHeight];
+  }
+  const scale = Math.max(pane.width / sourceWidth, pane.height / sourceHeight) * region.zoom / 100;
+  const w = Math.min(sourceWidth, pane.width / scale);
+  const h = Math.min(sourceHeight, pane.height / scale);
+  return [(sourceWidth - w) * region.x / 100, (sourceHeight - h) * region.y / 100, w, h];
+}
+
+export function fitSplitCrop(pane, sourceWidth, sourceHeight, rect) {
+  const [x, y, boxWidth, boxHeight] = splitSourceRect(pane, sourceWidth, sourceHeight, { rect });
+  const aspect = pane.width / pane.height;
+  const w = Math.min(sourceWidth, Math.max(boxWidth, boxHeight * aspect));
+  const h = Math.min(sourceHeight, Math.max(boxHeight, boxWidth / aspect));
+  const left = clamp(x + (boxWidth - w) / 2, 0, sourceWidth - w);
+  const top = clamp(y + (boxHeight - h) / 2, 0, sourceHeight - h);
+  const scale = Math.min(pane.width / w, pane.height / h);
+  const drawWidth = Math.max(1, Math.round(w * scale));
+  const drawHeight = Math.max(1, Math.round(h * scale));
+  return {
+    source: [left, top, w, h],
+    destination: [
+      Math.floor((pane.width - drawWidth) / 2),
+      pane.top + Math.floor((pane.height - drawHeight) / 2),
+      drawWidth, drawHeight,
+    ],
+    ...(drawWidth !== pane.width || drawHeight !== pane.height
+      ? { background: [0, pane.top, pane.width, pane.height] } : {}),
+  };
+}
+
+export function splitRegionRect(pane, sourceWidth, sourceHeight, region) {
+  if (region.rect) return region.rect;
+  const [x, y, w, h] = splitSourceRect(pane, sourceWidth, sourceHeight, region);
+  return { x: x / sourceWidth, y: y / sourceHeight, w: w / sourceWidth, h: h / sourceHeight };
+}
+
+export function moveCropRect(rect, dx, dy) {
+  return { ...rect, x: clamp(rect.x + dx, 0, 1 - rect.w), y: clamp(rect.y + dy, 0, 1 - rect.h) };
+}
+
+export function resizeCropRect(rect, handle, dx, dy) {
+  const right = rect.x + rect.w;
+  const bottom = rect.y + rect.h;
+  const x = handle.includes("w") && dx ? clamp(rect.x + dx, 0, right - Math.min(minCropSize, rect.w)) : rect.x;
+  const y = handle.includes("n") && dy ? clamp(rect.y + dy, 0, bottom - Math.min(minCropSize, rect.h)) : rect.y;
+  const w = handle.includes("e") && dx ? clamp(rect.w + dx, Math.min(minCropSize, rect.w), 1 - rect.x) : x === rect.x ? rect.w : right - x;
+  const h = handle.includes("s") && dy ? clamp(rect.h + dy, Math.min(minCropSize, rect.h), 1 - rect.y) : y === rect.y ? rect.h : bottom - y;
+  return { x, y, w, h };
+}
+
+export function zoomCropRect(rect, factor, anchor = { x: 0.5, y: 0.5 }) {
+  const scale = clamp(1 / factor, Math.min(1, minCropSize / Math.min(rect.w, rect.h)), 1 / Math.max(rect.w, rect.h));
+  const w = rect.w * scale;
+  const h = rect.h * scale;
+  return moveCropRect({ ...rect, w, h }, (rect.w - w) * anchor.x, (rect.h - h) * anchor.y);
+}
+
+function placeSplitCrop(rect, sourceWidth, sourceHeight, [x, y, w, h], left, top) {
+  const place = (current, size, length, fittedSize, fittedStart, requested) => {
+    const limit = length - fittedSize;
+    const start = clamp(requested, 0, limit);
+    if (start === fittedStart || !limit) return current;
+    const center = (start + (fittedSize - size * length) / 2) / length;
+    if (start === 0) return Math.min(current, center);
+    if (start === limit) return Math.max(current, center);
+    return center;
+  };
+  return {
+    ...rect,
+    x: place(rect.x, rect.w, sourceWidth, w, x, left),
+    y: place(rect.y, rect.h, sourceHeight, h, y, top),
+  };
+}
+
+export function panSplitCrop(pane, sourceWidth, sourceHeight, rect, dx, dy) {
+  const { source, destination: [, , width, height] } = fitSplitCrop(pane, sourceWidth, sourceHeight, rect);
+  const [x, y, w, h] = source;
+  return placeSplitCrop(rect, sourceWidth, sourceHeight, source, x - dx * w / width, y - dy * h / height);
+}
+
+export function zoomSplitCrop(pane, sourceWidth, sourceHeight, rect, factor, anchor) {
+  const next = zoomCropRect(rect, factor);
+  if (next.w === rect.w && next.h === rect.h) return rect;
+  const before = fitSplitCrop(pane, sourceWidth, sourceHeight, rect);
+  const after = fitSplitCrop(pane, sourceWidth, sourceHeight, next);
+  const position = ({ source: [x, y, w, h], destination: [left, top, width, height] }) => [
+    x + clamp((anchor.x - left) / width, 0, 1) * w,
+    y + clamp((anchor.y + pane.top - top) / height, 0, 1) * h,
+  ];
+  const [fromX, fromY] = position(before);
+  const [toX, toY] = position(after);
+  return placeSplitCrop(next, sourceWidth, sourceHeight, after.source,
+    after.source[0] + fromX - toX, after.source[1] + fromY - toY);
+}
+
 export function splitFrame(canvas, sourceWidth, sourceHeight, { facecam, gameplay }) {
-  const { width } = canvas;
   const panes = splitPanes(canvas);
-  return [[panes.facecam, facecam], [panes.gameplay, gameplay]].map(([{ top, height: paneHeight }, region]) => {
-    const scale = Math.max(width / sourceWidth, paneHeight / sourceHeight) * region.zoom / 100;
-    const w = Math.min(sourceWidth, width / scale);
-    const h = Math.min(sourceHeight, paneHeight / scale);
-    return {
-      source: [(sourceWidth - w) * region.x / 100, (sourceHeight - h) * region.y / 100, w, h],
-      destination: [0, top, width, paneHeight],
-    };
-  });
+  return [[panes.facecam, facecam], [panes.gameplay, gameplay]].map(([pane, region]) => region.rect
+    ? fitSplitCrop(pane, sourceWidth, sourceHeight, region.rect)
+    : { source: splitSourceRect(pane, sourceWidth, sourceHeight, region), destination: [0, pane.top, pane.width, pane.height] });
 }
 
 export function drawLayout(canvas, sourceWidth, sourceHeight, clip, draw) {
   if (clip.layout === "split") {
-    for (const { source, destination } of splitFrame(canvas, sourceWidth, sourceHeight, clip)) {
+    for (const { source, destination, background } of splitFrame(canvas, sourceWidth, sourceHeight, clip)) {
+      if (background) {
+        const context = canvas.getContext("2d");
+        context.fillStyle = paneBackground;
+        context.fillRect(...background);
+      }
       draw(...source, ...destination);
     }
   } else {

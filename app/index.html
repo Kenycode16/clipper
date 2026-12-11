@@ -222,7 +222,31 @@
         </div>
         <button id="close-framing" class="button primary" type="button">Done · Back to clip</button>
       </header>
-      <div class="framing-workspace">
+      <div id="framing-workspace" class="framing-workspace">
+        <section id="source-crop" class="source-crop" aria-labelledby="source-crop-title" hidden>
+          <h3 id="source-crop-title">Source crop</h3>
+          <div class="source-crop-controls" role="group" aria-label="Crop target">
+            <button id="crop-facecam" class="button small" type="button" aria-pressed="true">Facecam</button>
+            <button id="crop-gameplay" class="button small" type="button" aria-pressed="false">Gameplay</button>
+          </div>
+          <div class="source-crop-pad">
+            <div id="source-crop-view" class="source-crop-view">
+              <canvas id="source-crop-canvas" aria-hidden="true"></canvas>
+              <div id="crop-grid" class="crop-grid" tabindex="0" role="group" aria-describedby="source-crop-hint">
+                <span data-handle="nw" aria-hidden="true"></span><span data-handle="n" aria-hidden="true"></span><span data-handle="ne" aria-hidden="true"></span>
+                <span data-handle="w" aria-hidden="true"></span><span data-handle="e" aria-hidden="true"></span>
+                <span data-handle="sw" aria-hidden="true"></span><span data-handle="s" aria-hidden="true"></span><span data-handle="se" aria-hidden="true"></span>
+              </div>
+            </div>
+          </div>
+          <div class="source-crop-controls">
+            <button id="crop-zoom-out" class="button small" type="button" aria-label="Zoom crop out">−</button>
+            <button id="crop-zoom-in" class="button small" type="button" aria-label="Zoom crop in">+</button>
+            <span id="crop-size"></span>
+          </div>
+          <p id="source-crop-hint" class="feedback">Drag the grid to move it. Drag an edge or corner to resize; scroll or use + and − to zoom. With the grid focused, arrows move it and Shift + arrows resize it.</p>
+          <p class="feedback">The preview can include extra space around your crop to fill the pane without stretching.</p>
+        </section>
         <div class="stage framing-stage">
           <div class="stage-label"><span>LIVE PREVIEW</span><span>9:16</span></div>
           <div id="framing-portrait" class="portrait framing-portrait"></div>
@@ -233,7 +257,7 @@
           <h3 id="framing-help">Arrange your clip</h3>
           <dl>
             <dt>Pan</dt><dd>Drag the video to move it within the frame.</dd>
-            <dt>Zoom</dt><dd>Scroll over the video or drag a corner outward to zoom in, inward to zoom out.</dd>
+            <dt>Zoom</dt><dd>Scroll over either preview pane to zoom. In Single crop, you can also drag a corner.</dd>
             <dt>Move captions</dt><dd>Drag the caption text. Scrub to a spoken line to move auto-captions.</dd>
           </dl>
           <p id="framing-keyboard" class="feedback">With a pane focused: arrow keys move the video, + and − zoom, and Shift + arrows move the visible caption.</p>

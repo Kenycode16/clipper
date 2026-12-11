@@ -1,5 +1,5 @@
 import { preferredAudioTrack } from "./audio-track.mjs";
-import { drawCaption, splitPanes } from "./media.mjs";
+import { drawCaption, fitSplitCrop, paneBackground, splitPanes } from "./media.mjs";
 
 export const width = 1080;
 export const height = 1920;
@@ -12,9 +12,27 @@ export function primaryAudioIndex(streams) {
   return preferredAudioTrack(streams, stream => stream.disposition?.default)?.index ?? null;
 }
 
-function splitFilters(clip, timing) {
+function scaleBeforeCrop(start, size, sourceSize, outputSize) {
+  // Retain two neighboring samples for the bicubic scaler.
+  const from = Math.max(0, Math.floor(start) - 2);
+  const extent = Math.min(sourceSize, Math.ceil(start + size) + 2) - from;
+  const scaled = Math.ceil(extent * outputSize / size);
+  const offset = Math.round((start - from) * scaled / extent);
+  return { from, extent, scaled, offset };
+}
+
+function splitFilters(clip, timing, sourceSize) {
   const { facecam, gameplay } = splitPanes({ width, height });
   const filters = [[facecam, clip.facecam], [gameplay, clip.gameplay]].map(([pane, region], i) => {
+    if (region.rect) {
+      const { width: sourceWidth, height: sourceHeight } = sourceSize;
+      const { source: [x, y, w, h], destination: [left, top, drawWidth, drawHeight], background } =
+        fitSplitCrop(pane, sourceWidth, sourceHeight, region.rect);
+      const horizontal = scaleBeforeCrop(x, w, sourceWidth, drawWidth);
+      const vertical = scaleBeforeCrop(y, h, sourceHeight, drawHeight);
+      const pad = background ? `,pad=${pane.width}:${pane.height}:${left}:${top - pane.top}:color=0x${paneBackground.slice(1)}` : "";
+      return `[src${i}]scale=${sourceWidth}:${sourceHeight},format=yuv444p,crop=${horizontal.extent}:${vertical.extent}:${horizontal.from}:${vertical.from}:exact=1,scale=${horizontal.scaled}:${vertical.scaled},crop=${drawWidth}:${drawHeight}:${horizontal.offset}:${vertical.offset}:exact=1${pad},format=yuv420p,setsar=1[pane${i}]`;
+    }
     const aspect = `${pane.width}/${pane.height}`;
     const zoom = 100 / region.zoom;
     const w = `max(1\\,min(iw\\,ih*(${aspect})/sar)*${zoom})`;
@@ -24,7 +42,7 @@ function splitFilters(clip, timing) {
   return `[0:v:0]${timing},split[src0][src1];${filters.join(";")};[pane0][pane1]vstack[portrait]`;
 }
 
-export function encodeArgs(clip, hasCaption, audioIndex, hasTimedCaptions = false, frameRate = 30) {
+export function encodeArgs(clip, hasCaption, audioIndex, hasTimedCaptions = false, frameRate = 30, sourceSize) {
   const { start, end, crop, layout, single } = clip;
   const hasAudio = audioIndex !== null;
   const position = String(crop / 100);
@@ -36,7 +54,7 @@ export function encodeArgs(clip, hasCaption, audioIndex, hasTimedCaptions = fals
   const timing = `fps=${frameRate},trim=start=${start},setpts=PTS-STARTPTS`;
   const portrait = `${timing},${framing},scale=${width}:${height},setsar=1`;
   const split = layout === "split";
-  const graph = split ? splitFilters(clip, timing) : `[0:v:0]${portrait}[portrait]`;
+  const graph = split ? splitFilters(clip, timing, sourceSize) : `[0:v:0]${portrait}[portrait]`;
   const hasOverlay = hasCaption || hasTimedCaptions;
   return [
     "-copyts", "-start_at_zero", "-ss", String(start), "-noaccurate_seek", "-i", "/input/source",
@@ -92,7 +110,7 @@ export function captionManifest(cues) {
   return `${lines.join("\n")}\n`;
 }
 
-export async function exportClip(file, clip, onProgress, onFallback, frameRate = 30) {
+export async function exportClip(file, clip, onProgress, onFallback, frameRate = 30, sourceSize) {
   const timedCaptions = [];
   for (const { text, ...timing } of captionTimeline(clip)) {
     timedCaptions.push({ ...timing, image: await captionImage(text, clip) });
@@ -109,7 +127,7 @@ export async function exportClip(file, clip, onProgress, onFallback, frameRate =
         else onProgress(data.progress);
       };
       worker.onerror = event => reject(new Error(event.message || "Could not start the export worker."));
-      worker.postMessage({ file, clip, caption, timedCaptions, frameRate });
+      worker.postMessage({ file, clip, caption, timedCaptions, frameRate, sourceSize });
     });
     return new Blob([bytes], { type: "video/mp4" });
   } finally {
