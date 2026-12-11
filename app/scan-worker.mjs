@@ -3,7 +3,7 @@ import { AAC_PACKET_FRAMES, isContinuousAacClock, segmentBounds, segmentFrames }
 
 async function scanTrack(file, duration, range) {
   const { ALL_FORMATS, AudioSampleSink, BlobSource, EncodedPacketSink, Input, MP4 } =
-    await import("./vendor/mediabunny.min.mjs");
+    await import("./vendor/mediabunny/mediabunny.min.mjs");
   const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
   try {
     const track = await input.getPrimaryAudioTrack();
