@@ -1,5 +1,5 @@
-export const layoutChoices = ["auto", "single", "split"];
-export const defaultSetup = Object.freeze({ layout: "auto", language: "auto" });
+const layoutChoices = ["auto", "single", "split"];
+const defaultSetup = Object.freeze({ layout: "auto", language: "auto" });
 
 export function normalizeSetup(value) {
   const layout = layoutChoices.includes(value?.layout) ? value.layout : defaultSetup.layout;
