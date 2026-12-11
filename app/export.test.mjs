@@ -40,7 +40,7 @@ test("exports a trimmed vertical H.264/AAC MP4 with faststart", () => {
   assert.match(option(args, "-vf"), /if\(gt\(dar\\,9\/16\)\\,\(iw-ow\)\*0\.75/);
   assert.match(option(args, "-vf"), /if\(lt\(dar\\,9\/16\)\\,\(ih-oh\)\*0\.75/);
   assert.match(option(args, "-vf"), /^fps=30,trim=start=2\.5,setpts=PTS-STARTPTS,/);
-  assert.match(option(encodeArgs(clip, false, 1, undefined, false, 60), "-vf"), /^fps=60,trim=start=2\.5,/);
+  assert.match(option(encodeArgs(clip, false, 1, false, 60), "-vf"), /^fps=60,trim=start=2\.5,/);
   assert.match(option(args, "-vf"), /scale=1080:1920,setsar=1$/);
   assert.equal(option(args, "-af"), "atrim=start=2.5,asetpts=PTS-2.5/TB,apad");
   assert.deepEqual(mappings(args), ["0:v:0", "0:1"]);
@@ -134,14 +134,13 @@ test("compatibility export stacks the facecam over gameplay before adding captio
     facecam: { zoom: 200, x: 100, y: 0 },
     gameplay: { zoom: 100, x: 0, y: 100 },
   };
-  const sourceSize = { width: 1280, height: 720 };
-  const captioned = encodeArgs(split, true, 1, sourceSize);
+  const captioned = encodeArgs(split, true, 1);
   const graph = option(captioned, "-filter_complex");
-  assert.match(graph, /crop=max\(1\\,iw\*0\.474609375\):max\(1\\,ih\*0\.5\):iw\*0\.525390625:ih\*0:exact=1,scale=1080:640/);
-  assert.match(graph, /crop=max\(1\\,iw\*0\.474609375\):max\(1\\,ih\*1\):iw\*0:ih\*0:exact=1,scale=1080:1280/);
+  assert.ok(graph.includes(String.raw`[src0]crop=max(1\,min(iw\,ih*(1080/640)/sar)*0.5):max(1\,min(ih\,iw*sar/(1080/640))*0.5):(iw-ow)*1:(ih-oh)*0:exact=1,scale=1080:640,setsar=1[pane0]`));
+  assert.ok(graph.includes(String.raw`[src1]crop=max(1\,min(iw\,ih*(1080/1280)/sar)*1):max(1\,min(ih\,iw*sar/(1080/1280))*1):(iw-ow)*0:(ih-oh)*1:exact=1,scale=1080:1280,setsar=1[pane1]`));
   assert.ok(graph.endsWith("[pane0][pane1]vstack[portrait];[portrait][1:v:0]overlay[v]"));
   assert.deepEqual(mappings(captioned), ["[v]", "0:1"]);
-  assert.deepEqual(mappings(encodeArgs(split, false, null, sourceSize)), ["[portrait]", "1:a:0"]);
+  assert.deepEqual(mappings(encodeArgs(split, false, null)), ["[portrait]", "1:a:0"]);
 });
 
 test("compatibility export rounds a tight edited crop only after scaling the surrounding pixels", () => {
@@ -151,7 +150,7 @@ test("compatibility export rounds a tight edited crop only after scaling the sur
     facecam: { rect: { x: 100.49 / 960, y: 10 / 540, w: 0.01, h: 10 / 540 } },
     gameplay: { rect: { x: 0, y: 0.5, w: 0.25, h: 0.5 } },
   };
-  const graph = option(encodeArgs(split, false, null, { width: 960, height: 540 }), "-filter_complex");
+  const graph = option(encodeArgs(split, false, null, false, 30, { width: 960, height: 540 }), "-filter_complex");
   assert.ok(graph.includes("[src0]scale=960:540,format=yuv444p,crop=15:14:98:8:exact=1,scale=1688:896,crop=1080:640:280:128:exact=1"));
   assert.ok(graph.includes("[src1]scale=960:540,format=yuv444p,crop=242:272:0:268:exact=1,scale=1089:1290,crop=1080:1280:0:9:exact=1"));
 });
@@ -173,7 +172,7 @@ test("compatibility export overlays one caption track with clip-relative timings
     "file '1.png'", "option framerate 1000", "duration 2.875",
     "file 'blank.png'", "option framerate 1000", "",
   ].join("\n"));
-  const args = encodeArgs(clip, false, null, undefined, true);
+  const args = encodeArgs(clip, false, null, true);
   assert.ok(args.includes("/captions/timeline.ffconcat"));
   assert.match(option(args, "-filter_complex"), /\[portrait\]\[1:v:0\]overlay\[v\]/);
   assert.deepEqual(mappings(args), ["[v]", "2:a:0"]);

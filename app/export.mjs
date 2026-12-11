@@ -1,5 +1,5 @@
 import { preferredAudioTrack } from "./audio-track.mjs";
-import { drawCaption, splitFrame } from "./media.mjs";
+import { drawCaption, splitPanes } from "./media.mjs";
 
 export const width = 1080;
 export const height = 1920;
@@ -21,21 +21,26 @@ function scaleBeforeCrop(start, size, sourceSize, outputSize) {
   return { from, extent, scaled, offset };
 }
 
-function splitFilters(clip, { width: sourceWidth, height: sourceHeight }, timing) {
-  const panes = splitFrame({ width, height }, sourceWidth, sourceHeight, clip);
-  const filters = panes.map(({ source: [x, y, w, h], destination: [, , outputWidth, outputHeight] }, i) => {
-    const region = i === 0 ? clip.facecam : clip.gameplay;
-    if (!region.rect) {
-      return `[src${i}]crop=max(1\\,iw*${w / sourceWidth}):max(1\\,ih*${h / sourceHeight}):iw*${x / sourceWidth}:ih*${y / sourceHeight}:exact=1,scale=${outputWidth}:${outputHeight},setsar=1[pane${i}]`;
+function splitFilters(clip, timing, sourceSize) {
+  const { facecam, gameplay } = splitPanes({ width, height });
+  const filters = [[facecam, clip.facecam], [gameplay, clip.gameplay]].map(([pane, region], i) => {
+    if (region.rect) {
+      const { width: sourceWidth, height: sourceHeight } = sourceSize;
+      const { x, y, w, h } = region.rect;
+      const horizontal = scaleBeforeCrop(x * sourceWidth, w * sourceWidth, sourceWidth, pane.width);
+      const vertical = scaleBeforeCrop(y * sourceHeight, h * sourceHeight, sourceHeight, pane.height);
+      return `[src${i}]scale=${sourceWidth}:${sourceHeight},format=yuv444p,crop=${horizontal.extent}:${vertical.extent}:${horizontal.from}:${vertical.from}:exact=1,scale=${horizontal.scaled}:${vertical.scaled},crop=${pane.width}:${pane.height}:${horizontal.offset}:${vertical.offset}:exact=1,format=yuv420p,setsar=1[pane${i}]`;
     }
-    const horizontal = scaleBeforeCrop(x, w, sourceWidth, outputWidth);
-    const vertical = scaleBeforeCrop(y, h, sourceHeight, outputHeight);
-    return `[src${i}]scale=${sourceWidth}:${sourceHeight},format=yuv444p,crop=${horizontal.extent}:${vertical.extent}:${horizontal.from}:${vertical.from}:exact=1,scale=${horizontal.scaled}:${vertical.scaled},crop=${outputWidth}:${outputHeight}:${horizontal.offset}:${vertical.offset}:exact=1,format=yuv420p,setsar=1[pane${i}]`;
+    const aspect = `${pane.width}/${pane.height}`;
+    const zoom = 100 / region.zoom;
+    const w = `max(1\\,min(iw\\,ih*(${aspect})/sar)*${zoom})`;
+    const h = `max(1\\,min(ih\\,iw*sar/(${aspect}))*${zoom})`;
+    return `[src${i}]crop=${w}:${h}:(iw-ow)*${region.x / 100}:(ih-oh)*${region.y / 100}:exact=1,scale=${pane.width}:${pane.height},setsar=1[pane${i}]`;
   });
   return `[0:v:0]${timing},split[src0][src1];${filters.join(";")};[pane0][pane1]vstack[portrait]`;
 }
 
-export function encodeArgs(clip, hasCaption, audioIndex, sourceSize, hasTimedCaptions = false, frameRate = 30) {
+export function encodeArgs(clip, hasCaption, audioIndex, hasTimedCaptions = false, frameRate = 30, sourceSize) {
   const { start, end, crop, layout, single } = clip;
   const hasAudio = audioIndex !== null;
   const position = String(crop / 100);
@@ -47,7 +52,7 @@ export function encodeArgs(clip, hasCaption, audioIndex, sourceSize, hasTimedCap
   const timing = `fps=${frameRate},trim=start=${start},setpts=PTS-STARTPTS`;
   const portrait = `${timing},${framing},scale=${width}:${height},setsar=1`;
   const split = layout === "split";
-  const graph = split ? splitFilters(clip, sourceSize, timing) : `[0:v:0]${portrait}[portrait]`;
+  const graph = split ? splitFilters(clip, timing, sourceSize) : `[0:v:0]${portrait}[portrait]`;
   const hasOverlay = hasCaption || hasTimedCaptions;
   return [
     "-copyts", "-start_at_zero", "-ss", String(start), "-noaccurate_seek", "-i", "/input/source",
@@ -103,7 +108,7 @@ export function captionManifest(cues) {
   return `${lines.join("\n")}\n`;
 }
 
-export async function exportClip(file, clip, sourceSize, onProgress, onFallback, frameRate = 30) {
+export async function exportClip(file, clip, onProgress, onFallback, frameRate = 30, sourceSize) {
   const timedCaptions = [];
   for (const { text, ...timing } of captionTimeline(clip)) {
     timedCaptions.push({ ...timing, image: await captionImage(text, clip) });
@@ -120,7 +125,7 @@ export async function exportClip(file, clip, sourceSize, onProgress, onFallback,
         else onProgress(data.progress);
       };
       worker.onerror = event => reject(new Error(event.message || "Could not start the export worker."));
-      worker.postMessage({ file, clip, caption, timedCaptions, sourceSize, frameRate });
+      worker.postMessage({ file, clip, caption, timedCaptions, frameRate, sourceSize });
     });
     return new Blob([bytes], { type: "video/mp4" });
   } finally {

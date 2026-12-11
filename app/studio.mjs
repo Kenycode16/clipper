@@ -1634,7 +1634,7 @@ $("export").addEventListener("click", async () => {
         throw error;
       }
     }
-    const blob = await exportClip(source, clip, sourceSize, progress => {
+    const blob = await exportClip(source, clip, progress => {
       const percent = Math.floor(progress * 100);
       if (percent === previousPercent) return;
       previousPercent = percent;
@@ -1642,7 +1642,7 @@ $("export").addEventListener("click", async () => {
     }, () => {
       previousPercent = -1;
       $("export-status").textContent = "Loading the compatibility encoder for this recording…";
-    }, frameRate);
+    }, frameRate, sourceSize);
     const name = selected.title.trim().replace(/[<>:"/\\|?*]/g, "_") || "clip";
     downloadUrl = URL.createObjectURL(blob);
     $("download").href = downloadUrl;
