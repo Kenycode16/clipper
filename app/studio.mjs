@@ -1271,10 +1271,16 @@ function saveSetup(next) {
 $("setup-layout").value = setup.layout;
 $("setup-layout").addEventListener("change", event => {
   saveSetup({ layout: event.target.value });
+  let reframed = 0;
   for (const clip of clips) {
     if (clip.edited) continue;
     for (const key of ["single", "facecam", "gameplay"]) delete clip[key];
     Object.assign(clip, newClipFraming());
+    reframed++;
+  }
+  if (reframed) {
+    const label = event.target.selectedOptions[0].textContent;
+    $("scan-status").textContent = `${reframed} unedited clip${reframed === 1 ? "" : "s"} now use${reframed === 1 ? "s" : ""} the ${label} layout. Edited clips keep their framing.`;
   }
   if (selected && !selected.edited) {
     clearDownload(true);
