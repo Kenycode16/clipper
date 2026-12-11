@@ -1504,7 +1504,6 @@ $("export").addEventListener("click", async () => {
   let fetchError = null;
   try {
     let source = file, clip = selected, frameRate = 30;
-    let sourceSize = { width: video.videoWidth, height: video.videoHeight };
     if (sourceVod?.hls) {
       try {
         if (!authToken || authApi !== sourceVod.api) {
@@ -1519,7 +1518,6 @@ $("export").addEventListener("click", async () => {
         });
         source = fetched.file;
         clip = windowClip(selected, fetched.offset);
-        sourceSize = { width: fetched.width, height: fetched.height };
         frameRate = exportFrameRate(fetched.fps);
         $("export-status").textContent = `Encoding your clip from the native ${fetched.height}p${frameRate} source… Keep this tab visible.`;
       } catch (error) {
@@ -1528,7 +1526,7 @@ $("export").addEventListener("click", async () => {
         throw error;
       }
     }
-    const blob = await exportClip(source, clip, sourceSize, progress => {
+    const blob = await exportClip(source, clip, progress => {
       const percent = Math.floor(progress * 100);
       if (percent === previousPercent) return;
       previousPercent = percent;
