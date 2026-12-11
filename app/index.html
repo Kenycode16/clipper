@@ -126,6 +126,14 @@
             <p id="vod-library-status" class="feedback" role="status"></p>
             <p id="auto-vod-status" class="feedback" role="status"></p>
           </section>
+          <fieldset id="highlight-setup" class="highlight-setup">
+            <legend>HIGHLIGHT SETUP</legend>
+            <div class="setup-row">
+              <label for="setup-layout">OUTPUT LAYOUT<select id="setup-layout" aria-describedby="setup-help"><option value="auto">Auto (detect facecam)</option><option value="single">Full-screen crop</option><option value="split">Facecam + gameplay</option></select></label>
+              <label for="setup-language">CAPTION LANGUAGE<select id="setup-language" aria-describedby="setup-help"><option value="auto">Auto-detect language</option></select></label>
+            </div>
+            <p id="setup-help" class="feedback">New clips use this vertical layout and caption language. You can still change both for each clip.</p>
+          </fieldset>
           <div class="scan-row">
             <label for="length">TARGET LENGTH<select id="length"><option value="15">15 seconds</option><option value="30" selected>30 seconds</option><option value="60">60 seconds</option></select></label>
             <button type="button" id="scan" class="button primary" disabled><span aria-hidden="true">✦</span> Find highlights</button>

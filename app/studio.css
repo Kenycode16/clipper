@@ -96,6 +96,10 @@ h2 { font: 700 24px/1 'Barlow Condensed', Impact, sans-serif; letter-spacing: .0
 .vod-list [data-vod-status="done"] { color: var(--accent); }
 .scan-row { display: grid; grid-template-columns: .8fr 1.25fr; align-items: end; gap: 11px; margin-top: 19px; }
 label { display: block; color: #b1bba8; font-size: 9px; font-weight: 500; letter-spacing: .08em; }
+.highlight-setup { border: 0; padding: 0; margin: 19px 0 0; min-width: 0; }
+.highlight-setup legend { padding: 0; color: #b1bba8; font-size: 9px; font-weight: 700; letter-spacing: .08em; }
+.setup-row { display: grid; grid-template-columns: 1fr 1fr; align-items: end; gap: 11px; margin-top: 9px; }
+.highlight-setup .feedback { margin-bottom: 0; }
 #speech-hooks-option { display: flex; align-items: baseline; gap: 6px; }
 #speech-hooks { margin: 0; accent-color: var(--accent); }
 button, input, select, textarea { font: inherit; }
