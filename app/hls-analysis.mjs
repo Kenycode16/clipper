@@ -81,7 +81,7 @@ export async function scanHlsAudio(source, windows, onProgress, signal, loadMedi
         opened = undefined;
         lastError = error;
       }
-      onProgress?.(Math.round((index + 1) * 100 / windows.length));
+      if (levels.length) onProgress?.(Math.round((index + 1) * 100 / windows.length));
       signal?.throwIfAborted();
     }
   } finally {

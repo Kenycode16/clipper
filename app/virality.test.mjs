@@ -90,6 +90,7 @@ test("uses authenticated, bounded requests and rejects invalid spike values", as
 test("tries the dedicated rendition first, falls back on failure, and leaves frame sampling on preview", async () => {
   const signal = new AbortController().signal;
   const calls = [];
+  const progress = [];
   const playlistUrl = "https://cdn.example/preview.m3u8";
   const scanPlaylistUrl = "https://cdn.example/audio.m3u8";
   const source = { playlistUrl, scanPlaylistUrl, fetcher: async url => {
@@ -97,8 +98,9 @@ test("tries the dedicated rendition first, falls back on failure, and leaves fra
     return new Response(null, { status: 404 });
   } };
 
-  const result = await sampleStreamHighlights(source, 20, 20, async () => null, undefined, signal);
+  const result = await sampleStreamHighlights(source, 20, 20, async () => null, (...update) => progress.push(update), signal);
   assert.deepEqual(calls, [scanPlaylistUrl, playlistUrl]);
+  assert.deepEqual(progress, [[0], [0, true]]);
   assert.ok(result.audioError);
   assert.deepEqual(result.levels, []);
 
@@ -123,6 +125,7 @@ test("reads only preview audio when there is no separate rendition", async () =>
 test("does not start a preview fallback after an audio scan is canceled", async () => {
   const controller = new AbortController();
   const calls = [];
+  const progress = [];
   const scanPlaylistUrl = "https://cdn.example/audio.m3u8";
   const source = { playlistUrl: "https://cdn.example/preview.m3u8", scanPlaylistUrl, fetcher: async url => {
     calls.push(String(url));
@@ -130,6 +133,51 @@ test("does not start a preview fallback after an audio scan is canceled", async 
     return new Response(null, { status: 404 });
   } };
 
-  await assert.rejects(sampleStreamHighlights(source, 20, 20, async () => null, undefined, controller.signal), { name: "AbortError" });
+  await assert.rejects(sampleStreamHighlights(source, 20, 20, async () => null, (...update) => progress.push(update), controller.signal), { name: "AbortError" });
   assert.deepEqual(calls, [scanPlaylistUrl]);
+  assert.deepEqual(progress, [[0]]);
 });
+
+for (const scenario of ["404", "undecodable", "empty", "decodable"]) {
+  test(`reports highlight scan progress with a ${scenario} dedicated rendition`, async () => {
+    const source = { playlistUrl: "https://cdn.example/preview.m3u8", scanPlaylistUrl: "https://cdn.example/audio.m3u8" };
+    const progress = [];
+    const urls = [];
+    const result = await sampleStreamHighlights(source, 200, 20, async () => null, (...update) => progress.push(update),
+      new AbortController().signal, async () => ({
+        UrlSource: class {
+          constructor(url) { this.url = url; }
+        },
+        Input: class {
+          constructor({ source }) { this.url = source.url; urls.push(this.url); }
+          async getPrimaryAudioTrack() {
+            const dedicated = this.url === source.scanPlaylistUrl;
+            if (dedicated && scenario === "404") throw new Error("404 Not Found");
+            return { empty: dedicated && scenario === "empty", canDecode: async () => !dedicated || scenario !== "undecodable" };
+          }
+          dispose() {}
+        },
+        AudioSampleSink: class {
+          constructor(track) { this.track = track; }
+          async *samples(timestamp) {
+            if (!this.track.empty) yield {
+              timestamp, numberOfFrames: 2, numberOfChannels: 1, sampleRate: 4,
+              copyTo(buffer) { buffer.fill(0.5); },
+              close() {},
+            };
+          }
+        },
+      }));
+
+    assert.equal(result.audioError, undefined);
+    assert.equal(result.levels.length, 4);
+    if (scenario === "decodable") {
+      assert.deepEqual(urls, [source.scanPlaylistUrl]);
+      assert.deepEqual(progress, [[0], [25], [50], [75], [100]]);
+    } else {
+      assert.equal(urls[0], source.scanPlaylistUrl);
+      assert.equal(urls.at(-1), source.playlistUrl);
+      assert.deepEqual(progress, [[0], [0, true], [25, true], [50, true], [75, true], [100, true]]);
+    }
+  });
+}

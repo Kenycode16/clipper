@@ -20,20 +20,30 @@ export function replayAnchors(moments, duration) {
   return anchors;
 }
 
-export async function sampleStreamHighlights(source, duration, length, getReplay, onProgress, signal) {
+export async function sampleStreamHighlights(source, duration, length, getReplay, onProgress, signal, loadMedia) {
   const { hlsAudioWindows, scanHlsAudio } = await import("./hls-analysis.mjs");
   const replay = await getReplay(replayAnchors([], duration));
   const windows = hlsAudioWindows(replay?.spikes ?? [], duration);
   let levels = [];
   let audioError;
   try {
-    if (source.scanPlaylistUrl && source.scanPlaylistUrl !== source.playlistUrl) {
-      levels = await scanHlsAudio({ ...source, playlistUrl: source.scanPlaylistUrl }, windows, onProgress, signal).catch(() => {
+    signal.throwIfAborted();
+    if (windows.length) {
+      onProgress?.(0);
+      const hasScanRendition = source.scanPlaylistUrl && source.scanPlaylistUrl !== source.playlistUrl;
+      if (hasScanRendition) {
+        levels = await scanHlsAudio({ ...source, playlistUrl: source.scanPlaylistUrl }, windows, onProgress, signal, loadMedia).catch(() => {
+          signal.throwIfAborted();
+          return [];
+        });
+      }
+      if (!levels.length) {
         signal.throwIfAborted();
-        return [];
-      });
+        const previewProgress = hasScanRendition ? percent => onProgress?.(percent, true) : onProgress;
+        if (hasScanRendition) previewProgress(0);
+        levels = await scanHlsAudio(source, windows, previewProgress, signal, loadMedia);
+      }
     }
-    if (!levels.length) levels = await scanHlsAudio(source, windows, onProgress, signal);
   } catch (error) {
     signal.throwIfAborted();
     audioError = error;

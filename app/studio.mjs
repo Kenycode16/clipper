@@ -977,8 +977,10 @@ $("scan").addEventListener("click", async () => {
     };
     if (stream) {
       ({ replay, levels: scanLevels, audioError, candidates } = await sampleStreamHighlights(
-        stream, duration, length, getReplay, percent => {
-          $("scan-status").textContent = `Reading short audio windows… ${percent}%`;
+        stream, duration, length, getReplay, (percent, usingPreviewFallback) => {
+          $("scan-status").textContent = usingPreviewFallback
+            ? `Reading audio from the preview stream instead… ${percent}%`
+            : `Reading short audio windows… ${percent}%`;
         }, signal,
       ));
     } else {
