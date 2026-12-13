@@ -148,8 +148,10 @@ class HostedWhisperASR:
             if len(raw) > MAX_TRANSCRIPT_BYTES:
                 raise ValueError
             result = json.loads(raw)
-            segments = result["segments"]
+            segments = result.get("segments")
             detected_language = result["language"]
+            if segments is None and isinstance(result.get("text"), str) and not result["text"].strip():
+                segments = []
             if not isinstance(segments, list) or not isinstance(detected_language, str):
                 raise ValueError
             return [SimpleNamespace(start=float(segment["start"]), end=float(segment["end"]),

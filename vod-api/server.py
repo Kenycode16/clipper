@@ -1,6 +1,7 @@
 import http.client
 import ipaddress
 import logging
+import math
 import os
 import re
 import time
@@ -259,6 +260,7 @@ def create_app(
         VOD_PROXY_RATE_LIMIT=int(os.environ.get("VOD_PROXY_RATE_LIMIT", 1800)),
         VOD_USER_DAILY_VODS=int(os.environ.get("VOD_USER_DAILY_VODS", 5)),
         VOD_USER_DAILY_BYTES=int(os.environ.get("VOD_USER_DAILY_BYTES", 2 * GIB)),
+        VOD_USER_DAILY_SPEECH_SECONDS=int(os.environ.get("VOD_USER_DAILY_SPEECH_SECONDS", 30 * 60)),
         VOD_CLIP_MAX_BYTES=int(os.environ.get("VOD_CLIP_MAX_BYTES", 4 * GIB)),
         VOD_CLIP_TIMEOUT=int(os.environ.get("VOD_CLIP_TIMEOUT", 15 * 60)),
         VOD_CLIP_RATE_LIMIT=int(os.environ.get("VOD_CLIP_RATE_LIMIT", 30)),
@@ -438,6 +440,13 @@ def create_app(
         if not speech_slot.acquire(blocking=False):
             return {"error": "The caption server is busy. Try again in a moment."}, 429
         try:
+            if isinstance(speech, HostedWhisperASR):
+                seconds = math.ceil(duration)
+                limit = app.config["VOD_USER_DAILY_SPEECH_SECONDS"]
+                if store.speech_seconds_used(g.user["id"], app.config["VOD_USAGE_WINDOW"]) + seconds > limit:
+                    return {"error": f"You’ve reached your daily speech transcription limit "
+                                     f"({limit / 60:g} minutes of audio). Try again later."}, 429
+                store.add_speech_seconds(g.user["id"], seconds)
             try:
                 segments, language = speech.transcribe(pcm, *model_settings(code, app.config))
                 return {"segments": timed_segments(segments, duration), "language": language}

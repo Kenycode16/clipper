@@ -17,11 +17,11 @@ from server import create_app
 from transcription import LANGUAGES, MAX_TRANSCRIPT_BYTES, MAX_WAV_BYTES, model_settings
 
 
-def wav():
+def wav(seconds=1):
     stream = io.BytesIO()
     with wave.open(stream, "wb") as audio:
         audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-        audio.writeframes(bytes(32000))
+        audio.writeframes(bytes(32000 * seconds))
     return stream.getvalue()
 
 
@@ -104,7 +104,7 @@ class TranscriptionTests(unittest.TestCase):
 
 
 class HostedTranscriptionTests(unittest.TestCase):
-    def signed_in_client(self, groq="", openai=""):
+    def signed_in_client(self, groq="", openai="", clock=None, **config):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         with patch.dict(os.environ, {"GROQ_API_KEY": groq, "OPENAI_API_KEY": openai}):
@@ -112,11 +112,49 @@ class HostedTranscriptionTests(unittest.TestCase):
                 "TESTING": True,
                 "VOD_WORK_DIR": work.name,
                 "CLIPPER_ASR_MODEL_AR_TN": "/unused/local/model",
-            })
+                **config,
+            }, **({"clock": clock} if clock else {}))
         store = app.extensions["account_store"]
         user = store.upsert_oauth_user("google", "sub", "Alice", "alice@example.com")
         token, _ = store.create_session(user["id"])
         return app.test_client(), {"Authorization": f"Bearer {token}"}
+
+    def test_hosted_empty_transcripts_return_no_cues(self):
+        client, headers = self.signed_in_client("groq-test")
+        for body in ({"language": "english", "duration": 1, "text": ""},
+                     {"language": "english", "duration": 1, "text": "  ", "segments": None},
+                     {"language": "english", "duration": 1, "text": "", "segments": []}):
+            with self.subTest(body=body), patch("transcription._HOSTED_OPENER.open",
+                                                return_value=io.BytesIO(json.dumps(body).encode())):
+                response = client.post("/v1/transcribe", data=wav(), content_type="audio/wav", headers=headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json, {"segments": [], "language": "english"})
+
+    def test_hosted_text_without_timing_is_rejected(self):
+        client, headers = self.signed_in_client("groq-test")
+        body = {"language": "english", "duration": 1, "text": "untimed words"}
+        with patch("transcription._HOSTED_OPENER.open", return_value=io.BytesIO(json.dumps(body).encode())), \
+                self.assertLogs("server", level="WARNING"):
+            response = client.post("/v1/transcribe", data=wav(), content_type="audio/wav", headers=headers)
+        self.assertEqual(response.status_code, 503)
+
+    def test_hosted_usage_is_capped_per_user_per_day(self):
+        now = [1_000_000.0]
+        client, headers = self.signed_in_client("groq-test", clock=lambda: now[0], VOD_USER_DAILY_SPEECH_SECONDS=120)
+        empty = json.dumps({"language": "english", "text": ""}).encode()
+        with patch("transcription._HOSTED_OPENER.open", side_effect=lambda *a, **k: io.BytesIO(empty)) as open_upstream:
+            for _ in range(2):
+                self.assertEqual(client.post("/v1/transcribe", data=wav(60), content_type="audio/wav",
+                                             headers=headers).status_code, 200)
+                now[0] += 61
+            response = client.post("/v1/transcribe", data=wav(), content_type="audio/wav", headers=headers)
+            self.assertEqual(response.status_code, 429)
+            self.assertIn("2 minutes", response.json["error"])
+            self.assertEqual(open_upstream.call_count, 2)
+            now[0] += 24 * 60 * 60
+            self.assertEqual(client.post("/v1/transcribe", data=wav(), content_type="audio/wav",
+                                         headers=headers).status_code, 200)
+            self.assertEqual(open_upstream.call_count, 3)
 
     def test_hosted_whisper_providers(self):
         for groq, openai, host, model, code in (
@@ -175,7 +213,7 @@ class HostedTranscriptionTests(unittest.TestCase):
             open_upstream.assert_not_called()
 
     def test_unconfigured_uses_local_whisper_if_installed(self):
-        client, headers = self.signed_in_client()
+        client, headers = self.signed_in_client(VOD_USER_DAILY_SPEECH_SECONDS=0)
         with patch("transcription.find_spec", return_value=True), patch("transcription.WhisperASR.transcribe",
                 return_value=([], "en")) as local_transcribe, patch("transcription._HOSTED_OPENER.open") as open_upstream:
             self.assertTrue(client.get("/v1/transcribe/languages", headers=headers).json["available"])

@@ -235,6 +235,12 @@ class AccountStore:
                     bytes INTEGER NOT NULL,
                     PRIMARY KEY (user_id, minute)
                 );
+                CREATE TABLE IF NOT EXISTS speech_usage (
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    minute INTEGER NOT NULL,
+                    seconds INTEGER NOT NULL,
+                    PRIMARY KEY (user_id, minute)
+                );
                 CREATE INDEX IF NOT EXISTS idx_vod_library_user_filename
                     ON vod_library (user_id, filename);
                 CREATE TABLE IF NOT EXISTS vod_completion (
@@ -499,6 +505,26 @@ class AccountStore:
                 (user_id, now - now % 60, int(size)),
             )
             conn.execute("DELETE FROM transfer_usage WHERE user_id = ? AND minute < ?", (user_id, now - TRANSFER_RETENTION))
+
+    def add_speech_seconds(self, user_id, seconds):
+        """Meters audio sent to a hosted transcription provider by when it was sent."""
+        now = self._now()
+        with self.lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO speech_usage (user_id, minute, seconds) VALUES (?, ?, ?) "
+                "ON CONFLICT (user_id, minute) DO UPDATE SET seconds = seconds + excluded.seconds",
+                (user_id, now - now % 60, int(seconds)),
+            )
+            conn.execute("DELETE FROM speech_usage WHERE user_id = ? AND minute < ?", (user_id, now - TRANSFER_RETENTION))
+
+    def speech_seconds_used(self, user_id, window_seconds=USAGE_WINDOW_SECONDS):
+        since = self._now() - window_seconds
+        with self.lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(seconds), 0) AS used FROM speech_usage WHERE user_id = ? AND minute > ?",
+                (user_id, since - 60),
+            ).fetchone()
+        return int(row["used"])
 
     def session_active(self, token_hash, user_id):
         with self.lock, self._connect() as conn:
