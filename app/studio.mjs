@@ -726,7 +726,7 @@ function updateCaptionControls() {
       : "");
   $("auto-caption").disabled = Boolean(reason);
   $("caption-help").textContent = reason ||
-    "Generating sends only this clip’s audio to your VOD server. Auto-captions take the place of the manual caption until removed.";
+    "Generating sends only this clip’s audio to your VOD server, which may use Groq or OpenAI. Auto-captions replace the manual caption until removed.";
 }
 
 async function refreshAccount() {
